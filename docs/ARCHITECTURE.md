@@ -137,30 +137,54 @@ extensions.
 
 ## CI Workflow Architecture
 
-GitHub Actions runs on `macos-26` runners with Xcode 26. The iOS
-deployment target remains 17.0, and the runner provides iOS 26 simulators for
-its iPhone and iPad simulator tests. Workflows select the newest installed
-Xcode 26 application. SwiftTerm 1.99 declares SwiftPM tools-version 6.2,
-which sets Xcode 26 or newer as the minimum developer toolchain; the root
-package remains at tools-version 5.10.
+GitHub Actions runs `fast-lane` on `ubuntu-latest`, while build and test jobs
+run on `macos-26` runners with Xcode 26 (or `ubuntu-latest` with no-op build
+steps for docs-only PRs). The iOS deployment target remains 17.0, and the runner
+provides iOS 26 simulators for its iPhone and iPad simulator tests. Workflows
+select the newest installed Xcode 26 application. SwiftTerm 1.99 declares
+SwiftPM tools-version 6.2, which sets Xcode 26 or newer as the minimum developer
+toolchain; the root package remains at tools-version 5.10.
 
+- Immutable SPM dependency caching (`spm-deps`) keyed on `Package.swift`
+  (covering `Package.resolved`, `.build/checkouts`,
+  `.build/workspace-state.json`,
+  `Shh.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved`,
+  and `build/DerivedData/SourcePackages` checkouts, workspace state, and
+  artifacts without redundant git mirrors), separated from incremental
+  `ios-generic` and shared `ios-sim` build caches (saved on `main` pushes).
 - Automated package resolution and test verification (`swift test`).
-- Project generation via cached XcodeGen (`xcodegen generate`).
-- Scoped warning settings verification enforcing warnings-as-errors on
-  first-party targets while isolating third-party dependencies.
+- Project generation via XcodeGen (`xcodegen generate`) before cache restore
+  and save so generated `App/Info.plist` hashes stay consistent and Xcode's
+  workspace `Package.resolved` restores directly into `Shh.xcodeproj`.
+- Single-call `-alltargets` warning settings verification enforcing
+  warnings-as-errors on first-party targets while isolating third-party
+  dependencies, reusing `build/DerivedData/SourcePackages`.
 - App Group entitlement and build settings validation for generic iOS
-  and simulator targets.
+  and simulator targets, with build-settings inspection reusing the cached
+  `build/DerivedData` package checkout.
 - Generic unsigned iOS builds for `Shh` (including `ShhLiveActivity`)
   and `ShhFileProvider`.
+- Shared simulator `build-for-testing` targeting an available iOS Simulator
+  destination (building only the runner architecture while preserving
+  `CodeCoverageBuildableInfos` in `.xctestrun`) in `build-simulator-tests`,
+  packaging runtime test products (`.xctestrun`, `.app`, `.appex`,
+  `PackageFrameworks`, and resource bundles) as a workflow artifact consumed
+  by the iPhone and iPad `simulator-tests` matrix via
+  `test-without-building -xctestrun`.
 - Dynamic simulator discovery selecting available iPhone and iPad
   runtimes without hardcoded identifiers.
-- Ad-hoc signed simulator test builds.
-- Bounded test execution with log capture and xcresult artifact
-  upload on failure.
-- Pull request fast-lane documentation validation remains available for
-  docs-only changes, but the core build and both simulator matrix entries
-  always run. This preserves the exact required status contexts rather than
-  allowing a docs-only short-circuit to hide them.
+- Bounded test execution with `xccov` coverage export, Codecov upload, and
+  diagnostic log capture on failure.
+- Docs-only Markdown changes (`*.md` / `*.markdown` outside code, test,
+  workflow, resource, and fixture directories) are validated in `fast-lane`,
+  while downstream jobs switch to `ubuntu-latest` and skip macOS build/test
+  steps. `core-build-and-test` and `build-simulator-tests` avoid job-level
+  `if:`, while `simulator-tests` uses fail-propagation
+  (`${{ !cancelled() && needs.fast-lane.result == 'success' }}`) and switches to
+  `ubuntu-latest` to fail fast if `build-simulator-tests` fails or is
+  cancelled. This preserves all required PR status contexts
+  (`Fast Lane Validation`, `Build and Core Tests`, `iPhone Simulator Tests`,
+  `iPad Simulator Tests`) unconditionally.
 - Least-privilege permissions (`contents: read`) and concurrency
   cancellation.
 - Automated CodeQL Swift static analysis using the extended security
