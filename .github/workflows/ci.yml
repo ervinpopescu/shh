@@ -19,7 +19,7 @@ permissions:
 jobs:
   fast-lane:
     name: Fast Lane Validation
-    runs-on: macos-26
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
       is_docs_only: ${{ steps.classify.outputs.is_docs_only }}
@@ -86,7 +86,8 @@ jobs:
                   *.md|*.markdown)
                     case "$file" in
                       .github/*|fixtures/*|Tests/*|Sources/*|App/*|\
-                      FileProviderExtension/*|Resources/*)
+                      FileProviderExtension/*|Resources/*|LiveActivity/*|\
+                      Shared/*)
                         ALL_DOCS=false
                         break
                         ;;
@@ -133,15 +134,25 @@ jobs:
   core-build-and-test:
     name: Build and Core Tests
     needs: fast-lane
-    runs-on: macos-26
+    runs-on: >-
+      ${{ needs.fast-lane.outputs.is_docs_only == 'true' &&
+      'ubuntu-latest' || 'macos-26' }}
     timeout-minutes: 30
 
     steps:
+      - name: Skip Build and Tests for Docs-Only Change
+        if: needs.fast-lane.outputs.is_docs_only == 'true'
+        run: >-
+          echo "Docs-only change validated by Fast Lane; skipping build and"
+          "core tests."
+
       - name: Checkout repository
+        if: needs.fast-lane.outputs.is_docs_only != 'true'
         # v4.2.2
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
 
       - name: Install just and XcodeGen
+        if: needs.fast-lane.outputs.is_docs_only != 'true'
         run: |
           if ! command -v just &> /dev/null; then
             brew install just
@@ -151,58 +162,51 @@ jobs:
           fi
 
       - name: Select Xcode 26
-        run: |
-          set -euo pipefail
-          selected_xcode=$(for xcode in /Applications/Xcode_26*.app; do
-            if [ -d "$xcode" ]; then
-              version=${xcode##*/Xcode_}
-              version=${version%.app}
-              printf '%s\t%s\n' "$version" "$xcode"
-            fi
-          done |
-            awk -F '\t' '{
-              split($1, parts, ".")
-              printf "%03d%03d%03d\t%s\n", parts[1], parts[2], parts[3], $2
-            }' |
-            LC_ALL=C sort |
-            tail -n 1 |
-            cut -f2)
-          if [ -z "$selected_xcode" ]; then
-            echo "Error: no Xcode 26 installation found" >&2
-            exit 1
-          fi
-          developer_dir="$selected_xcode/Contents/Developer"
-          echo "Selecting $developer_dir"
-          sudo xcode-select -s "$developer_dir"
-          echo "DEVELOPER_DIR=$developer_dir" >> "$GITHUB_ENV"
-          xcodebuild -version
-          XCODE_VER=$(
-            xcodebuild -version |
-              awk 'NR == 1 { gsub(/ /, "-"); print }'
-          )
-          echo "XCODE_VERSION=$XCODE_VER" >> "$GITHUB_ENV"
+        if: needs.fast-lane.outputs.is_docs_only != 'true'
+        run: bin/select-xcode
 
-      - name: Cache Build Artifacts and Dependencies
-        uses: actions/cache@d4323d4df104b026a6aa633fdb11d772146be0bf  # v4.2.2
+      - name: Generate Xcode Project
+        if: needs.fast-lane.outputs.is_docs_only != 'true'
+        run: just generate
+
+      - name: Cache SPM Dependencies
+        if: needs.fast-lane.outputs.is_docs_only != 'true'
+        # v4.2.2
+        uses: actions/cache@d4323d4df104b026a6aa633fdb11d772146be0bf
         with:
           path: |
-            ~/Library/Caches/org.swift.swiftpm
-            .build
-            build/DerivedData/SourcePackages
+            Package.resolved
+            .build/checkouts
+            .build/workspace-state.json
+            Shh.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
+            build/DerivedData/SourcePackages/checkouts
+            build/DerivedData/SourcePackages/workspace-state.json
+            build/DerivedData/SourcePackages/artifacts
+          key: spm-deps-${{ runner.os }}-${{ env.XCODE_VERSION }}-${{ hashFiles('Package.swift') }}
+
+      - name: Restore Generic Build Cache
+        if: needs.fast-lane.outputs.is_docs_only != 'true'
+        id: restore-core-cache
+        # v4.2.2
+        uses: actions/cache/restore@d4323d4df104b026a6aa633fdb11d772146be0bf
+        with:
+          path: |
+            .build/out
+            .build/arm64-apple-macosx
+            .build/plugins
+            .build/artifacts
+            .build/manifest.pif
+            .build/.buildSystem_debug
+            .build/CACHEDIR.TAG
+            .build/debug
             build/DerivedData/Build/Intermediates.noindex
             build/DerivedData/Build/Products
-          key: >-
-            spm-deriveddata-${{ runner.os }}-${{ env.XCODE_VERSION }}-
-            ios-generic-${{ hashFiles('Package.resolved', 'Package.swift',
-            'project.yml') }}-${{ github.sha }}
+          key: build-${{ runner.os }}-${{ env.XCODE_VERSION }}-ios-generic-${{ hashFiles('Package.swift', 'project.yml') }}-${{ hashFiles('App/**', 'Sources/**', 'Tests/**', 'FileProviderExtension/**', 'LiveActivity/**', 'Shared/**', 'Resources/**') }}
           restore-keys: |
-            spm-deriveddata-${{ runner.os }}-${{ env.XCODE_VERSION }}-
-            ios-generic-${{ hashFiles('Package.resolved', 'Package.swift',
-            'project.yml') }}-
-            spm-deriveddata-${{ runner.os }}-${{ env.XCODE_VERSION }}-
-            ios-generic-
+            build-${{ runner.os }}-${{ env.XCODE_VERSION }}-ios-generic-${{ hashFiles('Package.swift', 'project.yml') }}-
 
       - name: Run Core Swift Tests
+        if: needs.fast-lane.outputs.is_docs_only != 'true'
         run: |
           set -euo pipefail
           just unit 2>&1 | tee swift-test.log
@@ -217,7 +221,7 @@ jobs:
           fi
 
       - name: Upload Core Swift Coverage to Codecov
-        if: always()
+        if: needs.fast-lane.outputs.is_docs_only != 'true' && always()
         # v5.5.5
         uses: >-
           codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac
@@ -229,7 +233,7 @@ jobs:
           slug: ${{ github.repository }}
 
       - name: Upload Swift Coverage Artifact
-        if: always()
+        if: needs.fast-lane.outputs.is_docs_only != 'true' && always()
         # v4.6.1
         uses: >-
           actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1
@@ -239,10 +243,8 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: Generate Xcode Project
-        run: just generate
-
       - name: Validate Generated App Group Configuration
+        if: needs.fast-lane.outputs.is_docs_only != 'true'
         run: |
           set -euo pipefail
           expected_group='group.com.ervinpopescu.shh'
@@ -261,7 +263,10 @@ jobs:
               -project Shh.xcodeproj \
               -scheme "$1" \
               -configuration Debug \
-              -destination 'generic/platform=iOS'
+              -destination 'generic/platform=iOS' \
+              -derivedDataPath build/DerivedData \
+              -skipPackagePluginValidation \
+              -skipPackageUpdates
           }
 
           app_settings=$(settings_for Shh)
@@ -279,7 +284,10 @@ jobs:
           test_settings=$(xcodebuild -showBuildSettings \
             -project Shh.xcodeproj \
             -target ShhAppTests \
-            -configuration Debug)
+            -configuration Debug \
+            -clonedSourcePackagesDirPath build/DerivedData/SourcePackages \
+            -skipPackagePluginValidation \
+            -skipPackageUpdates)
           grep -Eq '^    SUPPORTED_PLATFORMS = iphoneos iphonesimulator$' \
             <<< "$test_settings"
           if grep -Eq '^    CODE_SIGN_ENTITLEMENTS = .+' \
@@ -290,9 +298,13 @@ jobs:
           echo "App Group configuration validated: $expected_group"
 
       - name: Verify Scoped Warning Settings
+        if: needs.fast-lane.outputs.is_docs_only != 'true'
+        env:
+          DERIVED_DATA_PATH: build/DerivedData
         run: Tests/verify-warning-settings.sh
 
       - name: Build Generic iOS Targets (Unsigned)
+        if: needs.fast-lane.outputs.is_docs_only != 'true'
         run: |
           set -euo pipefail
           xcodebuild build \
@@ -301,6 +313,7 @@ jobs:
             -destination 'generic/platform=iOS' \
             -derivedDataPath build/DerivedData \
             -skipPackagePluginValidation \
+            -skipPackageUpdates \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
@@ -312,6 +325,7 @@ jobs:
             -destination 'generic/platform=iOS' \
             -derivedDataPath build/DerivedData \
             -skipPackagePluginValidation \
+            -skipPackageUpdates \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
@@ -323,8 +337,31 @@ jobs:
           Tests/verify-audio-permissions.sh \
             build/DerivedData/Build/Products/Debug-iphoneos/Shh.app
 
+      - name: Save Generic Build Cache
+        if: >-
+          needs.fast-lane.outputs.is_docs_only != 'true' &&
+          github.ref == 'refs/heads/main' &&
+          steps.restore-core-cache.outputs.cache-hit != 'true'
+        # v4.2.2
+        uses: actions/cache/save@d4323d4df104b026a6aa633fdb11d772146be0bf
+        with:
+          path: |
+            .build/out
+            .build/arm64-apple-macosx
+            .build/plugins
+            .build/artifacts
+            .build/manifest.pif
+            .build/.buildSystem_debug
+            .build/CACHEDIR.TAG
+            .build/debug
+            build/DerivedData/Build/Intermediates.noindex
+            build/DerivedData/Build/Products
+          key: ${{ steps.restore-core-cache.outputs.cache-primary-key }}
+
       - name: Upload Core Build and Test Logs on Failure
-        if: failure() || cancelled()
+        if: >-
+          needs.fast-lane.outputs.is_docs_only != 'true' &&
+          (failure() || cancelled())
         # v4.6.1
         uses: >-
           actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1
@@ -334,10 +371,219 @@ jobs:
             *.log
           retention-days: 7
 
+  build-simulator-tests:
+    name: Build Simulator Tests
+    needs: fast-lane
+    runs-on: >-
+      ${{ needs.fast-lane.outputs.is_docs_only == 'true' &&
+      'ubuntu-latest' || 'macos-26' }}
+    timeout-minutes: 30
+
+    steps:
+      - name: Skip Build for Docs-Only Change
+        if: needs.fast-lane.outputs.is_docs_only == 'true'
+        run: >-
+          echo "Docs-only change validated by Fast Lane; skipping simulator"
+          "test build."
+
+      - name: Checkout repository
+        if: needs.fast-lane.outputs.is_docs_only != 'true'
+        # v4.2.2
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - name: Install XcodeGen
+        if: needs.fast-lane.outputs.is_docs_only != 'true'
+        run: |
+          if ! command -v xcodegen &> /dev/null; then
+            brew install xcodegen
+          fi
+
+      - name: Select Xcode 26
+        if: needs.fast-lane.outputs.is_docs_only != 'true'
+        run: bin/select-xcode
+
+      - name: Generate Xcode Project
+        if: needs.fast-lane.outputs.is_docs_only != 'true'
+        run: xcodegen generate --spec project.yml
+
+      - name: Restore SPM Dependencies Cache
+        if: needs.fast-lane.outputs.is_docs_only != 'true'
+        # v4.2.2
+        uses: actions/cache/restore@d4323d4df104b026a6aa633fdb11d772146be0bf
+        with:
+          path: |
+            Package.resolved
+            .build/checkouts
+            .build/workspace-state.json
+            Shh.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
+            build/DerivedData/SourcePackages/checkouts
+            build/DerivedData/SourcePackages/workspace-state.json
+            build/DerivedData/SourcePackages/artifacts
+          key: spm-deps-${{ runner.os }}-${{ env.XCODE_VERSION }}-${{ hashFiles('Package.swift') }}
+
+      - name: Restore Simulator Build Cache
+        if: needs.fast-lane.outputs.is_docs_only != 'true'
+        id: restore-sim-cache
+        # v4.2.2
+        uses: actions/cache/restore@d4323d4df104b026a6aa633fdb11d772146be0bf
+        with:
+          path: |
+            build/DerivedData/Build/Intermediates.noindex
+            build/DerivedData/Build/Products
+          key: build-${{ runner.os }}-${{ env.XCODE_VERSION }}-ios-sim-${{ hashFiles('Package.swift', 'project.yml') }}-${{ hashFiles('App/**', 'Sources/**', 'Tests/**', 'FileProviderExtension/**', 'LiveActivity/**', 'Shared/**', 'Resources/**') }}
+          restore-keys: |
+            build-${{ runner.os }}-${{ env.XCODE_VERSION }}-ios-sim-${{ hashFiles('Package.swift', 'project.yml') }}-
+
+      - name: Validate Generated Simulator App Group Configuration
+        if: needs.fast-lane.outputs.is_docs_only != 'true'
+        run: |
+          set -euo pipefail
+          destination='generic/platform=iOS Simulator'
+          expected_group='group.com.ervinpopescu.shh'
+          for entitlements in App/Shh.entitlements \
+            FileProviderExtension/ShhFileProvider.entitlements; do
+            actual=$(
+              /usr/libexec/PlistBuddy \
+                -c 'Print :com.apple.security.application-groups:0' \
+                "$entitlements"
+            )
+            [[ "$actual" == "$expected_group" ]]
+          done
+
+          settings_for() {
+            xcodebuild -showBuildSettings \
+              -project Shh.xcodeproj \
+              -scheme "$1" \
+              -configuration Debug \
+              -destination "$destination" \
+              -derivedDataPath build/DerivedData \
+              -skipPackagePluginValidation \
+              -skipPackageUpdates
+          }
+
+          app_settings=$(settings_for Shh)
+          extension_settings=$(settings_for ShhFileProvider)
+          for settings in "$app_settings" "$extension_settings"; do
+            grep -Eq '^    CODE_SIGNING_ALLOWED = YES$' <<< "$settings"
+            grep -Eq '^    CODE_SIGNING_REQUIRED = YES$' <<< "$settings"
+            grep -Eq '^    ENTITLEMENTS_ALLOWED = NO$' <<< "$settings"
+          done
+          grep -Eq '^    CODE_SIGN_ENTITLEMENTS = App/Shh.entitlements$' \
+            <<< "$app_settings"
+          grep -Eq '^    CODE_SIGN_ENTITLEMENTS = FileProviderExtension/' \
+            <<< "$extension_settings"
+          grep -Eq 'ShhFileProvider.entitlements$' <<< "$extension_settings"
+
+          test_settings=$(xcodebuild -showBuildSettings \
+            -project Shh.xcodeproj \
+            -target ShhAppTests \
+            -configuration Debug \
+            -clonedSourcePackagesDirPath build/DerivedData/SourcePackages \
+            -skipPackagePluginValidation \
+            -skipPackageUpdates)
+          grep -Eq '^    SUPPORTED_PLATFORMS = iphoneos iphonesimulator$' \
+            <<< "$test_settings"
+          if grep -Eq '^    CODE_SIGN_ENTITLEMENTS = .+' \
+            <<< "$test_settings"; then
+            echo 'ShhAppTests must not carry an App Group entitlement' >&2
+            exit 1
+          fi
+          echo "Simulator App Group configuration validated: $expected_group"
+
+      - name: Build For Testing
+        if: needs.fast-lane.outputs.is_docs_only != 'true'
+        run: |
+          set -euo pipefail
+          # Target an available simulator UDID (without booting) so Xcode
+          # builds only the runner architecture while still emitting
+          # CodeCoverageBuildableInfos in .xctestrun (unlike ARCHS=arm64 on
+          # generic/platform=iOS Simulator, which omits coverage metadata).
+          device_id=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          for runtime, devices in data.get("devices", {}).items():
+              if "iOS" in runtime:
+                  for d in devices:
+                      if "iPhone" in d.get("name", "") and d.get("isAvailable"):
+                          print(d["udid"])
+                          sys.exit(0)
+          ')
+          if [ -n "$device_id" ]; then
+            destination="platform=iOS Simulator,id=$device_id"
+          else
+            destination='generic/platform=iOS Simulator'
+          fi
+          echo "Building simulator test products for: $destination"
+          rm -f build/DerivedData/Build/Products/*.xctestrun
+          xcodebuild build-for-testing \
+            -project Shh.xcodeproj \
+            -scheme ShhAppTests \
+            -destination "$destination" \
+            -derivedDataPath build/DerivedData \
+            -skipPackagePluginValidation \
+            -skipPackageUpdates \
+            -enableCodeCoverage YES \
+            CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGNING_IDENTITY=- \
+            CODE_SIGNING_REQUIRED=YES \
+            2>&1 | tee simulator-build.log
+
+      - name: Package Simulator Test Products
+        if: needs.fast-lane.outputs.is_docs_only != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p tmp
+          (
+            cd build/DerivedData/Build/Products
+            tar --exclude='*.o' --exclude='*.swiftmodule' \
+              -cf "$OLDPWD/tmp/simulator-test-products.tar" \
+              *.xctestrun Debug-iphonesimulator
+          )
+
+      - name: Upload Simulator Test Products
+        if: needs.fast-lane.outputs.is_docs_only != 'true'
+        # v4.6.1
+        uses: >-
+          actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1
+        with:
+          name: simulator-test-products
+          path: tmp/simulator-test-products.tar
+          retention-days: 1
+
+      - name: Save Simulator Build Cache
+        if: >-
+          needs.fast-lane.outputs.is_docs_only != 'true' &&
+          github.ref == 'refs/heads/main' &&
+          steps.restore-sim-cache.outputs.cache-hit != 'true'
+        # v4.2.2
+        uses: actions/cache/save@d4323d4df104b026a6aa633fdb11d772146be0bf
+        with:
+          path: |
+            build/DerivedData/Build/Intermediates.noindex
+            build/DerivedData/Build/Products
+          key: ${{ steps.restore-sim-cache.outputs.cache-primary-key }}
+
+      - name: Upload Simulator Build Logs on Failure
+        if: >-
+          needs.fast-lane.outputs.is_docs_only != 'true' &&
+          (failure() || cancelled())
+        # v4.6.1
+        uses: >-
+          actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1
+        with:
+          name: ci-failure-artifacts-simulator-build
+          path: |
+            *.log
+          retention-days: 7
+
   simulator-tests:
     name: ${{ matrix.name }}
-    needs: fast-lane
-    runs-on: macos-26
+    needs: [fast-lane, build-simulator-tests]
+    if: ${{ !cancelled() && needs.fast-lane.result == 'success' }}
+    runs-on: >-
+      ${{ (needs.fast-lane.outputs.is_docs_only == 'true' ||
+      needs.build-simulator-tests.result != 'success') &&
+      'ubuntu-latest' || 'macos-26' }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -355,77 +601,59 @@ jobs:
             log_prefix: ipad-tests
 
     steps:
+      - name: Fail if Simulator Build Failed
+        if: needs.build-simulator-tests.result != 'success'
+        run: |
+          echo "build-simulator-tests did not succeed (result: ${{ needs.build-simulator-tests.result }})." >&2
+          exit 1
+
+      - name: Skip Tests for Docs-Only Change
+        if: >-
+          needs.build-simulator-tests.result == 'success' &&
+          needs.fast-lane.outputs.is_docs_only == 'true'
+        run: >-
+          echo "Docs-only change validated by Fast Lane; skipping simulator"
+          "tests."
+
       - name: Checkout repository
+        if: >-
+          needs.build-simulator-tests.result == 'success' &&
+          needs.fast-lane.outputs.is_docs_only != 'true'
         # v4.2.2
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
 
-      - name: Install just and XcodeGen
-        run: |
-          if ! command -v just &> /dev/null; then
-            brew install just
-          fi
-          if ! command -v xcodegen &> /dev/null; then
-            brew install xcodegen
-          fi
-
       - name: Select Xcode 26
+        if: >-
+          needs.build-simulator-tests.result == 'success' &&
+          needs.fast-lane.outputs.is_docs_only != 'true'
+        run: bin/select-xcode
+
+      - name: Download Simulator Test Products
+        if: >-
+          needs.build-simulator-tests.result == 'success' &&
+          needs.fast-lane.outputs.is_docs_only != 'true'
+        # v4.3.0
+        uses: >-
+          actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: simulator-test-products
+          path: tmp
+
+      - name: Extract Simulator Test Products
+        if: >-
+          needs.build-simulator-tests.result == 'success' &&
+          needs.fast-lane.outputs.is_docs_only != 'true'
         run: |
           set -euo pipefail
-          selected_xcode=$(for xcode in /Applications/Xcode_26*.app; do
-            if [ -d "$xcode" ]; then
-              version=${xcode##*/Xcode_}
-              version=${version%.app}
-              printf '%s\t%s\n' "$version" "$xcode"
-            fi
-          done |
-            awk -F '\t' '{
-              split($1, parts, ".")
-              printf "%03d%03d%03d\t%s\n", parts[1], parts[2], parts[3], $2
-            }' |
-            LC_ALL=C sort |
-            tail -n 1 |
-            cut -f2)
-          if [ -z "$selected_xcode" ]; then
-            echo "Error: no Xcode 26 installation found" >&2
-            exit 1
-          fi
-          developer_dir="$selected_xcode/Contents/Developer"
-          echo "Selecting $developer_dir"
-          sudo xcode-select -s "$developer_dir"
-          echo "DEVELOPER_DIR=$developer_dir" >> "$GITHUB_ENV"
-          xcodebuild -version
-          XCODE_VER=$(
-            xcodebuild -version |
-              awk 'NR == 1 { gsub(/ /, "-"); print }'
-          )
-          echo "XCODE_VERSION=$XCODE_VER" >> "$GITHUB_ENV"
-
-      - name: Cache Build Artifacts and Dependencies
-        uses: actions/cache@d4323d4df104b026a6aa633fdb11d772146be0bf  # v4.2.2
-        with:
-          path: |
-            ~/Library/Caches/org.swift.swiftpm
-            build/DerivedData/SourcePackages
-            build/DerivedData/Build/Intermediates.noindex
-            build/DerivedData/Build/Products
-          key: >-
-            spm-deriveddata-${{ runner.os }}-${{ env.XCODE_VERSION }}-
-            ${{ matrix.platform }}-
-            ${{ hashFiles('Package.resolved', 'Package.swift',
-            'project.yml') }}-
-            ${{ github.sha }}
-          restore-keys: |
-            spm-deriveddata-${{ runner.os }}-${{ env.XCODE_VERSION }}-
-            ${{ matrix.platform }}-
-            ${{ hashFiles('Package.resolved', 'Package.swift',
-            'project.yml') }}-
-            spm-deriveddata-${{ runner.os }}-${{ env.XCODE_VERSION }}-
-            ${{ matrix.platform }}-
-
-      - name: Generate Xcode Project
-        run: just generate
+          mkdir -p build/DerivedData/Build/Products
+          tar -xf tmp/simulator-test-products.tar \
+            -C build/DerivedData/Build/Products
+          rm -f tmp/simulator-test-products.tar
 
       - name: Discover and Boot Simulator
+        if: >-
+          needs.build-simulator-tests.result == 'success' &&
+          needs.fast-lane.outputs.is_docs_only != 'true'
         id: simulators
         env:
           DEVICE_TYPE: ${{ matrix.device_type }}
@@ -448,98 +676,44 @@ jobs:
 
           if [ -n "$DEVICE_ID" ]; then
             xcrun simctl boot "$DEVICE_ID" || true
+            xcrun simctl bootstatus "$DEVICE_ID" -b
           else
             echo "Error: No available $DEVICE_TYPE simulator found" >&2
             exit 1
           fi
 
-      - name: Validate Generated Simulator App Group Configuration
-        if: steps.simulators.outputs.device_id != ''
+      - name: Test Without Building
+        if: >-
+          needs.build-simulator-tests.result == 'success' &&
+          needs.fast-lane.outputs.is_docs_only != 'true' &&
+          steps.simulators.outputs.device_id != ''
         run: |
           set -euo pipefail
           device_id="${{ steps.simulators.outputs.device_id }}"
           destination="platform=iOS Simulator,id=$device_id"
-          expected_group='group.com.ervinpopescu.shh'
-          for entitlements in App/Shh.entitlements \
-            FileProviderExtension/ShhFileProvider.entitlements; do
-            actual=$(
-              /usr/libexec/PlistBuddy \
-                -c 'Print :com.apple.security.application-groups:0' \
-                "$entitlements"
-            )
-            [[ "$actual" == "$expected_group" ]]
-          done
-
-          settings_for() {
-            xcodebuild -showBuildSettings \
-              -project Shh.xcodeproj \
-              -scheme "$1" \
-              -configuration Debug \
-              -destination "$destination"
-          }
-
-          app_settings=$(settings_for Shh)
-          extension_settings=$(settings_for ShhFileProvider)
-          for settings in "$app_settings" "$extension_settings"; do
-            grep -Eq '^    CODE_SIGNING_ALLOWED = YES$' <<< "$settings"
-            grep -Eq '^    CODE_SIGNING_REQUIRED = YES$' <<< "$settings"
-            grep -Eq '^    ENTITLEMENTS_ALLOWED = NO$' <<< "$settings"
-          done
-          grep -Eq '^    CODE_SIGN_ENTITLEMENTS = App/Shh.entitlements$' \
-            <<< "$app_settings"
-          grep -Eq '^    CODE_SIGN_ENTITLEMENTS = FileProviderExtension/' \
-            <<< "$extension_settings"
-          grep -Eq 'ShhFileProvider.entitlements$' <<< "$extension_settings"
-
-          test_settings=$(xcodebuild -showBuildSettings \
-            -project Shh.xcodeproj \
-            -target ShhAppTests \
-            -configuration Debug)
-          grep -Eq '^    SUPPORTED_PLATFORMS = iphoneos iphonesimulator$' \
-            <<< "$test_settings"
-          if grep -Eq '^    CODE_SIGN_ENTITLEMENTS = .+' \
-            <<< "$test_settings"; then
-            echo 'ShhAppTests must not carry an App Group entitlement' >&2
+          xctestrun_path=$(
+            find build/DerivedData/Build/Products \
+              -maxdepth 1 -name '*.xctestrun' | head -n 1
+          )
+          if [ -z "$xctestrun_path" ]; then
+            echo "Error: No .xctestrun file found in" \
+              "build/DerivedData/Build/Products" >&2
             exit 1
           fi
-          echo "Simulator App Group configuration validated: $expected_group"
-
-      - name: Build For Testing
-        if: steps.simulators.outputs.device_id != ''
-        run: |
-          set -euo pipefail
-          device_id="${{ steps.simulators.outputs.device_id }}"
-          destination="platform=iOS Simulator,id=$device_id"
-          xcodebuild build-for-testing \
-            -project Shh.xcodeproj \
-            -scheme ShhAppTests \
-            -destination "$destination" \
-            -derivedDataPath build/DerivedData \
-            -skipPackagePluginValidation \
-            -enableCodeCoverage YES \
-            CODE_SIGNING_ALLOWED=YES \
-            CODE_SIGN_IDENTITY=- \
-            CODE_SIGNING_REQUIRED=YES \
-            2>&1 | tee "${{ matrix.log_prefix }}-build.log"
-
-      - name: Test Without Building
-        if: steps.simulators.outputs.device_id != ''
-        run: |
-          set -euo pipefail
-          device_id="${{ steps.simulators.outputs.device_id }}"
-          destination="platform=iOS Simulator,id=$device_id"
           xcodebuild test-without-building \
-            -project Shh.xcodeproj \
-            -scheme ShhAppTests \
+            -xctestrun "$xctestrun_path" \
             -destination "$destination" \
-            -derivedDataPath build/DerivedData \
             -skipPackagePluginValidation \
             -resultBundlePath "${{ matrix.result_bundle }}" \
             -enableCodeCoverage YES \
             2>&1 | tee "${{ matrix.log_prefix }}-tests.log"
 
       - name: Export Xcode Coverage Report
-        if: always() && steps.simulators.outputs.device_id != ''
+        if: >-
+          needs.build-simulator-tests.result == 'success' &&
+          needs.fast-lane.outputs.is_docs_only != 'true' &&
+          always() &&
+          steps.simulators.outputs.device_id != ''
         run: |
           result_bundle="${{ matrix.result_bundle }}"
           coverage_file="${{ matrix.log_prefix }}-coverage.json"
@@ -549,7 +723,11 @@ jobs:
           fi
 
       - name: Upload Simulator Coverage to Codecov
-        if: always() && steps.simulators.outputs.device_id != ''
+        if: >-
+          needs.build-simulator-tests.result == 'success' &&
+          needs.fast-lane.outputs.is_docs_only != 'true' &&
+          always() &&
+          steps.simulators.outputs.device_id != ''
         # v5.5.5
         uses: >-
           codecov/codecov-action@0fb7174895f61a3b6b78fc075e0cd60383518dac
@@ -561,7 +739,11 @@ jobs:
           slug: ${{ github.repository }}
 
       - name: Upload Simulator Coverage Artifact
-        if: always() && steps.simulators.outputs.device_id != ''
+        if: >-
+          needs.build-simulator-tests.result == 'success' &&
+          needs.fast-lane.outputs.is_docs_only != 'true' &&
+          always() &&
+          steps.simulators.outputs.device_id != ''
         # v4.6.1
         uses: >-
           actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1
@@ -573,14 +755,16 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: Upload Test Results and Logs on Failure
-        if: failure() || cancelled()
+      - name: Upload Simulator Test Logs on Failure
+        if: >-
+          needs.build-simulator-tests.result == 'success' &&
+          needs.fast-lane.outputs.is_docs_only != 'true' &&
+          (failure() || cancelled())
         # v4.6.1
         uses: >-
           actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1
         with:
           name: ci-failure-artifacts-${{ matrix.platform }}
           path: |
-            *.xcresult
             *.log
           retention-days: 7
