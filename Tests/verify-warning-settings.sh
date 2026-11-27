@@ -24,12 +24,32 @@ if ! swift package dump-package --package-path "$repo_root" | jq -e '
   exit 1
 fi
 
+xcodebuild_args=(
+  -project "$project"
+  -alltargets
+  -configuration Debug
+  -skipPackagePluginValidation
+  -skipPackageUpdates
+  -showBuildSettings
+)
+if [[ -n "${DERIVED_DATA_PATH:-}" ]]; then
+  # xcodebuild rejects -derivedDataPath without -scheme, so point -alltargets at SourcePackages directly.
+  xcodebuild_args+=(-clonedSourcePackagesDirPath "$DERIVED_DATA_PATH/SourcePackages")
+fi
+
+all_settings=$(xcodebuild "${xcodebuild_args[@]}" 2>/dev/null)
+
 for target in Shh ShhFileProvider ShhCoreTests ShhSSHTests ShhTerminalTests ShhVoiceTests ShhAppTests; do
-  settings=$(xcodebuild \
-    -project "$project" \
-    -target "$target" \
-    -destination 'generic/platform=iOS' \
-    -showBuildSettings 2>/dev/null)
+  settings=$(awk -v target="$target" '
+    /^Build settings for action / {
+      in_target = ($0 == "Build settings for action build and target " target ":")
+    }
+    in_target { print }
+  ' <<< "$all_settings")
+  [[ -n "$settings" ]] || {
+    echo "$target was not found in generated build settings" >&2
+    exit 1
+  }
   grep -Fq 'SWIFT_TREAT_WARNINGS_AS_ERRORS = YES' <<< "$settings" || {
     echo "$target does not expose Swift warnings-as-errors in generated settings" >&2
     exit 1
