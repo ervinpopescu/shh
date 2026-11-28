@@ -556,6 +556,11 @@ public actor FileProviderMetadataCache {
         return change
     }
 
+    public func isAnchorExpired(_ anchor: FileProviderChangeAnchor) -> Bool {
+        guard let oldestRetained = changeLog.first?.anchor.generation else { return false }
+        return anchor.generation < oldestRetained - 1
+    }
+
     public func changesSince(anchor: FileProviderChangeAnchor) -> [FileProviderChange] {
         changeLog.filter { $0.anchor > anchor }
     }
