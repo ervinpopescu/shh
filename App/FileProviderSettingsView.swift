@@ -1,5 +1,6 @@
-import SwiftUI
 import ShhCore
+import SwiftUI
+
 #if canImport(FileProvider)
 import FileProvider
 #endif
@@ -16,9 +17,11 @@ struct FileProviderSettingsView: View {
     var body: some View {
         Form {
             Section {
-                Text("File Provider domains allow you to browse remote files on your configured SSH hosts directly inside the iOS Files app. Domains sync catalog and known-host records atomically.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+                Text(
+                    "File Provider domains allow you to browse remote files on your configured SSH hosts directly inside the iOS Files app. Domains sync catalog and known-host records atomically."
+                )
+                .font(.footnote)
+                .foregroundStyle(.secondary)
             } header: {
                 Text("About File Provider")
             }
@@ -49,7 +52,9 @@ struct FileProviderSettingsView: View {
             } header: {
                 Text("Configured Hosts")
             } footer: {
-                Text("Mosh-only hosts cannot be registered as File Provider domains because Mosh does not support the SFTP subsystem.")
+                Text(
+                    "Mosh-only hosts cannot be registered as File Provider domains because Mosh does not support the SFTP subsystem."
+                )
             }
         }
         .navigationTitle("File Provider Domains")
@@ -83,7 +88,9 @@ struct FileProviderSettingsView: View {
                 hostPendingRemoval = nil
             }
         } message: { host in
-            Text("Removing the domain for '\(host.name)' will unmount this host from the iOS Files app and disconnect active file operations.")
+            Text(
+                "Removing the domain for '\(host.name)' will unmount this host from the iOS Files app and disconnect active file operations."
+            )
         }
     }
 
@@ -109,39 +116,12 @@ struct FileProviderSettingsView: View {
 
                 Spacer()
 
-                if isMosh {
-                    Text("Unsupported (Mosh)")
-                        .font(.caption2.bold())
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Color.orange.opacity(0.15))
-                        .foregroundStyle(.orange)
-                        .clipShape(Capsule())
-                        .accessibilityIdentifier("fileprovider-status-mosh-\(host.id)")
-                } else if hostError != nil {
-                    Text("Error")
-                        .font(.caption2.bold())
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Color.red.opacity(0.15))
-                        .foregroundStyle(.red)
-                        .clipShape(Capsule())
-                        .accessibilityIdentifier("fileprovider-status-error-\(host.id)")
-                } else if isRegistered {
-                    Text("Active in Files")
-                        .font(.caption2.bold())
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Color.green.opacity(0.15))
-                        .foregroundStyle(.green)
-                        .clipShape(Capsule())
-                        .accessibilityIdentifier("fileprovider-status-active-\(host.id)")
-                } else {
-                    Text("Not registered")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .accessibilityIdentifier("fileprovider-status-inactive-\(host.id)")
-                }
+                statusBadge(
+                    for: host,
+                    isMosh: isMosh,
+                    isRegistered: isRegistered,
+                    hasError: hostError != nil
+                )
             }
 
             if let hostError {
@@ -157,17 +137,7 @@ struct FileProviderSettingsView: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 } else if isRegistered {
-                    Button {
-                        Task {
-                            await reregisterDomain(for: host)
-                        }
-                    } label: {
-                        Label("Re-register Domain", systemImage: "arrow.clockwise")
-                            .font(.subheadline)
-                    }
-                    .disabled(isPerformingOperation)
-                    .accessibilityLabel("Re-register domain for \(host.name)")
-                    .accessibilityIdentifier("fileprovider-reregister-button-\(host.id)")
+                    reregisterButton(for: host)
 
                     Spacer()
 
@@ -181,17 +151,7 @@ struct FileProviderSettingsView: View {
                     .accessibilityLabel("Remove domain for \(host.name)")
                     .accessibilityIdentifier("fileprovider-remove-button-\(host.id)")
                 } else if hostError != nil {
-                    Button {
-                        Task {
-                            await reregisterDomain(for: host)
-                        }
-                    } label: {
-                        Label("Re-register Domain", systemImage: "arrow.clockwise")
-                            .font(.subheadline)
-                    }
-                    .disabled(isPerformingOperation)
-                    .accessibilityLabel("Re-register domain for \(host.name)")
-                    .accessibilityIdentifier("fileprovider-reregister-button-\(host.id)")
+                    reregisterButton(for: host)
                 } else {
                     Button {
                         Task {
@@ -208,6 +168,54 @@ struct FileProviderSettingsView: View {
             }
         }
         .padding(.vertical, 4)
+    }
+
+    @ViewBuilder
+    private func statusBadge(
+        for host: Host,
+        isMosh: Bool,
+        isRegistered: Bool,
+        hasError: Bool
+    ) -> some View {
+        if isMosh {
+            statusPill(
+                "Unsupported (Mosh)", color: .orange, id: "fileprovider-status-mosh-\(host.id)")
+        } else if hasError {
+            statusPill("Error", color: .red, id: "fileprovider-status-error-\(host.id)")
+        } else if isRegistered {
+            statusPill(
+                "Active in Files", color: .green, id: "fileprovider-status-active-\(host.id)")
+        } else {
+            Text("Not registered")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("fileprovider-status-inactive-\(host.id)")
+        }
+    }
+
+    private func statusPill(_ title: String, color: Color, id: String) -> some View {
+        Text(title)
+            .font(.caption2.bold())
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(color.opacity(0.15))
+            .foregroundStyle(color)
+            .clipShape(Capsule())
+            .accessibilityIdentifier(id)
+    }
+
+    private func reregisterButton(for host: Host) -> some View {
+        Button {
+            Task {
+                await reregisterDomain(for: host)
+            }
+        } label: {
+            Label("Re-register Domain", systemImage: "arrow.clockwise")
+                .font(.subheadline)
+        }
+        .disabled(isPerformingOperation)
+        .accessibilityLabel("Re-register domain for \(host.name)")
+        .accessibilityIdentifier("fileprovider-reregister-button-\(host.id)")
     }
 
     private func isMoshHost(_ host: Host) -> Bool {
@@ -230,33 +238,33 @@ struct FileProviderSettingsView: View {
     }
 
     private func registerDomain(for host: Host) async {
-        guard !isMoshHost(host) else {
-            errorMessage = "Host '\(host.name)' uses Mosh-only transport. File Provider requires SSH/SFTP."
-            return
-        }
-
-        isPerformingOperation = true
-        errorMessage = nil
-        hostErrors.removeValue(forKey: host.id)
-
-        #if canImport(FileProvider)
-        do {
+        await performDomainOperation(for: host, rejectMosh: true) {
             try await container.registerFileProviderDomain(for: host)
-            await reload()
-        } catch {
-            hostErrors[host.id] = error.localizedDescription
-            errorMessage = error.localizedDescription
         }
-        #else
-        errorMessage = "File Provider is unavailable on this platform."
-        #endif
-
-        isPerformingOperation = false
     }
 
     private func reregisterDomain(for host: Host) async {
-        guard !isMoshHost(host) else {
-            errorMessage = "Host '\(host.name)' uses Mosh-only transport. File Provider requires SSH/SFTP."
+        await performDomainOperation(for: host, rejectMosh: true) {
+            try? await container.unregisterFileProviderDomain(for: host)
+            try await container.syncSharedCatalogAndTrust()
+            try await container.registerFileProviderDomain(for: host)
+        }
+    }
+
+    private func unregisterDomain(for host: Host) async {
+        await performDomainOperation(for: host, rejectMosh: false) {
+            try await container.unregisterFileProviderDomain(for: host)
+        }
+    }
+
+    private func performDomainOperation(
+        for host: Host,
+        rejectMosh: Bool,
+        operation: () async throws -> Void
+    ) async {
+        if rejectMosh && isMoshHost(host) {
+            errorMessage =
+                "Host '\(host.name)' uses Mosh-only transport. File Provider requires SSH/SFTP."
             return
         }
 
@@ -266,35 +274,14 @@ struct FileProviderSettingsView: View {
 
         #if canImport(FileProvider)
         do {
-            try? await container.unregisterFileProviderDomain(for: host)
-            try await container.syncSharedCatalogAndTrust()
-            try await container.registerFileProviderDomain(for: host)
+            try await operation()
             await reload()
         } catch {
             hostErrors[host.id] = error.localizedDescription
             errorMessage = error.localizedDescription
         }
         #else
-        errorMessage = "File Provider is unavailable on this platform."
-        #endif
-
-        isPerformingOperation = false
-    }
-
-    private func unregisterDomain(for host: Host) async {
-        isPerformingOperation = true
-        errorMessage = nil
-        hostErrors.removeValue(forKey: host.id)
-
-        #if canImport(FileProvider)
-        do {
-            try await container.unregisterFileProviderDomain(for: host)
-            await reload()
-        } catch {
-            hostErrors[host.id] = error.localizedDescription
-            errorMessage = error.localizedDescription
-        }
-        #else
+        _ = operation
         errorMessage = "File Provider is unavailable on this platform."
         #endif
 

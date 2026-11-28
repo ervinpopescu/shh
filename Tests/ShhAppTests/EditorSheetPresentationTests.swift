@@ -1,7 +1,8 @@
-import XCTest
-import SwiftUI
-@testable import Shh
 import ShhCore
+import SwiftUI
+import XCTest
+
+@testable import Shh
 
 @MainActor
 final class EditorSheetPresentationTests: XCTestCase {
@@ -13,27 +14,21 @@ final class EditorSheetPresentationTests: XCTestCase {
 
     func testEditorSheetPresentationModifierCustomDetents() {
         let customDetents: Set<PresentationDetent> = [.medium, .large]
-        let modifier = EditorSheetPresentationModifier(detents: customDetents, dragIndicator: .hidden)
+        let modifier = EditorSheetPresentationModifier(
+            detents: customDetents, dragIndicator: .hidden)
         XCTAssertEqual(modifier.detents, customDetents)
         XCTAssertEqual(modifier.dragIndicator, .hidden)
     }
 
     func testViewExtensionAppliesModifier() {
-        let sampleView = Text("Editor Sheet Content")
-            .editorSheetPresentation()
-        let hostingController = UIHostingController(rootView: sampleView)
-        hostingController.loadViewIfNeeded()
-        XCTAssertNotNil(hostingController.view)
+        assertViewLoads(Text("Editor Sheet Content").editorSheetPresentation())
     }
 
     func testHostEditorViewConstructionAndHosting() async throws {
         let container = AppContainer.demo()
 
         // Test new host editor view
-        let newHostView = HostEditorView().environmentObject(container)
-        let newHostHosting = UIHostingController(rootView: newHostView)
-        newHostHosting.loadViewIfNeeded()
-        XCTAssertNotNil(newHostHosting.view)
+        assertViewLoads(HostEditorView().environmentObject(container))
 
         // Test existing host editor view
         let existingHost = try Host(
@@ -43,10 +38,7 @@ final class EditorSheetPresentationTests: XCTestCase {
             port: 22,
             username: "admin"
         )
-        let existingHostView = HostEditorView(existing: existingHost).environmentObject(container)
-        let existingHostHosting = UIHostingController(rootView: existingHostView)
-        existingHostHosting.loadViewIfNeeded()
-        XCTAssertNotNil(existingHostHosting.view)
+        assertViewLoads(HostEditorView(existing: existingHost).environmentObject(container))
     }
 
     func testIdentityEditorViewConstructionAndHosting() async throws {
@@ -57,9 +49,7 @@ final class EditorSheetPresentationTests: XCTestCase {
             created = ident
         }.environmentObject(container)
 
-        let hostingController = UIHostingController(rootView: identityEditor)
-        hostingController.loadViewIfNeeded()
-        XCTAssertNotNil(hostingController.view)
+        assertViewLoads(identityEditor)
         XCTAssertNil(created)
     }
 
@@ -69,9 +59,7 @@ final class EditorSheetPresentationTests: XCTestCase {
         let newRuleView = PortForwardingRuleEditorSheet { rule in
             savedRule = rule
         }
-        let newRuleHosting = UIHostingController(rootView: newRuleView)
-        newRuleHosting.loadViewIfNeeded()
-        XCTAssertNotNil(newRuleHosting.view)
+        assertViewLoads(newRuleView)
         XCTAssertNil(savedRule)
 
         // Test edit existing rule sheet
@@ -87,52 +75,32 @@ final class EditorSheetPresentationTests: XCTestCase {
         let editRuleView = PortForwardingRuleEditorSheet(existingRule: existingRule) { rule in
             savedRule = rule
         }
-        let editRuleHosting = UIHostingController(rootView: editRuleView)
-        editRuleHosting.loadViewIfNeeded()
-        XCTAssertNotNil(editRuleHosting.view)
+        assertViewLoads(editRuleView)
     }
 
     func testFileEditorSheetConstructionAndHosting() throws {
         let container = AppContainer.demo()
         container.editingFileContent = "print('Hello iPadOS')\n"
-        let editorView = FileEditorSheet().environmentObject(container)
-        let hosting = UIHostingController(rootView: editorView)
-        hosting.loadViewIfNeeded()
-        XCTAssertNotNil(hosting.view)
+        assertViewLoads(FileEditorSheet().environmentObject(container))
     }
 
     func testHerdrSheetsConstructionAndHosting() throws {
         let container = AppContainer.demo()
 
-        let createWorkspaceView = HerdrCreateWorkspaceSheet().environmentObject(container)
-        let createHosting = UIHostingController(rootView: createWorkspaceView)
-        createHosting.loadViewIfNeeded()
-        XCTAssertNotNil(createHosting.view)
+        assertViewLoads(HerdrCreateWorkspaceSheet().environmentObject(container))
 
-        let pane = HerdrPane(id: "%1", label: "web-server", agentState: .idle, currentCommand: "node server.js", lastActivity: Date())
-        let sendCommandView = HerdrSendCommandSheet(pane: pane).environmentObject(container)
-        let sendHosting = UIHostingController(rootView: sendCommandView)
-        sendHosting.loadViewIfNeeded()
-        XCTAssertNotNil(sendHosting.view)
-
-        let outputView = HerdrOutputSheet(pane: pane).environmentObject(container)
-        let outputHosting = UIHostingController(rootView: outputView)
-        outputHosting.loadViewIfNeeded()
-        XCTAssertNotNil(outputHosting.view)
+        let pane = HerdrPane(
+            id: "%1", label: "web-server", agentState: .idle, currentCommand: "node server.js",
+            lastActivity: Date())
+        assertViewLoads(HerdrSendCommandSheet(pane: pane).environmentObject(container))
+        assertViewLoads(HerdrOutputSheet(pane: pane).environmentObject(container))
     }
 
     func testApprovalSheetAndMultiplexerPickerConstruction() throws {
         let container = AppContainer.demo()
 
-        let approvalView = ApprovalSheet(command: "ls -la /tmp").environmentObject(container)
-        let approvalHosting = UIHostingController(rootView: approvalView)
-        approvalHosting.loadViewIfNeeded()
-        XCTAssertNotNil(approvalHosting.view)
-
-        let muxView = MultiplexerPicker().environmentObject(container)
-        let muxHosting = UIHostingController(rootView: muxView)
-        muxHosting.loadViewIfNeeded()
-        XCTAssertNotNil(muxHosting.view)
+        assertViewLoads(ApprovalSheet(command: "ls -la /tmp").environmentObject(container))
+        assertViewLoads(MultiplexerPicker().environmentObject(container))
     }
 
     func testTechnicalInputsPreserveIntentionalCasing() async throws {
@@ -151,9 +119,11 @@ final class EditorSheetPresentationTests: XCTestCase {
         XCTAssertEqual(host.username, "DevAdmin")
 
         // Verify mixed casing is preserved for key identity
-        let identity = try await container.createEd25519Identity(name: "ProdOps-Key", comment: "Admin@Cloud-Bastion")
+        let identity = try await container.createEd25519Identity(
+            name: "ProdOps-Key", comment: "Admin@Cloud-Bastion")
         XCTAssertEqual(identity.name, "ProdOps-Key")
-        let pubKey = try await container.openSSHPublicKey(for: identity, comment: "Admin@Cloud-Bastion")
+        let pubKey = try await container.openSSHPublicKey(
+            for: identity, comment: "Admin@Cloud-Bastion")
         XCTAssertTrue(pubKey?.contains("Admin@Cloud-Bastion") == true)
 
         // Verify mixed casing is preserved for port forwarding rule

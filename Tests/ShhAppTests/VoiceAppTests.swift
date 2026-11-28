@@ -1,10 +1,28 @@
-import XCTest
-import SwiftUI
-@testable import Shh
 import ShhCore
 import ShhSSH
 import ShhTerminal
 import ShhVoice
+import SwiftUI
+import XCTest
+
+@testable import Shh
+
+private final class CapturingAudioRecorder: AudioRecorder, @unchecked Sendable {
+    var onStop: ((URL) -> Void)?
+
+    func start() async throws {}
+
+    func stop() async throws -> AudioRecordingHandle {
+        let handle = try AudioRecordingHandle.createTemporary(fileExtension: "wav")
+        try Data("synthetic-bytes".utf8).write(to: handle.fileURL)
+        onStop?(handle.url)
+        var finalHandle = handle
+        finalHandle.duration = 1.0
+        return finalHandle
+    }
+
+    func cancel() async {}
+}
 
 @MainActor
 final class VoiceAppTests: XCTestCase {
@@ -17,22 +35,28 @@ final class VoiceAppTests: XCTestCase {
         voiceRecorder: (any AudioRecorder)? = nil,
         modelManager: WhisperModelManager? = nil
     ) async throws -> (AppContainer, MockSSHConnection, Host) {
-        let testHost = try (host ?? Host(
-            name: "Dev Workstation",
-            hostname: "dev.local",
-            username: "developer",
-            voicePolicy: .enabled
-        ))
+        let testHost =
+            try
+            (host
+            ?? Host(
+                name: "Dev Workstation",
+                hostname: "dev.local",
+                username: "developer",
+                voicePolicy: .enabled
+            ))
 
         let mockConnection = MockSSHConnection()
         let transport = ControllableTransport()
         transport.onConnect = { _ in mockConnection }
 
-        let modelsDir = FileManager.default.temporaryDirectory.appendingPathComponent("VoiceAppTests_Models_\(UUID().uuidString)")
-        let resolvedManager = modelManager ?? WhisperModelManager(
-            modelsDirectory: modelsDir,
-            downloader: DemoWhisperDownloader()
-        )
+        let modelsDir = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "VoiceAppTests_Models_\(UUID().uuidString)")
+        let resolvedManager =
+            modelManager
+            ?? WhisperModelManager(
+                modelsDirectory: modelsDir,
+                downloader: DemoWhisperDownloader()
+            )
 
         let resolvedTranscriber = transcriber ?? DemoTranscriber(transcript: "ls -la")
         let resolvedRecorder = voiceRecorder ?? DemoAudioRecorder()
@@ -68,7 +92,8 @@ final class VoiceAppTests: XCTestCase {
 
     func testShellCommandModeSafeExecution() async throws {
         let transcriber = DemoTranscriber(transcript: "git status")
-        let (container, mockConnection, _) = try await makeConnectedContainer(transcriber: transcriber)
+        let (container, mockConnection, _) = try await makeConnectedContainer(
+            transcriber: transcriber)
 
         // Install tiny model so Whisper provider is ready
         try await container.downloadVoiceModel(.tiny)
@@ -83,7 +108,8 @@ final class VoiceAppTests: XCTestCase {
         XCTAssertEqual(preview.decision, .manualSendRequired(command: "git status"))
 
         // Invariant: Inbound bytes must be 0 before explicit send!
-        XCTAssertEqual(mockConnection.sentData.count, 0, "No bytes must be sent before user confirms Send")
+        XCTAssertEqual(
+            mockConnection.sentData.count, 0, "No bytes must be sent before user confirms Send")
 
         // User explicitly taps Send Command
         let sent = await container.sendVoiceCommand(preview: preview)
@@ -100,7 +126,8 @@ final class VoiceAppTests: XCTestCase {
 
     func testShellCommandModeReviewRequiredExecution() async throws {
         let transcriber = DemoTranscriber(transcript: "reboot")
-        let (container, mockConnection, _) = try await makeConnectedContainer(transcriber: transcriber)
+        let (container, mockConnection, _) = try await makeConnectedContainer(
+            transcriber: transcriber)
         try await container.downloadVoiceModel(.tiny)
 
         try await container.startVoiceRecording(mode: .shellCommand)
@@ -123,7 +150,8 @@ final class VoiceAppTests: XCTestCase {
     func testAgentMessageModeExecution() async throws {
         let prompt = "Find failing tests in module ShhVoice"
         let transcriber = DemoTranscriber(transcript: prompt)
-        let (container, mockConnection, _) = try await makeConnectedContainer(transcriber: transcriber)
+        let (container, mockConnection, _) = try await makeConnectedContainer(
+            transcriber: transcriber)
         try await container.downloadVoiceModel(.tiny)
 
         try await container.startVoiceRecording(mode: .agentMessage)
@@ -146,7 +174,8 @@ final class VoiceAppTests: XCTestCase {
     func testInsertOnlyModeSendsBracketedPasteWithoutEnter() async throws {
         let codeSnippet = "func process() {\n    return true\n}"
         let transcriber = DemoTranscriber(transcript: codeSnippet)
-        let (container, mockConnection, _) = try await makeConnectedContainer(transcriber: transcriber)
+        let (container, mockConnection, _) = try await makeConnectedContainer(
+            transcriber: transcriber)
         try await container.downloadVoiceModel(.tiny)
 
         try await container.startVoiceRecording(mode: .insertOnly)
@@ -165,7 +194,8 @@ final class VoiceAppTests: XCTestCase {
         let sentPayload = mockConnection.sentData.first!
         let expectedBracketed = TerminalKeyEncoder.encodePaste(codeSnippet, bracketed: true)
 
-        XCTAssertEqual(sentPayload, expectedBracketed, "Insert text must wrap in bracketed paste markers")
+        XCTAssertEqual(
+            sentPayload, expectedBracketed, "Insert text must wrap in bracketed paste markers")
 
         // CRITICAL INVARIANT: NO trailing newline / Enter!
         XCTAssertFalse(
@@ -180,12 +210,13 @@ final class VoiceAppTests: XCTestCase {
         let commands = [
             ("ls -la", VoiceInputMode.shellCommand),
             ("help me debug", VoiceInputMode.agentMessage),
-            ("let x = 10", VoiceInputMode.insertOnly)
+            ("let x = 10", VoiceInputMode.insertOnly),
         ]
 
         for (text, mode) in commands {
             let transcriber = DemoTranscriber(transcript: text)
-            let (container, mockConnection, _) = try await makeConnectedContainer(transcriber: transcriber)
+            let (container, mockConnection, _) = try await makeConnectedContainer(
+                transcriber: transcriber)
             try await container.downloadVoiceModel(.tiny)
 
             try await container.startVoiceRecording(mode: mode)
@@ -193,20 +224,24 @@ final class VoiceAppTests: XCTestCase {
 
             // Verify state is preview, NEVER automatically executed
             XCTAssertEqual(container.speechState, .preview(preview))
-            XCTAssertEqual(mockConnection.sentData.count, 0, "Mode \(mode) must never auto-execute on transcription complete")
+            XCTAssertEqual(
+                mockConnection.sentData.count, 0,
+                "Mode \(mode) must never auto-execute on transcription complete")
         }
     }
 
     func testModeSwitchDoesNotAutoExecute() async throws {
         let transcriber = DemoTranscriber(transcript: "date")
-        let (container, mockConnection, host) = try await makeConnectedContainer(transcriber: transcriber)
+        let (container, mockConnection, host) = try await makeConnectedContainer(
+            transcriber: transcriber)
         try await container.downloadVoiceModel(.tiny)
 
         try await container.startVoiceRecording(mode: .shellCommand)
         var preview = try await container.stopVoiceRecording(mode: .shellCommand)
 
         // Switch mode to agentMessage
-        preview.updateMode(.agentMessage, router: container.voiceRouter, hostPolicy: host.voicePolicy)
+        preview.updateMode(
+            .agentMessage, router: container.voiceRouter, hostPolicy: host.voicePolicy)
         XCTAssertEqual(mockConnection.sentData.count, 0, "Switching mode must never auto-execute")
 
         // Switch mode to insertOnly
@@ -220,18 +255,20 @@ final class VoiceAppTests: XCTestCase {
         let dangerousCommands = [
             "rm -rf /",
             "tmux kill-server",
-            ":(){ :|:& };:"
+            ":(){ :|:& };:",
         ]
 
         for cmd in dangerousCommands {
             let transcriber = DemoTranscriber(transcript: cmd)
-            let (container, mockConnection, _) = try await makeConnectedContainer(transcriber: transcriber)
+            let (container, mockConnection, _) = try await makeConnectedContainer(
+                transcriber: transcriber)
             try await container.downloadVoiceModel(.tiny)
 
             try await container.startVoiceRecording(mode: .shellCommand)
             let preview = try await container.stopVoiceRecording(mode: .shellCommand)
 
-            XCTAssertTrue(preview.decision.isBlocked, "Command '\(cmd)' must be classified as blocked")
+            XCTAssertTrue(
+                preview.decision.isBlocked, "Command '\(cmd)' must be classified as blocked")
             let sent = await container.sendVoiceCommand(preview: preview)
             XCTAssertFalse(sent, "Blocked command must never be sent")
             XCTAssertEqual(mockConnection.sentData.count, 0)
@@ -240,7 +277,8 @@ final class VoiceAppTests: XCTestCase {
 
     func testEditingBlockedCommandToSafeEnablesSend() async throws {
         let transcriber = DemoTranscriber(transcript: "rm -rf /")
-        let (container, mockConnection, host) = try await makeConnectedContainer(transcriber: transcriber)
+        let (container, mockConnection, host) = try await makeConnectedContainer(
+            transcriber: transcriber)
         try await container.downloadVoiceModel(.tiny)
 
         try await container.startVoiceRecording(mode: .shellCommand)
@@ -248,7 +286,8 @@ final class VoiceAppTests: XCTestCase {
         XCTAssertTrue(preview.decision.isBlocked)
 
         // Edit text to a safe command
-        preview.updateText("ls -l /tmp", router: container.voiceRouter, hostPolicy: host.voicePolicy)
+        preview.updateText(
+            "ls -l /tmp", router: container.voiceRouter, hostPolicy: host.voicePolicy)
         XCTAssertEqual(preview.decision, .manualSendRequired(command: "ls -l /tmp"))
         XCTAssertTrue(preview.isEdited)
 
@@ -316,12 +355,10 @@ final class VoiceAppTests: XCTestCase {
         let (container, _, _) = try await makeConnectedContainer(host: host)
         try await container.downloadVoiceModel(.tiny)
 
-        let composer = VoiceComposer().environmentObject(container)
-        let controller = UIHostingController(rootView: composer)
-        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
-        window.rootViewController = controller
-        window.makeKeyAndVisible()
-        controller.view.layoutIfNeeded()
+        let (_, controller) = hostInWindow(
+            VoiceComposer().environmentObject(container),
+            size: CGSize(width: 393, height: 852)
+        )
 
         XCTAssertGreaterThan(controller.view.bounds.width, 0)
         XCTAssertGreaterThan(controller.view.bounds.height, 0)
@@ -331,12 +368,10 @@ final class VoiceAppTests: XCTestCase {
         let (container, _, _) = try await makeConnectedContainer()
         try await container.downloadVoiceModel(.tiny)
 
-        let composer = VoiceComposer().environmentObject(container)
-        let controller = UIHostingController(rootView: composer)
-        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
-        window.rootViewController = controller
-        window.makeKeyAndVisible()
-        controller.view.layoutIfNeeded()
+        let (_, controller) = hostInWindow(
+            VoiceComposer().environmentObject(container),
+            size: CGSize(width: 393, height: 852)
+        )
 
         // Before recording: container is not recording
         XCTAssertFalse(container.isRecordingVoice)
@@ -363,19 +398,22 @@ final class VoiceAppTests: XCTestCase {
 
         let prompt = "restart the web service"
         let transcriber = DemoTranscriber(transcript: prompt)
-        let (container, mockConnection, _) = try await makeConnectedContainer(host: prodHost, transcriber: transcriber)
+        let (container, mockConnection, _) = try await makeConnectedContainer(
+            host: prodHost, transcriber: transcriber)
         try await container.downloadVoiceModel(.tiny)
 
         try await container.startVoiceRecording(mode: .agentMessage)
         let preview = try await container.stopVoiceRecording(mode: .agentMessage)
 
         // 1. Unconfirmed dispatch to production host must fail
-        let unconfirmed = await container.sendAgentMessage(preview: preview, confirmedProduction: false)
+        let unconfirmed = await container.sendAgentMessage(
+            preview: preview, confirmedProduction: false)
         XCTAssertFalse(unconfirmed, "Unconfirmed send to production host must fail")
         XCTAssertEqual(mockConnection.sentData.count, 0)
 
         // 2. Confirmed dispatch to production host succeeds
-        let confirmed = await container.sendAgentMessage(preview: preview, confirmedProduction: true)
+        let confirmed = await container.sendAgentMessage(
+            preview: preview, confirmedProduction: true)
         XCTAssertTrue(confirmed)
         XCTAssertEqual(mockConnection.sentData.count, 1)
         XCTAssertEqual(mockConnection.sentData.first, Data((prompt + "\n").utf8))
@@ -386,7 +424,8 @@ final class VoiceAppTests: XCTestCase {
     func testTerminalRedactionPreservesSecretHidingDuringVoiceWorkflow() async throws {
         let secretValue = "superSecretAPIKey12345"
         let credStore = InMemoryCredentialStore()
-        let identity = try IdentityDescriptor(name: "TestKey", kind: .password, keychainReference: "ref_1")
+        let identity = try IdentityDescriptor(
+            name: "TestKey", kind: .password, keychainReference: "ref_1")
         try await credStore.save(Data(secretValue.utf8), reference: identity.keychainReference)
 
         let host = try Host(
@@ -409,7 +448,9 @@ final class VoiceAppTests: XCTestCase {
         try await container.catalog.save(identity)
         try await container.catalog.save(host)
 
-        let challenge = HostKeyChallenge(hostname: host.hostname, port: host.port, algorithm: "ssh-ed25519", fingerprint: "SHA256:fingerprint")
+        let challenge = HostKeyChallenge(
+            hostname: host.hostname, port: host.port, algorithm: "ssh-ed25519",
+            fingerprint: "SHA256:fingerprint")
         await container.trustStore.save(challenge)
         await container.connect(to: host)
 
@@ -425,21 +466,7 @@ final class VoiceAppTests: XCTestCase {
 
     func testAudioFileGuaranteedDeletionOnSuccess() async throws {
         var recordedHandleURL: URL?
-        final class CapturingRecorder: AudioRecorder, @unchecked Sendable {
-            var onStop: ((URL) -> Void)?
-            func start() async throws {}
-            func stop() async throws -> AudioRecordingHandle {
-                let handle = try AudioRecordingHandle.createTemporary(fileExtension: "wav")
-                try Data("synthetic-bytes".utf8).write(to: handle.fileURL)
-                onStop?(handle.url)
-                var finalH = handle
-                finalH.duration = 1.0
-                return finalH
-            }
-            func cancel() async {}
-        }
-
-        let capturer = CapturingRecorder()
+        let capturer = CapturingAudioRecorder()
         capturer.onStop = { url in
             recordedHandleURL = url
         }
@@ -476,27 +503,14 @@ final class VoiceAppTests: XCTestCase {
 
     func testAudioFileGuaranteedDeletionOnError() async throws {
         var recordedHandleURL: URL?
-        final class CapturingRecorder: AudioRecorder, @unchecked Sendable {
-            var onStop: ((URL) -> Void)?
-            func start() async throws {}
-            func stop() async throws -> AudioRecordingHandle {
-                let handle = try AudioRecordingHandle.createTemporary(fileExtension: "wav")
-                try Data("synthetic-bytes".utf8).write(to: handle.fileURL)
-                onStop?(handle.url)
-                var finalH = handle
-                finalH.duration = 1.0
-                return finalH
-            }
-            func cancel() async {}
-        }
-
-        let capturer = CapturingRecorder()
+        let capturer = CapturingAudioRecorder()
         capturer.onStop = { url in
             recordedHandleURL = url
         }
 
         let failingTranscriber = DemoTranscriber()
-        failingTranscriber.setSimulateError(TranscriptionError.transcriptionFailed(reason: "forced failure"))
+        failingTranscriber.setSimulateError(
+            TranscriptionError.transcriptionFailed(reason: "forced failure"))
 
         let (container, _, _) = try await makeConnectedContainer(
             transcriber: failingTranscriber,
@@ -546,7 +560,9 @@ final class VoiceAppTests: XCTestCase {
         let defaultsDict = UserDefaults.standard.dictionaryRepresentation()
         for (key, val) in defaultsDict {
             if let stringVal = val as? String {
-                XCTAssertFalse(stringVal.contains(transcript), "Transcript must never leak into UserDefaults key '\(key)'")
+                XCTAssertFalse(
+                    stringVal.contains(transcript),
+                    "Transcript must never leak into UserDefaults key '\(key)'")
             }
         }
     }
@@ -615,8 +631,12 @@ final class VoiceAppTests: XCTestCase {
         try await Task.sleep(nanoseconds: 200_000_000)
 
         // Stale transcription must NOT have resurrected state to .preview!
-        XCTAssertEqual(container.speechState, .cancelled, "State must remain .cancelled and not resurrect to preview")
-        XCTAssertNil(container.activeVoicePreview, "Active preview must not be resurrected by stale completion")
+        XCTAssertEqual(
+            container.speechState, .cancelled,
+            "State must remain .cancelled and not resurrect to preview")
+        XCTAssertNil(
+            container.activeVoicePreview,
+            "Active preview must not be resurrected by stale completion")
         XCTAssertFalse(container.isTranscribingVoice)
         _ = try? await stopTask.value
     }
@@ -666,21 +686,26 @@ final class VoiceAppTests: XCTestCase {
 
         // Create ApprovalSheet with onApproved callback as wired in VoiceComposer
         var onApprovedCalled = false
-        let sheet = ApprovalSheet(command: "reboot", onApproved: {
-            onApprovedCalled = true
-            container.resetVoiceState()
-        })
+        let sheet = ApprovalSheet(
+            command: "reboot",
+            onApproved: {
+                onApprovedCalled = true
+                container.resetVoiceState()
+            })
         _ = sheet.environmentObject(container)
 
         // Execute send with approval via container
         let sent = await container.sendValidatedCommand("reboot\n", approved: true)
         XCTAssertTrue(sent)
-        XCTAssertTrue(connection.sentData.contains { String(decoding: $0, as: UTF8.self).contains("reboot") })
+        XCTAssertTrue(
+            connection.sentData.contains { String(decoding: $0, as: UTF8.self).contains("reboot") })
 
         // When approval succeeds, onApproved callback resets voice state
         sheet.onApproved?()
         XCTAssertTrue(onApprovedCalled)
-        XCTAssertNil(container.activeVoicePreview, "Voice state must be reset after approved command is sent")
+        XCTAssertNil(
+            container.activeVoicePreview, "Voice state must be reset after approved command is sent"
+        )
         XCTAssertEqual(container.speechState, .idle)
     }
 
@@ -721,7 +746,9 @@ final class VoiceAppTests: XCTestCase {
     func testPermissionDeniedHandling() async throws {
         actor DeniedRecorder: AudioRecorder {
             func start() async throws { throw AudioRecorderError.permissionDenied }
-            func stop() async throws -> AudioRecordingHandle { throw AudioRecorderError.permissionDenied }
+            func stop() async throws -> AudioRecordingHandle {
+                throw AudioRecorderError.permissionDenied
+            }
             func cancel() async {}
         }
 
@@ -782,14 +809,17 @@ final class VoiceAppTests: XCTestCase {
 
         // 1. Explicit selection of Apple Speech
         container.selectVoiceProvider(id: VoiceProviderRegistry.appleSpeechProviderID)
-        XCTAssertEqual(container.selectedVoiceProviderID, VoiceProviderRegistry.appleSpeechProviderID)
+        XCTAssertEqual(
+            container.selectedVoiceProviderID, VoiceProviderRegistry.appleSpeechProviderID)
         XCTAssertFalse(container.isWhisperSelected)
         XCTAssertEqual(container.selectedProviderDisplayName, "Apple Speech")
 
         // 2. Reject unknown provider
         container.selectVoiceProvider(id: "cloudGoogleSpeech")
         XCTAssertNotNil(container.voiceErrorMessage)
-        XCTAssertEqual(container.selectedVoiceProviderID, VoiceProviderRegistry.appleSpeechProviderID, "Unknown provider must be rejected")
+        XCTAssertEqual(
+            container.selectedVoiceProviderID, VoiceProviderRegistry.appleSpeechProviderID,
+            "Unknown provider must be rejected")
     }
 
     func testDownloadRequiredStateWhenNoWhisperModelInstalled() async throws {
@@ -846,12 +876,10 @@ final class VoiceAppTests: XCTestCase {
         let (container, _, _) = try await makeConnectedContainer()
         try await container.downloadVoiceModel(.tiny)
 
-        let view = VoiceComposer().environmentObject(container)
-        let controller = UIHostingController(rootView: view)
-        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
-        window.rootViewController = controller
-        window.makeKeyAndVisible()
-        controller.view.layoutIfNeeded()
+        let (_, controller) = hostInWindow(
+            VoiceComposer().environmentObject(container),
+            size: CGSize(width: 393, height: 852)
+        )
 
         XCTAssertGreaterThan(controller.view.bounds.width, 0)
         XCTAssertGreaterThan(controller.view.bounds.height, 0)
@@ -875,12 +903,10 @@ final class VoiceAppTests: XCTestCase {
     func testVoiceSettingsAccessibilityElements() async throws {
         // NOTE: Verifies settings view tree instantiation and layout bounds.
         let (container, _, _) = try await makeConnectedContainer()
-        let view = VoiceSettingsView().environmentObject(container)
-        let controller = UIHostingController(rootView: view)
-        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
-        window.rootViewController = controller
-        window.makeKeyAndVisible()
-        controller.view.layoutIfNeeded()
+        let (_, controller) = hostInWindow(
+            VoiceSettingsView().environmentObject(container),
+            size: CGSize(width: 393, height: 852)
+        )
 
         XCTAssertGreaterThan(controller.view.bounds.width, 0)
         XCTAssertGreaterThan(controller.view.bounds.height, 0)
@@ -896,18 +922,17 @@ final class VoiceAppTests: XCTestCase {
         try await container.downloadVoiceModel(.tiny)
 
         for size in [DynamicTypeSize.small, DynamicTypeSize.large, DynamicTypeSize.accessibility3] {
-            let view = VoiceComposer()
-                .environmentObject(container)
-                .environment(\.dynamicTypeSize, size)
-            let controller = UIHostingController(rootView: view)
-            let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
-            window.rootViewController = controller
-            window.makeKeyAndVisible()
-            controller.view.layoutIfNeeded()
+            let (_, controller) = hostInWindow(
+                VoiceComposer()
+                    .environmentObject(container)
+                    .environment(\.dynamicTypeSize, size),
+                size: CGSize(width: 393, height: 852)
+            )
 
             XCTAssertGreaterThan(controller.view.bounds.width, 0, "Width must be > 0 at \(size)")
             XCTAssertGreaterThan(controller.view.bounds.height, 0, "Height must be > 0 at \(size)")
-            XCTAssertGreaterThan(controller.view.subviews.count, 0, "Subviews must be non-empty at \(size)")
+            XCTAssertGreaterThan(
+                controller.view.subviews.count, 0, "Subviews must be non-empty at \(size)")
         }
     }
 
@@ -917,28 +942,24 @@ final class VoiceAppTests: XCTestCase {
         try await container.downloadVoiceModel(.tiny)
 
         // Compact width (iPhone: 393 x 852)
-        let compactView = VoiceComposer()
-            .environmentObject(container)
-            .environment(\.horizontalSizeClass, .compact)
-        let compactController = UIHostingController(rootView: compactView)
-        let iphoneWindow = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
-        iphoneWindow.rootViewController = compactController
-        iphoneWindow.makeKeyAndVisible()
-        compactController.view.layoutIfNeeded()
+        let (_, compactController) = hostInWindow(
+            VoiceComposer()
+                .environmentObject(container)
+                .environment(\.horizontalSizeClass, .compact),
+            size: CGSize(width: 393, height: 852)
+        )
 
         XCTAssertEqual(compactController.view.bounds.width, 393)
         XCTAssertEqual(compactController.view.bounds.height, 852)
         XCTAssertGreaterThan(compactController.view.subviews.count, 0)
 
         // Regular width (iPad: 820 x 1180)
-        let regularView = VoiceComposer()
-            .environmentObject(container)
-            .environment(\.horizontalSizeClass, .regular)
-        let regularController = UIHostingController(rootView: regularView)
-        let ipadWindow = UIWindow(frame: CGRect(x: 0, y: 0, width: 820, height: 1180))
-        ipadWindow.rootViewController = regularController
-        ipadWindow.makeKeyAndVisible()
-        regularController.view.layoutIfNeeded()
+        let (_, regularController) = hostInWindow(
+            VoiceComposer()
+                .environmentObject(container)
+                .environment(\.horizontalSizeClass, .regular),
+            size: CGSize(width: 820, height: 1180)
+        )
 
         XCTAssertEqual(regularController.view.bounds.width, 820)
         XCTAssertEqual(regularController.view.bounds.height, 1180)

@@ -141,28 +141,32 @@ struct PortForwardingRuleEditorSheet: View {
         _name = State(initialValue: existingRule?.name ?? "")
         _type = State(initialValue: existingRule?.type ?? .local)
         _localHost = State(initialValue: existingRule?.localHost ?? "127.0.0.1")
-        _localPort = State(initialValue: existingRule != nil ? String(existingRule!.localPort) : "")
+        _localPort = State(initialValue: existingRule.map { String($0.localPort) } ?? "")
         _remoteHost = State(initialValue: existingRule?.remoteHost ?? "")
-        _remotePort = State(initialValue: existingRule?.remotePort != nil ? String(existingRule!.remotePort!) : "")
+        _remotePort = State(initialValue: existingRule?.remotePort.map(String.init) ?? "")
         _enabled = State(initialValue: existingRule?.enabled ?? true)
     }
 
     private var isNonLoopback: Bool {
         let trimmed = localHost.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed != "127.0.0.1" && trimmed != "::1" && trimmed.lowercased() != "localhost" && !trimmed.isEmpty
+        return trimmed != "127.0.0.1" && trimmed != "::1" && trimmed.lowercased() != "localhost"
+            && !trimmed.isEmpty
     }
 
     private var isFormValid: Bool {
-        guard !localHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
-        guard let lPort = UInt16(localPort), lPort > 0 else { return false }
-        if type == .local {
-            guard !remoteHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
-            guard let rPort = UInt16(remotePort), rPort > 0 else { return false }
-        } else if type == .remote {
-            guard !remoteHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
-            guard let _ = UInt16(remotePort) else { return false }
+        guard !localHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            let lPort = UInt16(localPort), lPort > 0
+        else { return false }
+        switch type {
+        case .dynamic:
+            return true
+        case .local:
+            return !remoteHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && (UInt16(remotePort) ?? 0) > 0
+        case .remote:
+            return !remoteHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && UInt16(remotePort) != nil
         }
-        return true
     }
 
     var body: some View {
@@ -207,12 +211,16 @@ struct PortForwardingRuleEditorSheet: View {
                         HStack(alignment: .top, spacing: 8) {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .foregroundStyle(.orange)
-                            Text("Binding to a non-loopback address will expose this tunnel to other devices on your local network.")
-                                .font(.caption)
-                                .foregroundStyle(.orange)
+                            Text(
+                                "Binding to a non-loopback address will expose this tunnel to other devices on your local network."
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.orange)
                         }
                         .accessibilityElement(children: .combine)
-                        .accessibilityLabel("Warning: Binding to a non-loopback address will expose this tunnel to other devices on your local network.")
+                        .accessibilityLabel(
+                            "Warning: Binding to a non-loopback address will expose this tunnel to other devices on your local network."
+                        )
                         .accessibilityIdentifier("non-loopback-warning")
                     }
                 }
@@ -225,12 +233,16 @@ struct PortForwardingRuleEditorSheet: View {
                             .accessibilityIdentifier("rule-remote-host-field")
                             .accessibilityLabel("Remote host")
 
-                        TextField(type == .remote ? "Remote Port (0 for auto, 1-65535)" : "Remote Port (1-65535)", text: $remotePort)
-                            .keyboardType(.numberPad)
-                            .autocorrectionDisabled()
-                            .textInputAutocapitalization(.never)
-                            .accessibilityIdentifier("rule-remote-port-field")
-                            .accessibilityLabel("Remote port")
+                        TextField(
+                            type == .remote
+                                ? "Remote Port (0 for auto, 1-65535)" : "Remote Port (1-65535)",
+                            text: $remotePort
+                        )
+                        .keyboardType(.numberPad)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .accessibilityIdentifier("rule-remote-port-field")
+                        .accessibilityLabel("Remote port")
                     }
                 }
 
@@ -265,7 +277,9 @@ struct PortForwardingRuleEditorSheet: View {
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
                     Button {
-                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                        UIApplication.shared.sendAction(
+                            #selector(UIResponder.resignFirstResponder), to: nil, from: nil,
+                            for: nil)
                     } label: {
                         Label("Dismiss Keyboard", systemImage: "keyboard.chevron.compact.down")
                     }
@@ -280,11 +294,14 @@ struct PortForwardingRuleEditorSheet: View {
     private var typeDescription: String {
         switch type {
         case .local:
-            return "Local forwarding (-L): forward traffic from a local port on your device through SSH to a remote server."
+            return
+                "Local forwarding (-L): forward traffic from a local port on your device through SSH to a remote server."
         case .remote:
-            return "Remote forwarding (-R): forward traffic from a port on the remote server through SSH to your local machine or network."
+            return
+                "Remote forwarding (-R): forward traffic from a port on the remote server through SSH to your local machine or network."
         case .dynamic:
-            return "Dynamic forwarding (-D): creates a local SOCKS5 proxy on your device that routes any connection through the SSH host."
+            return
+                "Dynamic forwarding (-D): creates a local SOCKS5 proxy on your device that routes any connection through the SSH host."
         }
     }
 
@@ -305,7 +322,8 @@ struct PortForwardingRuleEditorSheet: View {
                 validationErrorMessage = "Remote host is required for this rule type."
                 return
             }
-            guard let remotePortNumber = UInt16(remotePort), (type == .remote || remotePortNumber > 0) else {
+            guard let remotePortNumber = UInt16(remotePort), type == .remote || remotePortNumber > 0
+            else {
                 validationErrorMessage = "Invalid remote port. Port must be between 1 and 65535."
                 return
             }
@@ -352,19 +370,13 @@ struct PortForwardingRuleRow: View {
                     Text(rule.name)
                         .appRowTitle()
                     Spacer()
-                    PortForwardingTypeBadge(type: rule.type)
-                    if isConnected {
-                        ForwardingStatusPill(status: effectiveStatus)
-                    }
+                    ruleBadges
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     Text(rule.name)
                         .appRowTitle()
                     HStack {
-                        PortForwardingTypeBadge(type: rule.type)
-                        if isConnected {
-                            ForwardingStatusPill(status: effectiveStatus)
-                        }
+                        ruleBadges
                     }
                 }
             }
@@ -375,17 +387,24 @@ struct PortForwardingRuleRow: View {
                 .foregroundStyle(.secondary)
 
             // Live traffic statistics if active
-            if let state = liveState, state.status == .active || state.bytesSent > 0 || state.bytesReceived > 0 {
+            if let state = liveState,
+                state.status == .active || state.bytesSent > 0 || state.bytesReceived > 0
+            {
                 HStack(spacing: 12) {
                     Label("\(state.activeConnectionsCount) active conn", systemImage: "link")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                    Label(trafficString(sent: state.bytesSent, recv: state.bytesReceived), systemImage: "arrow.up.arrow.down")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                    Label(
+                        trafficString(sent: state.bytesSent, recv: state.bytesReceived),
+                        systemImage: "arrow.up.arrow.down"
+                    )
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
                 }
                 .accessibilityElement(children: .combine)
-                .accessibilityLabel("Traffic: \(state.activeConnectionsCount) active connections, \(trafficString(sent: state.bytesSent, recv: state.bytesReceived))")
+                .accessibilityLabel(
+                    "Traffic: \(state.activeConnectionsCount) active connections, \(trafficString(sent: state.bytesSent, recv: state.bytesReceived))"
+                )
             }
 
             // Error notice if failed
@@ -426,6 +445,14 @@ struct PortForwardingRuleRow: View {
         .accessibilityIdentifier("forwarding-rule-row-\(rule.id)")
     }
 
+    @ViewBuilder
+    private var ruleBadges: some View {
+        PortForwardingTypeBadge(type: rule.type)
+        if isConnected {
+            ForwardingStatusPill(status: effectiveStatus)
+        }
+    }
+
     private var effectiveStatus: ForwardingStatus {
         liveState?.status ?? .stopped
     }
@@ -462,7 +489,8 @@ struct PortForwardingSheet: View {
     // Combine configured rules and rules that might be running dynamically
     var allRules: [PortForwardingRule] {
         var result = configuredRules
-        for session in container.forwardingSessions where session.status == .active || session.status == .starting {
+        for session in container.forwardingSessions
+        where session.status == .active || session.status == .starting {
             if !result.contains(where: { $0.id == session.ruleID }) {
                 result.append(session.rule)
             }
@@ -477,7 +505,9 @@ struct PortForwardingSheet: View {
                     ContentUnavailableView(
                         "No Port Forwarders",
                         systemImage: "arrow.triangle.swap",
-                        description: Text("Add a port forwarding rule to securely tunnel local or remote TCP traffic through this SSH connection.")
+                        description: Text(
+                            "Add a port forwarding rule to securely tunnel local or remote TCP traffic through this SSH connection."
+                        )
                     )
                 } else {
                     List {
@@ -506,7 +536,9 @@ struct PortForwardingSheet: View {
 
                         Section(header: Text("Tunnels (\(allRules.count))")) {
                             ForEach(allRules) { rule in
-                                let liveState = container.forwardingSessions.first(where: { $0.ruleID == rule.id })
+                                let liveState = container.forwardingSessions.first(where: {
+                                    $0.ruleID == rule.id
+                                })
                                 PortForwardingRuleRow(
                                     rule: rule,
                                     liveState: liveState,
@@ -525,7 +557,8 @@ struct PortForwardingSheet: View {
                                     if let host = container.activeHost {
                                         Button("Delete Rule", role: .destructive) {
                                             Task {
-                                                try? await container.removeForwardingRule(ruleID: rule.id, for: host)
+                                                try? await container.removeForwardingRule(
+                                                    ruleID: rule.id, for: host)
                                             }
                                         }
                                     }
@@ -592,7 +625,9 @@ struct PortForwardingSheet: View {
                 }
             } message: {
                 if let rule = pendingNonLoopbackApprovalRule {
-                    Text("Binding to \(rule.localHost) will allow other devices on your local network to connect through this tunnel.")
+                    Text(
+                        "Binding to \(rule.localHost) will allow other devices on your local network to connect through this tunnel."
+                    )
                 }
             }
         }
@@ -611,14 +646,15 @@ struct PortForwardingSheet: View {
 
     private func handleSaveRule(_ rule: PortForwardingRule) {
         guard let host = container.activeHost else { return }
-        if isConnected && rule.enabled && rule.requiresNonLoopbackApproval {
-            Task {
-                try? await container.addForwardingRule(rule, for: host, autoStartIfConnected: false)
+        let needsApproval = isConnected && rule.enabled && rule.requiresNonLoopbackApproval
+        Task {
+            try? await container.addForwardingRule(
+                rule,
+                for: host,
+                autoStartIfConnected: isConnected && !needsApproval
+            )
+            if needsApproval {
                 pendingNonLoopbackApprovalRule = rule
-            }
-        } else {
-            Task {
-                try? await container.addForwardingRule(rule, for: host, autoStartIfConnected: isConnected)
             }
         }
     }

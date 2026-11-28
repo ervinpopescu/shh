@@ -1,47 +1,32 @@
-import XCTest
-import SwiftUI
-@testable import Shh
 import ShhCore
 import ShhSSH
+import SwiftUI
+import XCTest
+
+@testable import Shh
+
 #if canImport(FileProvider)
 import FileProvider
 #endif
 
-private final class SafeBox<T>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var _value: T
-
-    init(_ value: T) {
-        self._value = value
-    }
-
-    var value: T {
-        lock.lock()
-        defer { lock.unlock() }
-        return _value
-    }
-
-    func mutate(_ transform: (inout T) -> Void) {
-        lock.lock()
-        defer { lock.unlock() }
-        transform(&_value)
-    }
-}
-
 @MainActor
 final class Milestone10AppTests: XCTestCase {
 
-    private var tempDirectory: URL!
-
-    override func setUp() async throws {
-        try await super.setUp()
-        tempDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("M10Tests_\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: tempDirectory, withIntermediateDirectories: true)
-    }
-
-    override func tearDown() async throws {
-        try? FileManager.default.removeItem(at: tempDirectory)
-        try await super.tearDown()
+    private func makeDemoContainerWithTempGroup(
+        appGroupIdentifier: String = "group.test.m10",
+        domainAdder: FileProviderManagerHelper.DomainAdder? = nil,
+        domainRemover: FileProviderManagerHelper.DomainRemover? = nil,
+        domainLister: FileProviderManagerHelper.DomainLister? = nil
+    ) throws -> (container: AppContainer, tempDirectory: URL) {
+        let directory = try makeTemporaryDirectory(prefix: "M10Tests")
+        let helper = FileProviderManagerHelper(
+            appGroupIdentifier: appGroupIdentifier,
+            containerURL: directory,
+            domainAdder: domainAdder,
+            domainRemover: domainRemover,
+            domainLister: domainLister
+        )
+        return (AppContainer.demo(fileProviderHelper: helper), directory)
     }
 
     // MARK: - 1. Domain Registration & Mosh Rejection
@@ -55,11 +40,7 @@ final class Milestone10AppTests: XCTestCase {
             connection: .mosh(MoshOptions(serverCommand: "mosh-server"))
         )
 
-        let helper = FileProviderManagerHelper(
-            appGroupIdentifier: "group.test.m10",
-            containerURL: tempDirectory
-        )
-        let container = AppContainer.demo(fileProviderHelper: helper)
+        let (container, _) = try makeDemoContainerWithTempGroup()
         try await container.catalog.save(moshHost)
 
         do {
@@ -84,30 +65,30 @@ final class Milestone10AppTests: XCTestCase {
             connection: .ssh(SSHOptions())
         )
 
-        let registeredBox = SafeBox<[String]>([])
-        let removedBox = SafeBox<[String]>([])
+        let registeredBox = LockedValue<[String]>([])
+        let removedBox = LockedValue<[String]>([])
 
-        let helper = FileProviderManagerHelper(
-            appGroupIdentifier: "group.test.m10",
-            containerURL: tempDirectory,
+        let (container, _) = try makeDemoContainerWithTempGroup(
             domainAdder: { domain in
-                registeredBox.mutate { $0.append(domain.identifier.rawValue) }
+                registeredBox.withLock { $0.append(domain.identifier.rawValue) }
             },
             domainRemover: { domain in
-                removedBox.mutate { $0.append(domain.identifier.rawValue) }
+                removedBox.withLock { $0.append(domain.identifier.rawValue) }
             },
             domainLister: {
-                registeredBox.value.map { NSFileProviderDomain(identifier: NSFileProviderDomainIdentifier($0), displayName: $0) }
+                registeredBox.value.map {
+                    NSFileProviderDomain(
+                        identifier: NSFileProviderDomainIdentifier($0), displayName: $0)
+                }
             }
         )
-
-        let container = AppContainer.demo(fileProviderHelper: helper)
         try await container.saveHost(standardHost)
 
         // Register domain
         try await container.registerFileProviderDomain(for: standardHost)
         XCTAssertTrue(registeredBox.value.contains(standardHost.id.uuidString))
-        XCTAssertTrue(container.registeredFileProviderDomainIDs.contains(standardHost.id.uuidString))
+        XCTAssertTrue(
+            container.registeredFileProviderDomainIDs.contains(standardHost.id.uuidString))
         XCTAssertNil(container.fileProviderDomainError)
 
         // Unregister domain
@@ -123,19 +104,18 @@ final class Milestone10AppTests: XCTestCase {
             username: "user"
         )
 
-        let helper = FileProviderManagerHelper(
-            appGroupIdentifier: "group.test.m10",
-            containerURL: tempDirectory,
+        let (container, _) = try makeDemoContainerWithTempGroup(
             domainAdder: { _ in
                 throw NSError(
                     domain: NSCocoaErrorDomain,
                     code: 4099,
-                    userInfo: [NSLocalizedDescriptionKey: "The application is missing com.apple.developer.fileprovider entitlement"]
+                    userInfo: [
+                        NSLocalizedDescriptionKey:
+                            "The application is missing com.apple.developer.fileprovider entitlement"
+                    ]
                 )
             }
         )
-
-        let container = AppContainer.demo(fileProviderHelper: helper)
 
         do {
             try await container.registerFileProviderDomain(for: host)
@@ -152,11 +132,7 @@ final class Milestone10AppTests: XCTestCase {
     // MARK: - 2. Host CRUD and Permanent Trust Synchronization
 
     func testHostCreateUpdateDeleteSyncsSharedStateAtomically() async throws {
-        let helper = FileProviderManagerHelper(
-            appGroupIdentifier: "group.test.m10",
-            containerURL: tempDirectory
-        )
-        let container = AppContainer.demo(fileProviderHelper: helper)
+        let (container, tempDirectory) = try makeDemoContainerWithTempGroup()
 
         let host = try Host(
             name: "Sync Server",
@@ -169,7 +145,9 @@ final class Milestone10AppTests: XCTestCase {
         try await container.saveHost(host)
 
         let snapshotFile = tempDirectory.appendingPathComponent("catalogs/snapshot.json")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: snapshotFile.path), "snapshot.json must exist after saveHost")
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: snapshotFile.path),
+            "snapshot.json must exist after saveHost")
 
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
@@ -184,22 +162,22 @@ final class Milestone10AppTests: XCTestCase {
 
         let data2 = try Data(contentsOf: snapshotFile)
         let snapshot2 = try decoder.decode(CatalogSnapshot.self, from: data2)
-        XCTAssertTrue(snapshot2.hosts.contains(where: { $0.id == host.id && $0.name == "Renamed Sync Server" }))
+        XCTAssertTrue(
+            snapshot2.hosts.contains(where: { $0.id == host.id && $0.name == "Renamed Sync Server" }
+            ))
 
         // 3. Delete Host
         try await container.deleteHost(id: host.id)
 
         let data3 = try Data(contentsOf: snapshotFile)
         let snapshot3 = try decoder.decode(CatalogSnapshot.self, from: data3)
-        XCTAssertFalse(snapshot3.hosts.contains(where: { $0.id == host.id }), "Deleted host must be removed from snapshot.json")
+        XCTAssertFalse(
+            snapshot3.hosts.contains(where: { $0.id == host.id }),
+            "Deleted host must be removed from snapshot.json")
     }
 
     func testPermanentTrustChangeUpdatesSharedKnownHosts() async throws {
-        let helper = FileProviderManagerHelper(
-            appGroupIdentifier: "group.test.m10",
-            containerURL: tempDirectory
-        )
-        let container = AppContainer.demo(fileProviderHelper: helper)
+        let (container, tempDirectory) = try makeDemoContainerWithTempGroup()
 
         let targetHost = try Host(
             name: "Trust Server",
@@ -217,7 +195,9 @@ final class Milestone10AppTests: XCTestCase {
         await container.approvePendingHostKey(permanently: true)
 
         let knownHostsFile = tempDirectory.appendingPathComponent("catalogs/known_hosts.json")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: knownHostsFile.path), "known_hosts.json must exist after permanent approval")
+        XCTAssertTrue(
+            FileManager.default.fileExists(atPath: knownHostsFile.path),
+            "known_hosts.json must exist after permanent approval")
 
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
@@ -227,11 +207,7 @@ final class Milestone10AppTests: XCTestCase {
     }
 
     func testTemporaryTrustChangeDoesNotPersistToSharedKnownHosts() async throws {
-        let helper = FileProviderManagerHelper(
-            appGroupIdentifier: "group.test.m10",
-            containerURL: tempDirectory
-        )
-        let container = AppContainer.demo(fileProviderHelper: helper)
+        let (container, tempDirectory) = try makeDemoContainerWithTempGroup()
 
         let targetHost = try Host(
             name: "Temp Server",
@@ -252,9 +228,14 @@ final class Milestone10AppTests: XCTestCase {
         if FileManager.default.fileExists(atPath: knownHostsFile.path) {
             let data = try Data(contentsOf: knownHostsFile)
             let records = (try? JSONDecoder().decode([TrustRecord].self, from: data)) ?? []
-            XCTAssertFalse(records.contains(where: { $0.hostname == "temp.invalid" }), "Temporary trust must not persist into known_hosts.json")
+            XCTAssertFalse(
+                records.contains(where: { $0.hostname == "temp.invalid" }),
+                "Temporary trust must not persist into known_hosts.json")
         }
     }
+}
+
+extension Milestone10AppTests {
 
     // MARK: - 3. Vault Backup Export, Import, Preview, Merge, Replace
 
@@ -281,7 +262,9 @@ final class Milestone10AppTests: XCTestCase {
         XCTAssertEqual(preview.catalog.hosts.count, totalHosts)
 
         // Wrong passphrase detection
-        XCTAssertThrowsError(try container.previewVaultBackup(data: backupData, passphrase: "wrong-passphrase")) { error in
+        XCTAssertThrowsError(
+            try container.previewVaultBackup(data: backupData, passphrase: "wrong-passphrase")
+        ) { error in
             XCTAssertEqual(error as? VaultBackupError, .authenticationFailed)
         }
     }
@@ -306,7 +289,9 @@ final class Milestone10AppTests: XCTestCase {
         encoder.dateEncodingStrategy = .iso8601
         let tamperedData = try encoder.encode(backupEnvelope)
 
-        XCTAssertThrowsError(try container.previewVaultBackup(data: tamperedData, passphrase: passphrase)) { error in
+        XCTAssertThrowsError(
+            try container.previewVaultBackup(data: tamperedData, passphrase: passphrase)
+        ) { error in
             XCTAssertEqual(error as? VaultBackupError, .authenticationFailed)
         }
     }
@@ -327,8 +312,11 @@ final class Milestone10AppTests: XCTestCase {
         try await container.restoreCatalog(from: snapshotB, mode: .merge)
 
         let currentHosts = try await container.catalog.listHosts()
-        XCTAssertTrue(currentHosts.contains(where: { $0.id == hostA.id }), "Host A must be preserved after merge")
-        XCTAssertTrue(currentHosts.contains(where: { $0.id == hostB.id }), "Host B must be added after merge")
+        XCTAssertTrue(
+            currentHosts.contains(where: { $0.id == hostA.id }),
+            "Host A must be preserved after merge")
+        XCTAssertTrue(
+            currentHosts.contains(where: { $0.id == hostB.id }), "Host B must be added after merge")
     }
 
     func testVaultRestoreReplaceOverwritesEntireCatalog() async throws {
@@ -346,14 +334,19 @@ final class Milestone10AppTests: XCTestCase {
         try await container.restoreCatalog(from: snapshotNew, mode: .replace)
 
         let currentHosts = try await container.catalog.listHosts()
-        XCTAssertFalse(currentHosts.contains(where: { $0.id == oldHost.id }), "Old Host must be wiped on replace")
-        XCTAssertTrue(currentHosts.contains(where: { $0.id == newHost.id }), "New Host must be present on replace")
+        XCTAssertFalse(
+            currentHosts.contains(where: { $0.id == oldHost.id }),
+            "Old Host must be wiped on replace")
+        XCTAssertTrue(
+            currentHosts.contains(where: { $0.id == newHost.id }),
+            "New Host must be present on replace")
         XCTAssertEqual(currentHosts.count, 1)
     }
 
     // MARK: - 4. Security-Scoped Staging & Passphrase Clearing
 
     func testSecurityScopedStagingCopiesAndCleansUp() throws {
+        let tempDirectory = try makeTemporaryDirectory(prefix: "M10Staging")
         let sourceURL = tempDirectory.appendingPathComponent("external_backup.shhbackup")
         let testBytes = Data("encrypted-vault-payload".utf8)
         try testBytes.write(to: sourceURL)
@@ -397,7 +390,7 @@ final class Milestone10AppTests: XCTestCase {
             "BEGIN RSA PRIVATE KEY",
             "BEGIN PRIVATE KEY",
             "PuTTY-User-Key-File",
-            "password"
+            "password",
         ]
 
         for pattern in forbiddenPatterns {
@@ -420,22 +413,21 @@ final class Milestone10AppTests: XCTestCase {
         let hostA = try Host(name: "Host A", hostname: "a.test", username: "user")
         let hostB = try Host(name: "Host B", hostname: "b.test", username: "user")
 
-        let removedBox = SafeBox<[String]>([])
-        let registeredBox = SafeBox<[String]>([hostA.id.uuidString, hostB.id.uuidString])
+        let removedBox = LockedValue<[String]>([])
+        let registeredBox = LockedValue<[String]>([hostA.id.uuidString, hostB.id.uuidString])
 
-        let helper = FileProviderManagerHelper(
-            appGroupIdentifier: "group.test.m10",
-            containerURL: tempDirectory,
+        let (container, _) = try makeDemoContainerWithTempGroup(
             domainRemover: { domain in
-                removedBox.mutate { $0.append(domain.identifier.rawValue) }
-                registeredBox.mutate { $0.removeAll { id in id == domain.identifier.rawValue } }
+                removedBox.withLock { $0.append(domain.identifier.rawValue) }
+                registeredBox.withLock { $0.removeAll { id in id == domain.identifier.rawValue } }
             },
             domainLister: {
-                registeredBox.value.map { NSFileProviderDomain(identifier: NSFileProviderDomainIdentifier($0), displayName: $0) }
+                registeredBox.value.map {
+                    NSFileProviderDomain(
+                        identifier: NSFileProviderDomainIdentifier($0), displayName: $0)
+                }
             }
         )
-
-        let container = AppContainer.demo(fileProviderHelper: helper)
         try await container.saveHost(hostA)
         try await container.saveHost(hostB)
         await container.refreshRegisteredDomains()
@@ -449,12 +441,17 @@ final class Milestone10AppTests: XCTestCase {
         try await container.restoreCatalog(from: snapshotNew, mode: .replace)
 
         // Verify hostA was unregistered
-        XCTAssertTrue(removedBox.value.contains(hostA.id.uuidString), "Host A domain must be removed in replace mode")
-        XCTAssertFalse(container.registeredFileProviderDomainIDs.contains(hostA.id.uuidString), "Host A must not remain registered")
+        XCTAssertTrue(
+            removedBox.value.contains(hostA.id.uuidString),
+            "Host A domain must be removed in replace mode")
+        XCTAssertFalse(
+            container.registeredFileProviderDomainIDs.contains(hostA.id.uuidString),
+            "Host A must not remain registered")
     }
 
     func testVaultRestorePropagatesAppGroupSyncFailure() async throws {
         // Use a file as containerURL instead of directory to trigger write error
+        let tempDirectory = try makeTemporaryDirectory(prefix: "M10SyncFail")
         let fileAsContainer = tempDirectory.appendingPathComponent("not_a_dir")
         try Data("block".utf8).write(to: fileAsContainer)
 
@@ -511,7 +508,8 @@ final class Milestone10AppTests: XCTestCase {
     func testVaultBackupAndRestoreEndToEndWithPayloadPreservation() async throws {
         let container = AppContainer.demo(catalog: InMemoryCatalog(seedDemoData: false))
         let host1 = try Host(name: "Prod Server", hostname: "prod.example.com", username: "admin")
-        let host2 = try Host(name: "Staging Server", hostname: "staging.example.com", username: "deploy")
+        let host2 = try Host(
+            name: "Staging Server", hostname: "staging.example.com", username: "deploy")
         try await container.saveHost(host1)
         try await container.saveHost(host2)
 
@@ -554,10 +552,7 @@ final class Milestone10AppTests: XCTestCase {
 
     func testTerminalThemePickerAndSelection() {
         let container = AppContainer.demo()
-        let view = TerminalThemePickerView().environmentObject(container)
-        let hostingController = UIHostingController(rootView: view)
-        hostingController.loadViewIfNeeded()
-        XCTAssertNotNil(hostingController.view)
+        assertViewLoads(TerminalThemePickerView().environmentObject(container))
 
         for theme in TerminalThemePreset.allCases {
             container.setTerminalTheme(theme)

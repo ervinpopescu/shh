@@ -43,7 +43,8 @@ public actor DemoAudioRecorder: AudioRecorder {
         }
         _isRecording = false
 
-        let handle = try AudioRecordingHandle.createTemporary(fileExtension: VoiceAudioFormat.fileExtension)
+        let handle = try AudioRecordingHandle.createTemporary(
+            fileExtension: VoiceAudioFormat.fileExtension)
         let sampleData = VoiceAudioFormat.createSyntheticWavData(duration: 1.5)
         try sampleData.write(to: handle.fileURL)
         var finalHandle = handle
@@ -67,25 +68,19 @@ public final class DemoTranscriber: LocalTranscriber, @unchecked Sendable {
         self._simulateDelay = simulateDelay
     }
 
-    private func withLock<T>(_ body: () throws -> T) rethrows -> T {
-        lock.lock()
-        defer { lock.unlock() }
-        return try body()
-    }
-
     public var simulateDelay: TimeInterval {
-        get { withLock { _simulateDelay } }
-        set { withLock { _simulateDelay = newValue } }
+        get { lock.withLock { _simulateDelay } }
+        set { lock.withLock { _simulateDelay = newValue } }
     }
 
     public var simulateError: Error? {
-        get { withLock { _simulateError } }
-        set { withLock { _simulateError = newValue } }
+        get { lock.withLock { _simulateError } }
+        set { lock.withLock { _simulateError = newValue } }
     }
 
     public var transcript: String {
-        get { withLock { _transcript } }
-        set { withLock { _transcript = newValue } }
+        get { lock.withLock { _transcript } }
+        set { lock.withLock { _transcript = newValue } }
     }
 
     public func setTranscript(_ text: String) {
@@ -100,7 +95,7 @@ public final class DemoTranscriber: LocalTranscriber, @unchecked Sendable {
         recording: AudioRecordingHandle,
         progress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> String {
-        let (err, delay, text) = withLock { (_simulateError, _simulateDelay, _transcript) }
+        let (err, delay, text) = lock.withLock { (_simulateError, _simulateDelay, _transcript) }
 
         if let err {
             throw err
@@ -116,7 +111,7 @@ public final class DemoTranscriber: LocalTranscriber, @unchecked Sendable {
     }
 
     public func transcribe(audio: Data) async throws -> String {
-        let (err, text) = withLock { (_simulateError, _transcript) }
+        let (err, text) = lock.withLock { (_simulateError, _transcript) }
 
         if let err {
             throw err
@@ -142,7 +137,8 @@ public final class DemoWhisperDownloader: WhisperModelDownloading, @unchecked Se
         let targetDir = downloadBase.appendingPathComponent(tier.defaultModelID, isDirectory: true)
         try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
         let configFile = targetDir.appendingPathComponent("config.json")
-        try "{\"tier\":\"\(tier.rawValue)\",\"demo\":true}".data(using: .utf8)?.write(to: configFile)
+        try "{\"tier\":\"\(tier.rawValue)\",\"demo\":true}".data(using: .utf8)?.write(
+            to: configFile)
 
         progress?(1.0)
         return targetDir

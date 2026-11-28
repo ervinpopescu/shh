@@ -1,6 +1,7 @@
 import ShhCore
 import ShhSSH
 import SwiftUI
+
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -15,7 +16,7 @@ struct IdentityKindBadge: View {
             .font(.caption2.bold())
             .padding(.horizontal, 6)
             .padding(.vertical, 2)
-            .background(background)
+            .background(foreground.opacity(0.15))
             .foregroundStyle(foreground)
             .clipShape(Capsule())
             .accessibilityIdentifier("identity-kind-badge-\(kind.rawValue)")
@@ -26,14 +27,6 @@ struct IdentityKindBadge: View {
         case .privateKey: return "Ed25519 Key"
         case .password: return "Password"
         case .agent: return "Agent"
-        }
-    }
-
-    private var background: Color {
-        switch kind {
-        case .privateKey: return Color.purple.opacity(0.15)
-        case .password: return Color.orange.opacity(0.15)
-        case .agent: return Color.blue.opacity(0.15)
         }
     }
 
@@ -66,8 +59,8 @@ struct KeyManagementView: View {
             return identities
         }
         return identities.filter {
-            $0.name.localizedCaseInsensitiveContains(search) ||
-            ($0.publicFingerprint?.localizedCaseInsensitiveContains(search) ?? false)
+            $0.name.localizedCaseInsensitiveContains(search)
+                || ($0.publicFingerprint?.localizedCaseInsensitiveContains(search) ?? false)
         }
     }
 
@@ -78,9 +71,11 @@ struct KeyManagementView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("No SSH keys or credentials saved.")
                             .appRowTitle()
-                        Text("Generate or import an Ed25519 private key or save a password credential to authenticate with your remote hosts.")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                        Text(
+                            "Generate or import an Ed25519 private key or save a password credential to authenticate with your remote hosts."
+                        )
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
                         Button {
                             showingEditor = true
                         } label: {
@@ -122,9 +117,12 @@ struct KeyManagementView: View {
                 .accessibilityIdentifier("add-identity-button")
             }
         }
-        .sheet(isPresented: $showingEditor, onDismiss: {
-            Task { await reload() }
-        }) {
+        .sheet(
+            isPresented: $showingEditor,
+            onDismiss: {
+                Task { await reload() }
+            }
+        ) {
             IdentityEditorView()
                 .environmentObject(container)
         }
@@ -134,13 +132,7 @@ struct KeyManagementView: View {
         .refreshable {
             await reload()
         }
-        .alert("Error", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
-            Button("OK", role: .cancel) { errorMessage = nil }
-        } message: {
-            if let err = errorMessage {
-                Text(err)
-            }
-        }
+        .errorAlert($errorMessage)
     }
 
     private func reload() async {
@@ -199,7 +191,8 @@ struct IdentityRow: View {
         }
         .padding(.vertical, 2)
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(identity.name), \(identity.kind == .privateKey ? "Ed25519 Key" : "Password")")
+        .accessibilityLabel(
+            "\(identity.name), \(identity.kind == .privateKey ? "Ed25519 Key" : "Password")")
     }
 }
 
@@ -212,7 +205,6 @@ struct IdentityDetailView: View {
 
     @State private var publicKeyText: String = ""
     @State private var isLoadingKey: Bool = false
-    @State private var didCopy: Bool = false
     @State private var showingDeleteConfirm = false
     @State private var errorMessage: String?
 
@@ -223,7 +215,9 @@ struct IdentityDetailView: View {
                 LabeledContent("Type") {
                     IdentityKindBadge(kind: identity.kind)
                 }
-                LabeledContent("Created", value: identity.createdAt.formatted(date: .abbreviated, time: .shortened))
+                LabeledContent(
+                    "Created",
+                    value: identity.createdAt.formatted(date: .abbreviated, time: .shortened))
                 if let fp = identity.publicFingerprint {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Fingerprint")
@@ -247,28 +241,11 @@ struct IdentityDetailView: View {
                                 .foregroundStyle(.secondary)
                         }
                     } else if !publicKeyText.isEmpty {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(publicKeyText)
-                                .font(.caption.monospaced())
-                                .textSelection(.enabled)
-                                .padding(8)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(Color(.secondarySystemBackground))
-                                .clipShape(RoundedRectangle(cornerRadius: 6))
-                                .accessibilityIdentifier("identity-public-key-text")
-
-                            Button {
-                                copyPublicKey()
-                            } label: {
-                                HStack {
-                                    Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
-                                    Text(didCopy ? "Copied Public Key!" : "Copy Public Key")
-                                }
-                                .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .accessibilityIdentifier("copy-public-key-button")
-                        }
+                        PublicKeyCopySection(
+                            publicKey: publicKeyText,
+                            textIdentifier: "identity-public-key-text",
+                            buttonIdentifier: "copy-public-key-button"
+                        )
                     } else {
                         Text("Unable to load public key from Keychain.")
                             .font(.caption)
@@ -309,15 +286,11 @@ struct IdentityDetailView: View {
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Are you sure you want to delete '\(identity.name)'? Hosts using this credential will no longer have an associated identity.")
+            Text(
+                "Are you sure you want to delete '\(identity.name)'? Hosts using this credential will no longer have an associated identity."
+            )
         }
-        .alert("Error", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
-            Button("OK", role: .cancel) { errorMessage = nil }
-        } message: {
-            if let err = errorMessage {
-                Text(err)
-            }
-        }
+        .errorAlert($errorMessage)
     }
 
     private func loadPublicKey() async {
@@ -332,10 +305,43 @@ struct IdentityDetailView: View {
             // Keep inline warning in the view without presenting a blocking modal alert.
         }
     }
+}
+
+private struct PublicKeyCopySection: View {
+    let publicKey: String
+    let textIdentifier: String
+    let buttonIdentifier: String
+
+    @State private var didCopy = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(publicKey)
+                .font(.caption.monospaced())
+                .textSelection(.enabled)
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color(.secondarySystemBackground))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .accessibilityIdentifier(textIdentifier)
+
+            Button {
+                copyPublicKey()
+            } label: {
+                HStack {
+                    Image(systemName: didCopy ? "checkmark" : "doc.on.doc")
+                    Text(didCopy ? "Copied Public Key!" : "Copy Public Key")
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .accessibilityIdentifier(buttonIdentifier)
+        }
+    }
 
     private func copyPublicKey() {
         #if canImport(UIKit)
-        UIPasteboard.general.string = publicKeyText
+        UIPasteboard.general.string = publicKey
         #endif
         withAnimation {
             didCopy = true
@@ -344,6 +350,24 @@ struct IdentityDetailView: View {
             try? await Task.sleep(nanoseconds: 2_000_000_000)
             withAnimation {
                 didCopy = false
+            }
+        }
+    }
+}
+
+extension View {
+    fileprivate func errorAlert(_ errorMessage: Binding<String?>) -> some View {
+        alert(
+            "Error",
+            isPresented: Binding(
+                get: { errorMessage.wrappedValue != nil },
+                set: { if !$0 { errorMessage.wrappedValue = nil } }
+            )
+        ) {
+            Button("OK", role: .cancel) { errorMessage.wrappedValue = nil }
+        } message: {
+            if let err = errorMessage.wrappedValue {
+                Text(err)
             }
         }
     }
@@ -388,8 +412,6 @@ struct IdentityEditorView: View {
     // Generate
     @State private var comment: String = ""
     @State private var generatedPublicKey: String? = nil
-    @State private var newlyCreatedIdentity: IdentityDescriptor? = nil
-    @State private var didCopyGenerated: Bool = false
 
     // Import
     @State private var privateKeyText: String = ""
@@ -463,13 +485,7 @@ struct IdentityEditorView: View {
                     .accessibilityIdentifier("identity-editor-dismiss-keyboard-button")
                 }
             }
-            .alert("Error", isPresented: Binding(get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } })) {
-                Button("OK", role: .cancel) { errorMessage = nil }
-            } message: {
-                if let err = errorMessage {
-                    Text(err)
-                }
-            }
+            .errorAlert($errorMessage)
         }
         .editorSheetPresentation()
     }
@@ -484,9 +500,11 @@ struct IdentityEditorView: View {
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
                     .accessibilityIdentifier("identity-comment-field")
-                Text("Generates a new Curve25519 / Ed25519 SSH private key and saves it securely into the Keychain.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Text(
+                    "Generates a new Curve25519 / Ed25519 SSH private key and saves it securely into the Keychain."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
 
             Section {
@@ -502,7 +520,9 @@ struct IdentityEditorView: View {
                         }
                     }
                 }
-                .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isProcessing)
+                .disabled(
+                    name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isProcessing
+                )
                 .accessibilityIdentifier("generate-key-button")
             }
         }
@@ -520,9 +540,11 @@ struct IdentityEditorView: View {
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
                     .accessibilityIdentifier("identity-private-key-field")
-                Text("Paste an OpenSSH (-----BEGIN OPENSSH PRIVATE KEY-----) or PEM (-----BEGIN PRIVATE KEY-----) formatted Ed25519 private key.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Text(
+                    "Paste an OpenSSH (-----BEGIN OPENSSH PRIVATE KEY-----) or PEM (-----BEGIN PRIVATE KEY-----) formatted Ed25519 private key."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
 
             Section {
@@ -539,9 +561,9 @@ struct IdentityEditorView: View {
                     }
                 }
                 .disabled(
-                    name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                    privateKeyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                    isProcessing
+                    name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || privateKeyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        || isProcessing
                 )
                 .accessibilityIdentifier("import-key-button")
             }
@@ -577,9 +599,8 @@ struct IdentityEditorView: View {
                     }
                 }
                 .disabled(
-                    name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                    password.isEmpty ||
-                    isProcessing
+                    name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || password.isEmpty
+                        || isProcessing
                 )
                 .accessibilityIdentifier("save-password-button")
             }
@@ -596,26 +617,11 @@ struct IdentityEditorView: View {
                     .foregroundStyle(.secondary)
 
                 if let pubKey = generatedPublicKey {
-                    Text(pubKey)
-                        .font(.caption.monospaced())
-                        .textSelection(.enabled)
-                        .padding(8)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color(.secondarySystemBackground))
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                        .accessibilityIdentifier("generated-public-key-text")
-
-                    Button {
-                        copyGeneratedKey()
-                    } label: {
-                        HStack {
-                            Image(systemName: didCopyGenerated ? "checkmark" : "doc.on.doc")
-                            Text(didCopyGenerated ? "Copied Public Key!" : "Copy Public Key")
-                        }
-                        .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .accessibilityIdentifier("copy-generated-public-key-button")
+                    PublicKeyCopySection(
+                        publicKey: pubKey,
+                        textIdentifier: "generated-public-key-text",
+                        buttonIdentifier: "copy-generated-public-key-button"
+                    )
                 }
 
                 Text("Add this public key to the remote host's ~/.ssh/authorized_keys file.")
@@ -635,77 +641,54 @@ struct IdentityEditorView: View {
 
     // MARK: - Actions
 
-    private func generateEd25519Key() {
+    private func runIdentitySave(_ action: @escaping () async throws -> Void) {
         isProcessing = true
         Task {
             defer { isProcessing = false }
             do {
-                let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-                let trimmedComment = comment.trimmingCharacters(in: .whitespacesAndNewlines)
-                let effectiveComment = trimmedComment.isEmpty ? nil : trimmedComment
-                let keyComment = effectiveComment ?? trimmedName
-                let generated = Ed25519Parser.generateKeyPair(comment: keyComment)
-                let identity = try await container.createEd25519Identity(
-                    name: name,
-                    comment: effectiveComment,
-                    keyPair: generated
-                )
-                newlyCreatedIdentity = identity
-                generatedPublicKey = generated.openSSHPublicKey
-                onCreated?(identity)
+                try await action()
             } catch {
                 errorMessage = error.localizedDescription
             }
+        }
+    }
+
+    private func generateEd25519Key() {
+        runIdentitySave {
+            let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedComment = comment.trimmingCharacters(in: .whitespacesAndNewlines)
+            let effectiveComment = trimmedComment.isEmpty ? nil : trimmedComment
+            let keyComment = effectiveComment ?? trimmedName
+            let generated = Ed25519Parser.generateKeyPair(comment: keyComment)
+            let identity = try await container.createEd25519Identity(
+                name: name,
+                comment: effectiveComment,
+                keyPair: generated
+            )
+            generatedPublicKey = generated.openSSHPublicKey
+            onCreated?(identity)
         }
     }
 
     private func importPrivateKey() {
-        isProcessing = true
-        Task {
-            defer { isProcessing = false }
-            do {
-                let identity = try await container.importPrivateKeyIdentity(
-                    name: name,
-                    privateKeyText: privateKeyText
-                )
-                onCreated?(identity)
-                dismiss()
-            } catch {
-                errorMessage = error.localizedDescription
-            }
+        runIdentitySave {
+            let identity = try await container.importPrivateKeyIdentity(
+                name: name,
+                privateKeyText: privateKeyText
+            )
+            onCreated?(identity)
+            dismiss()
         }
     }
 
     private func savePassword() {
-        isProcessing = true
-        Task {
-            defer { isProcessing = false }
-            do {
-                let identity = try await container.createPasswordIdentity(
-                    name: name,
-                    password: password
-                )
-                onCreated?(identity)
-                dismiss()
-            } catch {
-                errorMessage = error.localizedDescription
-            }
-        }
-    }
-
-    private func copyGeneratedKey() {
-        guard let pubKey = generatedPublicKey else { return }
-        #if canImport(UIKit)
-        UIPasteboard.general.string = pubKey
-        #endif
-        withAnimation {
-            didCopyGenerated = true
-        }
-        Task {
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
-            withAnimation {
-                didCopyGenerated = false
-            }
+        runIdentitySave {
+            let identity = try await container.createPasswordIdentity(
+                name: name,
+                password: password
+            )
+            onCreated?(identity)
+            dismiss()
         }
     }
 }
