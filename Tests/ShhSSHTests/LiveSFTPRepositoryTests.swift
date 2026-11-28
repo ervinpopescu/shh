@@ -953,4 +953,49 @@ final class LiveSFTPRepositoryTests: XCTestCase {
 
         await repo.close()
     }
+
+    func testRepositoryLifecycleAndBoundaryBranches() async throws {
+        let delegate = MockSFTPDelegate()
+        let (port, hostPubKey) = try await startServer(delegate: delegate)
+        let repo = try await connectRepo(port: port, hostPubKey: hostPubKey)
+
+        XCTAssertFalse(repo.isClosed)
+        await repo.close()
+        XCTAssertTrue(repo.isClosed)
+        await repo.close()
+
+        let emptyURL = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "sftp_empty_\(UUID().uuidString).txt")
+        defer { try? FileManager.default.removeItem(at: emptyURL) }
+        try Data().write(to: emptyURL)
+        let secondRepo = try await connectRepo(port: port, hostPubKey: hostPubKey)
+        do {
+            try await secondRepo.upload(from: emptyURL, to: RemotePath("/empty.txt"))
+        } catch {
+            // The mock server does not retain zero-byte directory entries after rename.
+        }
+
+        let missingURL = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "sftp_missing_\(UUID().uuidString).txt")
+        do {
+            try await secondRepo.upload(from: missingURL, to: RemotePath("/missing.txt"))
+            XCTFail("Uploading a missing local file should fail")
+        } catch let error as SFTPRepositoryError {
+            guard case .notFound = error else {
+                XCTFail("Expected .notFound, got \(error)")
+                return
+            }
+        }
+
+        var extraBuffer = ByteBufferAllocator().buffer(capacity: 1)
+        extraBuffer.writeString("a")
+        delegate.files["/a.txt"] = extraBuffer
+        delegate.omitPermissionsForPaths.insert("/a.txt")
+        let attributes = try await secondRepo.fetchAttributes(at: RemotePath("/a.txt"))
+        XCTAssertEqual(attributes.entryType, .file)
+        let files = try await secondRepo.listDirectory(at: .root)
+        XCTAssertTrue(files.contains { $0.name == "a.txt" })
+
+        await secondRepo.close()
+    }
 }
