@@ -30,6 +30,15 @@ final class MoshDomainTests: XCTestCase {
         XCTAssertEqual(closedRange.description, "60010:60020")
     }
 
+    func testLastUsedMultiplexerTargetsTrimAndRejectInvalidIdentifiers() {
+        XCTAssertEqual(
+            LastUsedMultiplexerTarget.tmuxTarget(" session "), .tmux(sessionID: "session"))
+        XCTAssertEqual(
+            LastUsedMultiplexerTarget.herdrTarget(" workspace "), .herdr(workspaceID: "workspace"))
+        XCTAssertNil(LastUsedMultiplexerTarget.tmuxTarget("two words"))
+        XCTAssertNil(LastUsedMultiplexerTarget.herdrTarget(String(repeating: "x", count: 257)))
+    }
+
     // MARK: - MoshOptions Tests
 
     func testMoshOptionsDefaultsAndCodableRoundTrip() throws {
