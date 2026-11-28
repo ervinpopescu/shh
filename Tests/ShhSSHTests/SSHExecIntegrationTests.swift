@@ -606,22 +606,25 @@ final class SSHExecIntegrationTests: XCTestCase {
         addTeardownBlock { await connection.close() }
         let events = await connection.events()
         let observedError = AtomicBox<TransportError?>(nil)
+        let errorExpectation = expectation(description: "Keepalive timeout is published")
         let eventTask = Task {
             do {
                 for try await event in events {
                     if case .error(let error) = event {
                         observedError.set(error)
+                        errorExpectation.fulfill()
                         return
                     }
                 }
             } catch {
                 if let transportError = error as? TransportError {
                     observedError.set(transportError)
+                    errorExpectation.fulfill()
                 }
             }
         }
 
-        try await Task.sleep(nanoseconds: 300_000_000)
+        await fulfillment(of: [errorExpectation], timeout: 2.0)
         await connection.close()
         _ = await eventTask.result
 
