@@ -18,7 +18,7 @@ public struct SFTPBrowserView: View {
     public var body: some View {
         FilesView()
             .task(id: host.id) {
-                if container.sftpRepository == nil || container.activeHost?.id != host.id {
+                if container.sftpHostID != host.id || container.sftpRepository == nil {
                     await container.setupSFTPForHost(host)
                 }
             }

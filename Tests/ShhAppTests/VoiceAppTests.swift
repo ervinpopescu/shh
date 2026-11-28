@@ -758,6 +758,25 @@ final class VoiceAppTests: XCTestCase {
         XCTAssertEqual(container.selectedProviderDisplayName, "WhisperKit")
     }
 
+    func testRestoreVaultPreferencesAppliesVoiceProviderAndRejectsUnknownID() async throws {
+        let (container, _, _) = try await makeConnectedContainer()
+        let snapshot = await container.catalog.snapshot()
+        let preferences = VaultPreferences(
+            voiceProvider: VoiceProviderRegistry.appleSpeechProviderID
+        )
+
+        try await container.restoreCatalog(from: snapshot, mode: .merge, preferences: preferences)
+        XCTAssertEqual(container.selectedVoiceProviderID, VoiceProviderRegistry.appleSpeechProviderID)
+
+        try await container.restoreCatalog(
+            from: snapshot,
+            mode: .merge,
+            preferences: VaultPreferences(voiceProvider: "unknown-provider")
+        )
+        XCTAssertEqual(container.selectedVoiceProviderID, VoiceProviderRegistry.appleSpeechProviderID)
+        XCTAssertNotNil(container.voiceErrorMessage)
+    }
+
     func testAppleSpeechExplicitSelectionAndNoSilentFallback() async throws {
         let (container, _, _) = try await makeConnectedContainer()
 
