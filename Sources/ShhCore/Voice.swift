@@ -638,11 +638,7 @@ public actor VoiceSessionCoordinator {
             state = .recording
             try await recorder.start()
         } catch {
-            let transcriptionErr = (error as? TranscriptionError)
-                ?? (error as? AudioRecorderError).map { TranscriptionError.recorderError($0) }
-                ?? TranscriptionError.recorderError(.captureFailed(reason: error.localizedDescription))
-            state = .failed(transcriptionErr)
-            throw transcriptionErr
+            throw failRecording(with: error)
         }
     }
 
@@ -662,11 +658,7 @@ public actor VoiceSessionCoordinator {
             handle = try await recorder.stop()
             self.currentRecordingHandle = handle
         } catch {
-            let transcriptionErr = (error as? TranscriptionError)
-                ?? (error as? AudioRecorderError).map { TranscriptionError.recorderError($0) }
-                ?? TranscriptionError.recorderError(.captureFailed(reason: error.localizedDescription))
-            state = .failed(transcriptionErr)
-            throw transcriptionErr
+            throw failRecording(with: error)
         }
 
         state = .transcribing
@@ -725,6 +717,15 @@ public actor VoiceSessionCoordinator {
         currentRecordingHandle?.cleanup()
         currentRecordingHandle = nil
         state = .idle
+    }
+
+    private func failRecording(with error: Error) -> TranscriptionError {
+        let transcriptionErr =
+            (error as? TranscriptionError)
+            ?? (error as? AudioRecorderError).map { TranscriptionError.recorderError($0) }
+            ?? TranscriptionError.recorderError(.captureFailed(reason: error.localizedDescription))
+        state = .failed(transcriptionErr)
+        return transcriptionErr
     }
 
     private func updateTranscribingProgress(_ fraction: Double) {

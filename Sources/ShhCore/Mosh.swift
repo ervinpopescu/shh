@@ -418,12 +418,8 @@ public actor DemoMoshConnection: MoshSessionControlling, SSHConnection {
 
     public func send(_ data: Data) async throws {
         guard !isClosed else { throw TransportError.networkUnavailable }
-        if let string = String(data: data, encoding: .utf8) {
-            if string == "\r" {
-                eventContinuation?.yield(.bytes(Data("\r\n$ ".utf8)))
-            } else {
-                eventContinuation?.yield(.bytes(data))
-            }
+        if String(data: data, encoding: .utf8) == "\r" {
+            eventContinuation?.yield(.bytes(Data("\r\n$ ".utf8)))
         } else {
             eventContinuation?.yield(.bytes(data))
         }
@@ -472,33 +468,18 @@ public struct DemoMoshTransport: MoshTransport, SSHTransport {
         trustEvaluator: any HostTrustEvaluator,
         initialSize: TerminalSize = TerminalSize(columns: 80, rows: 24)
     ) async throws -> any SSHConnection {
-        let challenge = HostKeyChallenge(
-            hostname: host.hostname,
-            port: host.port,
-            algorithm: "ssh-ed25519",
-            fingerprint: "SHA256:demo-mosh-fingerprint"
-        )
-        guard await trustEvaluator.evaluate(challenge) != .reject else {
-            switch await trustEvaluator.status(for: challenge) {
-            case .unknown:
-                if case .mosh(let opts) = host.connection, opts.sshOptions.strictHostKeyChecking == .trustedOnly {
-                    throw TransportError.remoteFailure("Host key is not trusted")
-                }
-                throw TransportError.hostKeyApprovalRequired(challenge)
-            case .changed(let oldFingerprint):
-                throw TransportError.hostKeyChanged(old: oldFingerprint, new: challenge.fingerprint)
-            case .trusted:
-                break
-            }
-            throw TransportError.remoteFailure("Host key was rejected")
-        }
-
         let moshOptions: MoshOptions
         if case .mosh(let opts) = host.connection {
             moshOptions = opts
         } else {
             moshOptions = MoshOptions()
         }
+        try await evaluateDemoTrust(
+            host: host,
+            fingerprint: "SHA256:demo-mosh-fingerprint",
+            strictOnly: moshOptions.sshOptions.strictHostKeyChecking == .trustedOnly,
+            trustEvaluator: trustEvaluator
+        )
 
         let sessionInfo = MoshSessionInfo(
             udpPort: moshOptions.portRange?.start ?? 60001,

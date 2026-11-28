@@ -225,21 +225,13 @@ final class MoshDomainTests: XCTestCase {
         var iterator = stream.makeAsyncIterator()
 
         // First event is the initial banner
-        let firstEvent = try await iterator.next()
-        guard case .bytes(let bannerData) = firstEvent else {
-            XCTFail("Expected .bytes banner")
-            return
-        }
+        let bannerData = try await nextBytes(from: &iterator)
         let bannerStr = String(decoding: bannerData, as: UTF8.self)
         XCTAssertTrue(bannerStr.contains("60002"))
 
         // Send input (echo)
         try await connection.send(Data("hello".utf8))
-        let echoEvent = try await iterator.next()
-        guard case .bytes(let echoData) = echoEvent else {
-            XCTFail("Expected echo bytes")
-            return
-        }
+        let echoData = try await nextBytes(from: &iterator)
         XCTAssertEqual(String(decoding: echoData, as: UTF8.self), "hello")
 
         // Roaming transition
@@ -250,11 +242,7 @@ final class MoshDomainTests: XCTestCase {
         )
         try await connection.handleNetworkRoaming(roamingUpdate)
 
-        let roamingNoticeEvent = try await iterator.next()
-        guard case .bytes(let noticeData) = roamingNoticeEvent else {
-            XCTFail("Expected roaming notice")
-            return
-        }
+        let noticeData = try await nextBytes(from: &iterator)
         let noticeStr = String(decoding: noticeData, as: UTF8.self)
         XCTAssertTrue(noticeStr.contains("Cellular"))
 
@@ -319,26 +307,12 @@ final class MoshDomainTests: XCTestCase {
     // MARK: - DemoMoshTransport Tests
 
     func testDemoMoshTransportConnectsWithTrustEvaluator() async throws {
-        struct AlwaysTrustEvaluator: HostTrustEvaluator {
-            func status(for challenge: HostKeyChallenge) async -> TrustStatus { .trusted }
-            func evaluate(_ challenge: HostKeyChallenge) async -> TrustDecision {
-                .trustPermanently
-            }
-        }
-
         let transport = DemoMoshTransport()
-        let host = try Host(
-            name: "Demo Mosh Host",
-            hostname: "mosh.demo.local",
-            port: 22,
-            username: "demo",
-            connection: .mosh(MoshOptions(portRange: MoshPortRange(port: 60010)))
+        let host = try makeMoshHost(
+            options: MoshOptions(portRange: MoshPortRange(port: 60010))
         )
+        let evaluator = StubTrustEvaluator(trustStatus: .trusted, decision: .trustPermanently)
 
-        let evaluator = AlwaysTrustEvaluator()
-
-        // Unknown host key: evaluator prompts trustOnce or rejects
-        // DefaultHostTrustEvaluator returns .trustOnce or .reject
         let connection = try await transport.connect(
             host: host,
             identity: nil,
@@ -347,11 +321,7 @@ final class MoshDomainTests: XCTestCase {
 
         let events = await connection.events()
         var iterator = events.makeAsyncIterator()
-        let event = try await iterator.next()
-        guard case .bytes(let data) = event else {
-            XCTFail("Expected banner event")
-            return
-        }
+        let data = try await nextBytes(from: &iterator)
         let output = String(decoding: data, as: UTF8.self)
         XCTAssertTrue(output.contains("60010"))
 
@@ -375,23 +345,13 @@ final class MoshDomainTests: XCTestCase {
     }
 
     func testDemoMoshTransportUnknownKeyRequiresApproval() async throws {
-        struct RejectEvaluator: HostTrustEvaluator {
-            func status(for challenge: HostKeyChallenge) async -> TrustStatus { .unknown }
-            func evaluate(_ challenge: HostKeyChallenge) async -> TrustDecision { .reject }
-        }
-
         let transport = DemoMoshTransport()
-        let host = try Host(
-            name: "Demo Mosh Host",
-            hostname: "mosh.demo.local",
-            port: 22,
-            username: "demo",
-            connection: .mosh(MoshOptions())
-        )
+        let host = try makeMoshHost()
+        let evaluator = StubTrustEvaluator(trustStatus: .unknown, decision: .reject)
 
         do {
             _ = try await transport.connect(
-                host: host, identity: nil, trustEvaluator: RejectEvaluator())
+                host: host, identity: nil, trustEvaluator: evaluator)
             XCTFail("Expected hostKeyApprovalRequired")
         } catch let error as TransportError {
             guard case .hostKeyApprovalRequired(let challenge) = error else {
@@ -403,24 +363,15 @@ final class MoshDomainTests: XCTestCase {
     }
 
     func testDemoMoshTransportStrictHostKeyCheckingRejectsUnknownKey() async throws {
-        struct RejectEvaluator: HostTrustEvaluator {
-            func status(for challenge: HostKeyChallenge) async -> TrustStatus { .unknown }
-            func evaluate(_ challenge: HostKeyChallenge) async -> TrustDecision { .reject }
-        }
-
         let transport = DemoMoshTransport()
-        let host = try Host(
-            name: "Demo Mosh Host",
-            hostname: "mosh.demo.local",
-            port: 22,
-            username: "demo",
-            connection: .mosh(
-                MoshOptions(sshOptions: SSHOptions(strictHostKeyChecking: .trustedOnly)))
+        let host = try makeMoshHost(
+            options: MoshOptions(sshOptions: SSHOptions(strictHostKeyChecking: .trustedOnly))
         )
+        let evaluator = StubTrustEvaluator(trustStatus: .unknown, decision: .reject)
 
         do {
             _ = try await transport.connect(
-                host: host, identity: nil, trustEvaluator: RejectEvaluator())
+                host: host, identity: nil, trustEvaluator: evaluator)
             XCTFail("Expected remoteFailure")
         } catch let error as TransportError {
             guard case .remoteFailure(let reason) = error else {
@@ -432,25 +383,16 @@ final class MoshDomainTests: XCTestCase {
     }
 
     func testDemoMoshTransportChangedKeyThrowsHostKeyChanged() async throws {
-        struct ChangedEvaluator: HostTrustEvaluator {
-            func status(for challenge: HostKeyChallenge) async -> TrustStatus {
-                .changed(oldFingerprint: "SHA256:old-fingerprint-999")
-            }
-            func evaluate(_ challenge: HostKeyChallenge) async -> TrustDecision { .reject }
-        }
-
         let transport = DemoMoshTransport()
-        let host = try Host(
-            name: "Demo Mosh Host",
-            hostname: "mosh.demo.local",
-            port: 22,
-            username: "demo",
-            connection: .mosh(MoshOptions())
+        let host = try makeMoshHost()
+        let evaluator = StubTrustEvaluator(
+            trustStatus: .changed(oldFingerprint: "SHA256:old-fingerprint-999"),
+            decision: .reject
         )
 
         do {
             _ = try await transport.connect(
-                host: host, identity: nil, trustEvaluator: ChangedEvaluator())
+                host: host, identity: nil, trustEvaluator: evaluator)
             XCTFail("Expected hostKeyChanged")
         } catch let error as TransportError {
             guard case .hostKeyChanged(let old, let new) = error else {
@@ -460,5 +402,44 @@ final class MoshDomainTests: XCTestCase {
             XCTAssertEqual(old, "SHA256:old-fingerprint-999")
             XCTAssertEqual(new, "SHA256:demo-mosh-fingerprint")
         }
+    }
+
+    // MARK: - Helpers
+
+    private struct UnexpectedEventError: Error {}
+
+    private struct StubTrustEvaluator: HostTrustEvaluator {
+        let trustStatus: TrustStatus
+        let decision: TrustDecision
+
+        func status(for challenge: HostKeyChallenge) async -> TrustStatus { trustStatus }
+        func evaluate(_ challenge: HostKeyChallenge) async -> TrustDecision { decision }
+    }
+
+    private func makeMoshHost(options: MoshOptions = MoshOptions()) throws -> ShhCore.Host {
+        try ShhCore.Host(
+            name: "Demo Mosh Host",
+            hostname: "mosh.demo.local",
+            port: 22,
+            username: "demo",
+            connection: .mosh(options)
+        )
+    }
+
+    private func nextBytes(
+        from iterator: inout AsyncThrowingStream<TerminalEvent, Error>.AsyncIterator,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws -> Data {
+        let event = try await iterator.next()
+        guard case .bytes(let data) = event else {
+            XCTFail(
+                "Expected .bytes event, got \(String(describing: event))",
+                file: file,
+                line: line
+            )
+            throw UnexpectedEventError()
+        }
+        return data
     }
 }

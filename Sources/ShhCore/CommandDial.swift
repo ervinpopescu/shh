@@ -199,15 +199,20 @@ public struct CommandDialModel: Sendable {
             roots.append(sessionRoot(children: multiplexerChildren, availability: availability))
         }
         if categories.contains(.snippets) || !literals.isEmpty {
+            let savedAvailability: DialActionAvailability
+            if saved.contains(where: \.isEnabled) {
+                savedAvailability = .available
+            } else if saved.isEmpty {
+                savedAvailability = .unavailable(reason: "No saved commands")
+            } else {
+                savedAvailability = availability
+            }
             roots.append(
                 DialNode(
                     id: "root.saved", title: "Saved", subtitle: "Snippets and quick text",
                     systemImage: DialCategory.snippets.systemImage, action: .category(.snippets),
                     children: saved,
-                    availability: saved.contains(where: \.isEnabled)
-                        ? .available
-                        : (saved.isEmpty
-                            ? .unavailable(reason: "No saved commands") : availability)))
+                    availability: savedAvailability))
         }
         if categories.contains(.sendImage) {
             roots.append(
@@ -336,11 +341,12 @@ public struct CommandDialModel: Sendable {
         children: [DialNode], availability: DialActionAvailability
     ) -> DialNode {
         let groups = groupedMultiplexerNodes(children)
-        var sessionChildren = [DialNode](
-            arrayLiteral: DialNode(
+        var sessionChildren = [
+            DialNode(
                 id: "session.browser", title: "Browse Sessions",
                 subtitle: "Attach or switch workspace", systemImage: "rectangle.stack",
-                action: .multiplexer, availability: availability))
+                action: .multiplexer, availability: availability)
+        ]
         if !groups.isEmpty {
             sessionChildren.append(
                 DialNode(

@@ -81,7 +81,7 @@ public struct DialRadialLayout: Equatable, Sendable {
     /// outside the central hub. This is intentionally based on the rendered
     /// rectangles rather than a guessed orbit radius.
     public func hasSeparatedTargets(hubRadius: CGFloat = 0) -> Bool {
-        let rectangles = positions.compactMap { point -> CGRect? in
+        let rectangles = positions.map { point in
             CGRect(
                 x: point.x - itemSize.width / 2,
                 y: point.y - itemSize.height / 2,
@@ -347,6 +347,32 @@ public struct DialRadialLayout: Equatable, Sendable {
         let maximumY = min(
             bounds.height - safeAreaInsets.bottom - halfHeight,
             bounds.height - safeAreaInsets.bottom - itemRadius)
+        let maximumRadius = maximumOrbitRadius(
+            center: center, startAngle: startAngle, endAngle: endAngle, count: count,
+            minimumX: minimumX, maximumX: maximumX, minimumY: minimumY, maximumY: maximumY)
+
+        let separationRadius = request.requireSeparatedTargets
+            ? minimumAxisAlignedSeparationRadius(startAngle: startAngle, endAngle: endAngle,
+                count: count, itemSize: itemSize) : 0
+        let hubClearanceRadius = request.requireSeparatedTargets
+            ? minimumHubClearanceRadius(startAngle: startAngle, endAngle: endAngle, count: count,
+                itemSize: itemSize, hubRadius: itemRadius) : 0
+        let requiredRadius = request.requireSeparatedTargets
+            ? max(minimumRadius, separationRadius, hubClearanceRadius)
+            : minimumRadius
+        let radius = min(max(requiredRadius, preferredRadius), maximumRadius)
+        let layout = Self(
+            center: center, orbitRadius: radius, itemRadius: itemRadius, itemSize: itemSize,
+            startAngle: startAngle, endAngle: endAngle, count: count)
+        return GeometryCandidate(
+            layout: layout,
+            score: abs(radius - preferredRadius) + scoreBias)
+    }
+
+    private static func maximumOrbitRadius(
+        center: CGPoint, startAngle: CGFloat, endAngle: CGFloat, count: Int,
+        minimumX: CGFloat, maximumX: CGFloat, minimumY: CGFloat, maximumY: CGFloat
+    ) -> CGFloat {
         let step = count > 1 ? (endAngle - startAngle) / CGFloat(count - 1) : 0
         var maximumRadius = CGFloat.greatestFiniteMagnitude
 
@@ -366,24 +392,7 @@ public struct DialRadialLayout: Equatable, Sendable {
                 maximumRadius = min(maximumRadius, bound)
             }
         }
-        maximumRadius = max(0, maximumRadius)
-
-        let separationRadius = request.requireSeparatedTargets
-            ? minimumAxisAlignedSeparationRadius(startAngle: startAngle, endAngle: endAngle,
-                count: count, itemSize: itemSize) : 0
-        let hubClearanceRadius = request.requireSeparatedTargets
-            ? minimumHubClearanceRadius(startAngle: startAngle, endAngle: endAngle, count: count,
-                itemSize: itemSize, hubRadius: itemRadius) : 0
-        let requiredRadius = request.requireSeparatedTargets
-            ? max(minimumRadius, separationRadius, hubClearanceRadius)
-            : minimumRadius
-        let radius = min(max(requiredRadius, preferredRadius), maximumRadius)
-        let layout = Self(
-            center: center, orbitRadius: radius, itemRadius: itemRadius, itemSize: itemSize,
-            startAngle: startAngle, endAngle: endAngle, count: count)
-        return GeometryCandidate(
-            layout: layout,
-            score: abs(radius - preferredRadius) + scoreBias)
+        return max(0, maximumRadius)
     }
 
     private static func selectCandidate(
@@ -454,23 +463,9 @@ private extension DialRadialLayout {
         let startAngle = heading - span / 2
         let endAngle = heading + span / 2
         let step = count > 1 ? span / CGFloat(count - 1) : 0
-        var maximumRadius = CGFloat.greatestFiniteMagnitude
-        for index in 0..<count {
-            let angle = count > 1 ? startAngle + CGFloat(index) * step : heading
-            let unit = CGPoint(x: cos(angle), y: sin(angle))
-            if abs(unit.x) > 0.0001 {
-                let bound = unit.x > 0
-                    ? (maximumX - center.x) / unit.x
-                    : (minimumX - center.x) / unit.x
-                maximumRadius = min(maximumRadius, bound)
-            }
-            if abs(unit.y) > 0.0001 {
-                let bound = unit.y > 0
-                    ? (maximumY - center.y) / unit.y
-                    : (minimumY - center.y) / unit.y
-                maximumRadius = min(maximumRadius, bound)
-            }
-        }
+        let maximumRadius = maximumOrbitRadius(
+            center: center, startAngle: startAngle, endAngle: endAngle, count: count,
+            minimumX: minimumX, maximumX: maximumX, minimumY: minimumY, maximumY: maximumY)
         let separationRadius = minimumAxisAlignedSeparationRadius(
             startAngle: startAngle, endAngle: endAngle, count: count, itemSize: itemSize)
         let hubClearanceRadius = minimumHubClearanceRadius(

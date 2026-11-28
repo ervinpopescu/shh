@@ -99,7 +99,7 @@ final class CommandDialTests: XCTestCase {
         XCTAssertEqual(layout.positions[0].y, 420, accuracy: 0.001)
         XCTAssertEqual(layout.positions[2].x, 180, accuracy: 0.001)
         XCTAssertEqual(layout.positions[2].y, 280, accuracy: 0.001)
-        XCTAssertEqual(layout.index(at: try XCTUnwrap(layout.positions[3])), 3)
+        XCTAssertEqual(layout.index(at: layout.positions[3]), 3)
         XCTAssertNil(layout.index(at: layout.center))
         XCTAssertNil(layout.index(at: CGPoint(x: 180, y: 500)))
     }
@@ -192,10 +192,9 @@ final class CommandDialTests: XCTestCase {
         navigation.enter(input)
         navigation.back()
         XCTAssertTrue(navigation.path.isEmpty)
-        XCTAssertEqual(
+        XCTAssertNil(
             CommandDialDrag().releasedNode(
-                at: leafPoint, inner: inner, outer: outer, nodes: input.children)?.id,
-            nil)
+                at: leafPoint, inner: inner, outer: outer, nodes: input.children)?.id)
     }
 
     func testSwipeNavigationKeepsParentsAndBackAtEachDepth() throws {
@@ -272,18 +271,17 @@ final class CommandDialTests: XCTestCase {
         XCTAssertEqual(session.accessibilityLabel, "Session, unavailable: Connect to a host")
     }
 
-    func testPinnedLiteralsAreBoundedDeduplicatedAndPaged() {
+    func testPinnedLiteralsAreBoundedDeduplicatedAndPaged() throws {
         let values =
             (0..<12).map { "echo \($0)" } + [" echo 0 ", "", String(repeating: "x", count: 65)]
         let model = CommandDialModel(pinnedLiterals: values)
         let literalNodes = descendants(of: model.roots).filter { $0.id.hasPrefix("literal.") }
         XCTAssertEqual(literalNodes.map(\.title), (0..<12).map { "echo \($0)" })
 
-        let quickText = node(id: "saved.quick-text", in: model)
-        XCTAssertNotNil(quickText)
-        XCTAssertLessThanOrEqual(quickText?.children.count ?? .max, 4)
+        let quickText = try XCTUnwrap(node(id: "saved.quick-text", in: model))
+        XCTAssertLessThanOrEqual(quickText.children.count, 4)
         XCTAssertTrue(
-            descendants(of: quickText?.children ?? []).contains {
+            descendants(of: quickText.children).contains {
                 $0.id == "saved.quick-text.more.1"
             }
         )
@@ -329,7 +327,7 @@ final class CommandDialTests: XCTestCase {
         XCTAssertEqual(node(id: "session.browser", in: model)?.action, .multiplexer)
     }
 
-    func testReviewAndBlockedSnippetsKeepAvailabilityThroughPagination() {
+    func testReviewAndBlockedSnippetsKeepAvailabilityThroughPagination() throws {
         let reviewID = UUID()
         let blockedID = UUID()
         let filler = (0..<4).map {
@@ -343,10 +341,11 @@ final class CommandDialTests: XCTestCase {
                     id: blockedID, name: "Blocked", preview: "fork",
                     availability: .blocked(reason: "Safety policy")),
             ])
-        XCTAssertTrue(node(id: "snippet.\(reviewID.uuidString)", in: model)?.isEnabled == true)
-        XCTAssertFalse(node(id: "snippet.\(blockedID.uuidString)", in: model)?.isEnabled == true)
-        XCTAssertEqual(
-            node(id: "snippet.\(reviewID.uuidString)", in: model)?.action, .snippet(reviewID))
+        let review = try XCTUnwrap(node(id: "snippet.\(reviewID.uuidString)", in: model))
+        let blocked = try XCTUnwrap(node(id: "snippet.\(blockedID.uuidString)", in: model))
+        XCTAssertTrue(review.isEnabled)
+        XCTAssertFalse(blocked.isEnabled)
+        XCTAssertEqual(review.action, .snippet(reviewID))
     }
 
     func testPreferencesRoundTripAndNoTransientState() throws {
@@ -587,13 +586,6 @@ final class CommandDialTests: XCTestCase {
                         in: bounds, safeAreaInsets: insets, hubRadius: 35,
                         requireSeparatedTargets: false),
                     "targets must stay in the measured viewport: \(bounds), top \(topInset)")
-                if !layout.hasSeparatedTargets(hubRadius: 35) {
-                    XCTAssertTrue(
-                        layout.fits(
-                            in: bounds, safeAreaInsets: insets, hubRadius: 35,
-                            requireSeparatedTargets: false),
-                        "overlap fallback must still be deterministic and visible")
-                }
             }
         }
     }

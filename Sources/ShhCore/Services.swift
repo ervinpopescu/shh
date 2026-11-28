@@ -382,24 +382,49 @@ public actor DemoSSHConnection: SSHConnection, SSHCommandExecuting {
         return result
     }
 }
+internal func evaluateDemoTrust(
+    host: Host,
+    fingerprint: String,
+    strictOnly: Bool,
+    trustEvaluator: any HostTrustEvaluator
+) async throws {
+    let challenge = HostKeyChallenge(
+        hostname: host.hostname,
+        port: host.port,
+        algorithm: "ssh-ed25519",
+        fingerprint: fingerprint
+    )
+    guard await trustEvaluator.evaluate(challenge) != .reject else {
+        switch await trustEvaluator.status(for: challenge) {
+        case .unknown:
+            if strictOnly {
+                throw TransportError.remoteFailure("Host key is not trusted")
+            }
+            throw TransportError.hostKeyApprovalRequired(challenge)
+        case .changed(let oldFingerprint):
+            throw TransportError.hostKeyChanged(old: oldFingerprint, new: challenge.fingerprint)
+        case .trusted:
+            break
+        }
+        throw TransportError.remoteFailure("Host key was rejected")
+    }
+}
+
 public struct DemoSSHTransport: SSHTransport {
     public init() {}
     public func connect(host: Host, identity: IdentityDescriptor?, trustEvaluator: any HostTrustEvaluator, initialSize: TerminalSize = TerminalSize(columns: 80, rows: 24)) async throws -> any SSHConnection {
-        let challenge = HostKeyChallenge(hostname: host.hostname, port: host.port, algorithm: "ssh-ed25519", fingerprint: "SHA256:demo-fingerprint")
-        guard await trustEvaluator.evaluate(challenge) != .reject else {
-            switch await trustEvaluator.status(for: challenge) {
-            case .unknown:
-                if case .ssh(let options) = host.connection, options.strictHostKeyChecking == .trustedOnly {
-                    throw TransportError.remoteFailure("Host key is not trusted")
-                }
-                throw TransportError.hostKeyApprovalRequired(challenge)
-            case .changed(let oldFingerprint):
-                throw TransportError.hostKeyChanged(old: oldFingerprint, new: challenge.fingerprint)
-            case .trusted:
-                break
-            }
-            throw TransportError.remoteFailure("Host key was rejected")
+        let strictOnly: Bool
+        if case .ssh(let options) = host.connection {
+            strictOnly = options.strictHostKeyChecking == .trustedOnly
+        } else {
+            strictOnly = false
         }
+        try await evaluateDemoTrust(
+            host: host,
+            fingerprint: "SHA256:demo-fingerprint",
+            strictOnly: strictOnly,
+            trustEvaluator: trustEvaluator
+        )
         if case .mosh(let moshOptions) = host.connection {
             let sessionInfo = MoshSessionInfo(
                 udpPort: moshOptions.portRange?.start ?? 60001,
@@ -1239,24 +1264,13 @@ public struct CommandPolicy: Sendable {
         if Self.shellInterpreters.contains(executable) {
             return interpreterRisk(arguments)
         }
-        if executable == "tmux" {
-            let risk = tmuxRisk(arguments)
-            if risk == .blocked { return .blocked }
-            if words.prefix(executableIndex).contains(where: { commandName($0) == "sudo" }) {
-                return .reviewRequired
+        if executable == "tmux" || executable == "herdr" || executable == "mosh-server" {
+            let risk: CommandRisk
+            switch executable {
+            case "tmux": risk = tmuxRisk(arguments)
+            case "herdr": risk = herdrRisk(arguments)
+            default: risk = moshServerRisk(arguments)
             }
-            return risk
-        }
-        if executable == "herdr" {
-            let risk = herdrRisk(arguments)
-            if risk == .blocked { return .blocked }
-            if words.prefix(executableIndex).contains(where: { commandName($0) == "sudo" }) {
-                return .reviewRequired
-            }
-            return risk
-        }
-        if executable == "mosh-server" {
-            let risk = moshServerRisk(arguments)
             if risk == .blocked { return .blocked }
             if words.prefix(executableIndex).contains(where: { commandName($0) == "sudo" }) {
                 return .reviewRequired
@@ -1459,7 +1473,7 @@ public struct CommandPolicy: Sendable {
             return .blocked
         }
 
-        let (subcommands, nonOptionOperands) = parseHerdrTokens(arguments)
+        let (subcommands, _) = parseHerdrTokens(arguments)
 
         // Exact probe: herdr --version, herdr -v, or herdr version
         if (arguments.contains("-v") || arguments.contains("--version") || subcommands.first == "version") && subcommands.count <= 1 {
@@ -1491,7 +1505,7 @@ public struct CommandPolicy: Sendable {
                 return .safe
             }
             if action == "run" {
-                return herdrPaneRunRisk(nonOptionOperands: nonOptionOperands, allArguments: arguments)
+                return herdrPaneRunRisk(allArguments: arguments)
             }
             return .reviewRequired
 
@@ -1546,7 +1560,7 @@ public struct CommandPolicy: Sendable {
         return .reviewRequired
     }
 
-    private func herdrPaneRunRisk(nonOptionOperands: [String], allArguments: [String]) -> CommandRisk {
+    private func herdrPaneRunRisk(allArguments: [String]) -> CommandRisk {
         guard let runIndex = allArguments.firstIndex(of: "run") else {
             return .reviewRequired
         }
@@ -1563,10 +1577,6 @@ public struct CommandPolicy: Sendable {
             let commandTokens = Array(operandsAfterRun.dropFirst())
             let joinedCommand = commandTokens.joined(separator: " ")
             if classify(joinedCommand) == .blocked {
-                return .blocked
-            }
-        } else if let singleOperand = operandsAfterRun.first {
-            if classify(singleOperand) == .blocked {
                 return .blocked
             }
         }
@@ -1774,11 +1784,7 @@ public struct RemotePath: Hashable, Codable, Sendable, CustomStringConvertible {
 
     /// Appends a child path ensuring traversal components ('..') do not escape `self`.
     public func appendingSafely(_ subpath: String) throws -> RemotePath {
-        let candidate = appending(subpath)
-        guard candidate.isDescendantOrEqual(to: self) else {
-            throw SFTPRepositoryError.invalidPath("Path traversal escape detected: '\(subpath)' escapes base '\(description)'")
-        }
-        return candidate
+        try resolving(child: subpath, allowEscape: false)
     }
 
     /// Resolves a child path relative to `self`, preventing traversal escapes.

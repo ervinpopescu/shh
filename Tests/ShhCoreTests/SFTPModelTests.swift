@@ -1,4 +1,5 @@
 import XCTest
+
 @testable import ShhCore
 
 final class SFTPModelTests: XCTestCase {
@@ -338,7 +339,8 @@ final class SFTPModelTests: XCTestCase {
 
     func testDemoSFTPRepositoryDownloadAndUpload() async throws {
         let repo = DemoSFTPRepository(seedDemoData: true)
-        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("shh_test_\(UUID().uuidString)")
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "shh_test_\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
@@ -392,19 +394,13 @@ final class SFTPModelTests: XCTestCase {
         XCTAssertTrue(attrs.isDirectory)
 
         // Already exists error
-        do {
+        await assertThrowsSFTPError(.alreadyExists(path: newDir.description)) {
             try await repo.createDirectory(at: newDir)
-            XCTFail("Should have thrown alreadyExists")
-        } catch let error as SFTPRepositoryError {
-            XCTAssertEqual(error, .alreadyExists(path: newDir.description))
         }
 
         // Nonexistent parent directory error
-        do {
+        await assertThrowsSFTPError(.notFound(path: "/nonexistent/folder")) {
             try await repo.createDirectory(at: RemotePath("/nonexistent/folder/new"))
-            XCTFail("Should have thrown notFound")
-        } catch let error as SFTPRepositoryError {
-            XCTAssertEqual(error, .notFound(path: "/nonexistent/folder"))
         }
 
         // Add file in newDir
@@ -412,35 +408,23 @@ final class SFTPModelTests: XCTestCase {
         try await repo.writeFile(data: Data("text".utf8), at: childFile)
 
         // Attempting to remove non-empty directory throws directoryNotEmpty
-        do {
+        await assertThrowsSFTPError(.directoryNotEmpty(path: newDir.description)) {
             try await repo.removeDirectory(at: newDir)
-            XCTFail("Should have thrown directoryNotEmpty")
-        } catch let error as SFTPRepositoryError {
-            XCTAssertEqual(error, .directoryNotEmpty(path: newDir.description))
         }
 
         // Removing a directory as a file throws isDirectory
-        do {
+        await assertThrowsSFTPError(.isDirectory(path: newDir.description)) {
             try await repo.removeFile(at: newDir)
-            XCTFail("Should have thrown isDirectory")
-        } catch let error as SFTPRepositoryError {
-            XCTAssertEqual(error, .isDirectory(path: newDir.description))
         }
 
         // Removing a file as a directory throws notADirectory
-        do {
+        await assertThrowsSFTPError(.notADirectory(path: childFile.description)) {
             try await repo.removeDirectory(at: childFile)
-            XCTFail("Should have thrown notADirectory")
-        } catch let error as SFTPRepositoryError {
-            XCTAssertEqual(error, .notADirectory(path: childFile.description))
         }
 
         // Reading directory as a file throws isDirectory
-        do {
+        await assertThrowsSFTPError(.isDirectory(path: newDir.description)) {
             _ = try await repo.readFile(at: newDir)
-            XCTFail("Should have thrown isDirectory")
-        } catch let error as SFTPRepositoryError {
-            XCTAssertEqual(error, .isDirectory(path: newDir.description))
         }
 
         // Clean removal
@@ -448,11 +432,8 @@ final class SFTPModelTests: XCTestCase {
         try await repo.removeDirectory(at: newDir)
 
         // Now not found
-        do {
+        await assertThrowsSFTPError(.notFound(path: newDir.description)) {
             _ = try await repo.fetchAttributes(at: newDir)
-            XCTFail("Should have thrown notFound")
-        } catch let error as SFTPRepositoryError {
-            XCTAssertEqual(error, .notFound(path: newDir.description))
         }
     }
 
@@ -466,11 +447,8 @@ final class SFTPModelTests: XCTestCase {
         try await repo.rename(from: oldPath, to: newPath)
 
         // Old path no longer exists
-        do {
+        await assertThrowsSFTPError(.notFound(path: oldPath.description)) {
             _ = try await repo.readFile(at: oldPath)
-            XCTFail("Old path should not exist")
-        } catch let error as SFTPRepositoryError {
-            XCTAssertEqual(error, .notFound(path: oldPath.description))
         }
 
         // New path has the content
@@ -488,7 +466,8 @@ final class SFTPModelTests: XCTestCase {
         let largeData = Data(repeating: 0x41, count: 500_000)
         try await repo.writeFile(data: largeData, at: RemotePath("/home/dev/large.bin"))
 
-        let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("cancel_test_\(UUID().uuidString).tmp")
+        let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "cancel_test_\(UUID().uuidString).tmp")
         defer { try? FileManager.default.removeItem(at: tempURL) }
 
         let downloadTask = Task {
@@ -503,7 +482,8 @@ final class SFTPModelTests: XCTestCase {
             try await downloadTask.value
             XCTFail("Task should have thrown cancellation error")
         } catch {
-            XCTAssertTrue(error is CancellationError || (error as? SFTPRepositoryError) == .cancelled)
+            XCTAssertTrue(
+                error is CancellationError || (error as? SFTPRepositoryError) == .cancelled)
         }
     }
 
@@ -518,18 +498,41 @@ final class SFTPModelTests: XCTestCase {
         await assertThrowsUnsupported { try await unavail.createDirectory(at: path) }
         await assertThrowsUnsupported { try await unavail.removeFile(at: path) }
         await assertThrowsUnsupported { try await unavail.removeDirectory(at: path) }
-        await assertThrowsUnsupported { try await unavail.rename(from: path, to: RemotePath("/other")) }
+        await assertThrowsUnsupported {
+            try await unavail.rename(from: path, to: RemotePath("/other"))
+        }
         await assertThrowsUnsupported { _ = try await unavail.fetchAttributes(at: path) }
     }
 
-    private func assertThrowsUnsupported(_ operation: () async throws -> Void) async {
+    private func assertThrowsUnsupported(
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        _ operation: () async throws -> Void
+    ) async {
         do {
             try await operation()
-            XCTFail("Should have thrown TransportError.unsupported")
+            XCTFail("Should have thrown TransportError.unsupported", file: file, line: line)
         } catch let error as TransportError {
-            XCTAssertEqual(error, .unsupported)
+            XCTAssertEqual(error, .unsupported, file: file, line: line)
         } catch {
-            XCTFail("Expected TransportError.unsupported, got \(error)")
+            XCTFail("Expected TransportError.unsupported, got \(error)", file: file, line: line)
+        }
+    }
+
+    private func assertThrowsSFTPError(
+        _ expected: SFTPRepositoryError,
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        _ operation: () async throws -> Void
+    ) async {
+        do {
+            try await operation()
+            XCTFail("Should have thrown \(expected)", file: file, line: line)
+        } catch let error as SFTPRepositoryError {
+            XCTAssertEqual(error, expected, file: file, line: line)
+        } catch {
+            XCTFail(
+                "Expected SFTPRepositoryError.\(expected), got \(error)", file: file, line: line)
         }
     }
 }

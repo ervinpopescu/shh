@@ -1,9 +1,20 @@
 import XCTest
+
 @testable import ShhCore
 
 final class ReconnectAndRestorationTests: XCTestCase {
 
     // MARK: - Host Backward Decoding & Preferences
+
+    private func encodeHostDictionary(_ host: ShhCore.Host) throws -> [String: Any] {
+        let data = try JSONEncoder().encode(host)
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    private func decodeHost(from dictionary: [String: Any]) throws -> ShhCore.Host {
+        let data = try JSONSerialization.data(withJSONObject: dictionary)
+        return try JSONDecoder().decode(ShhCore.Host.self, from: data)
+    }
 
     func testHostBackwardDecodingWithoutTmuxPreferences() throws {
         let original = try Host(
@@ -11,18 +22,14 @@ final class ReconnectAndRestorationTests: XCTestCase {
             hostname: "legacy.invalid",
             username: "admin"
         )
-        let encoder = JSONEncoder()
-        let fullData = try encoder.encode(original)
-        var jsonObject = try XCTUnwrap(JSONSerialization.jsonObject(with: fullData) as? [String: Any])
+        var jsonObject = try encodeHostDictionary(original)
 
         // Strip modern fields to simulate legacy payload
         jsonObject.removeValue(forKey: "tmuxPreferences")
         jsonObject.removeValue(forKey: "defaultTmuxSession")
         jsonObject.removeValue(forKey: "autoAttachTmux")
 
-        let legacyData = try JSONSerialization.data(withJSONObject: jsonObject)
-        let decoder = JSONDecoder()
-        let host = try decoder.decode(Host.self, from: legacyData)
+        let host = try decodeHost(from: jsonObject)
 
         XCTAssertEqual(host.name, "Legacy Host")
         XCTAssertEqual(host.hostname, "legacy.invalid")
@@ -39,21 +46,17 @@ final class ReconnectAndRestorationTests: XCTestCase {
             hostname: "tmux.invalid",
             username: "dev"
         )
-        let encoder = JSONEncoder()
-        let fullData = try encoder.encode(original)
-        var jsonObject = try XCTUnwrap(JSONSerialization.jsonObject(with: fullData) as? [String: Any])
+        var jsonObject = try encodeHostDictionary(original)
 
         // Inject structured tmuxPreferences object
         jsonObject.removeValue(forKey: "defaultTmuxSession")
         jsonObject.removeValue(forKey: "autoAttachTmux")
         jsonObject["tmuxPreferences"] = [
             "defaultSession": "$2",
-            "autoAttach": true
+            "autoAttach": true,
         ]
 
-        let data = try JSONSerialization.data(withJSONObject: jsonObject)
-        let decoder = JSONDecoder()
-        let host = try decoder.decode(Host.self, from: data)
+        let host = try decodeHost(from: jsonObject)
 
         XCTAssertEqual(host.defaultTmuxSession, "$2")
         XCTAssertTrue(host.autoAttachTmux)
@@ -67,18 +70,14 @@ final class ReconnectAndRestorationTests: XCTestCase {
             hostname: "flat.invalid",
             username: "user"
         )
-        let encoder = JSONEncoder()
-        let fullData = try encoder.encode(original)
-        var jsonObject = try XCTUnwrap(JSONSerialization.jsonObject(with: fullData) as? [String: Any])
+        var jsonObject = try encodeHostDictionary(original)
 
         // Inject flat tmux keys
         jsonObject.removeValue(forKey: "tmuxPreferences")
         jsonObject["defaultTmuxSession"] = "workbox"
         jsonObject["autoAttachTmux"] = true
 
-        let data = try JSONSerialization.data(withJSONObject: jsonObject)
-        let decoder = JSONDecoder()
-        let host = try decoder.decode(Host.self, from: data)
+        let host = try decodeHost(from: jsonObject)
 
         XCTAssertEqual(host.defaultTmuxSession, "workbox")
         XCTAssertTrue(host.autoAttachTmux)
@@ -96,17 +95,13 @@ final class ReconnectAndRestorationTests: XCTestCase {
             autoAttachTmux: true
         )
 
-        let encoder = JSONEncoder()
-        let data = try encoder.encode(host)
-
-        let decoder = JSONDecoder()
-        let decoded = try decoder.decode(Host.self, from: data)
+        let encodedObject = try encodeHostDictionary(host)
+        let decoded = try decodeHost(from: encodedObject)
 
         XCTAssertEqual(decoded.id, host.id)
         XCTAssertEqual(decoded.name, "RoundTrip Host")
         XCTAssertNil(decoded.defaultTmuxSession)
         XCTAssertTrue(decoded.autoAttachTmux)
-        let encodedObject = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
         XCTAssertNil(encodedObject["defaultTmuxSession"])
         XCTAssertNil(encodedObject["autoAttachTmux"])
         XCTAssertNil((encodedObject["tmuxPreferences"] as? [String: Any])?["defaultSession"])
@@ -114,16 +109,14 @@ final class ReconnectAndRestorationTests: XCTestCase {
 
     func testLegacyDefaultTargetDecodesButIsNotReemitted() throws {
         let host = try Host(name: "Legacy Target", hostname: "legacy.invalid", username: "user")
-        let encoder = JSONEncoder()
-        let original = try XCTUnwrap(JSONSerialization.jsonObject(with: encoder.encode(host)) as? [String: Any])
-        var legacy = original
+        var legacy = try encodeHostDictionary(host)
         legacy["defaultTmuxSession"] = "legacy-main"
         legacy["autoAttachTmux"] = true
         legacy.removeValue(forKey: "tmuxPreferences")
-        let decoded = try JSONDecoder().decode(Host.self, from: JSONSerialization.data(withJSONObject: legacy))
+        let decoded = try decodeHost(from: legacy)
         XCTAssertEqual(decoded.defaultTmuxSession, "legacy-main")
         XCTAssertTrue(decoded.autoAttachTmux)
-        let reencoded = try XCTUnwrap(JSONSerialization.jsonObject(with: encoder.encode(decoded)) as? [String: Any])
+        let reencoded = try encodeHostDictionary(decoded)
         XCTAssertNil(reencoded["defaultTmuxSession"])
         XCTAssertNil(reencoded["autoAttachTmux"])
         XCTAssertNil((reencoded["tmuxPreferences"] as? [String: Any])?["defaultSession"])
@@ -151,10 +144,14 @@ final class ReconnectAndRestorationTests: XCTestCase {
                 let jitterOffset = ReconnectCoordinator.defaultJitter(base)
                 XCTAssertGreaterThanOrEqual(jitterOffset, 0.0, "Jitter must never be negative")
                 let maxAllowedJitter = min(1.0, base * 0.25)
-                XCTAssertLessThanOrEqual(jitterOffset, maxAllowedJitter, "Jitter must be bounded by min(1.0, base * 0.25)")
+                XCTAssertLessThanOrEqual(
+                    jitterOffset, maxAllowedJitter,
+                    "Jitter must be bounded by min(1.0, base * 0.25)")
 
-                let totalDelay = ReconnectCoordinator.delay(for: attempt, jitter: ReconnectCoordinator.defaultJitter)
-                XCTAssertGreaterThanOrEqual(totalDelay, base, "Total delay must be at least base delay")
+                let totalDelay = ReconnectCoordinator.delay(
+                    for: attempt, jitter: ReconnectCoordinator.defaultJitter)
+                XCTAssertGreaterThanOrEqual(
+                    totalDelay, base, "Total delay must be at least base delay")
                 XCTAssertLessThanOrEqual(totalDelay, 32.0, "Total delay must never exceed 32s cap")
             }
         }
@@ -187,7 +184,9 @@ final class ReconnectAndRestorationTests: XCTestCase {
         await fulfillment(of: [expectation], timeout: 2.0)
 
         let history = await attemptsRecorded.get()
-        XCTAssertEqual(history, Array(1...ReconnectCoordinator.maxAttempts), "Coordinator must execute the configured attempts before exhausting")
+        XCTAssertEqual(
+            history, Array(1...ReconnectCoordinator.maxAttempts),
+            "Coordinator must execute the configured attempts before exhausting")
         let finalState = await coordinator.state
         XCTAssertEqual(finalState, .exhausted(attempts: ReconnectCoordinator.maxAttempts))
     }
@@ -290,7 +289,9 @@ final class ReconnectAndRestorationTests: XCTestCase {
 
         // State must NOT be mutated to .connected by the stale attempt
         let stateAfterStaleCompletion = await coordinator.state
-        XCTAssertEqual(stateAfterStaleCompletion, .cancelled, "Stale attempt completion must be ignored by generation guard")
+        XCTAssertEqual(
+            stateAfterStaleCompletion, .cancelled,
+            "Stale attempt completion must be ignored by generation guard")
     }
 
     func testReconnectCoordinatorCancellationErrorHaltsImmediately() async {
@@ -326,7 +327,8 @@ final class ReconnectAndRestorationTests: XCTestCase {
         )
 
         let attemptsRecorded = ManagedAtomicIntArray()
-        let failedExpectation = expectation(description: "Coordinator fails immediately on non-retryable error")
+        let failedExpectation = expectation(
+            description: "Coordinator fails immediately on non-retryable error")
 
         await coordinator.setStateChangeHandler { state in
             if case .failed = state {
@@ -342,7 +344,8 @@ final class ReconnectAndRestorationTests: XCTestCase {
         await fulfillment(of: [failedExpectation], timeout: 2.0)
 
         let history = await attemptsRecorded.get()
-        XCTAssertEqual(history, [1], "Non-retryable error must halt retries immediately after attempt 1")
+        XCTAssertEqual(
+            history, [1], "Non-retryable error must halt retries immediately after attempt 1")
     }
 
     func testReconnectCoordinatorBeforeRunInvokedBeforeFirstStateEmission() async {
