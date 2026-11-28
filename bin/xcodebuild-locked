@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+command -v lockf >/dev/null 2>&1 || { echo "Error: lockf is required to serialize xcodebuild" >&2; exit 127; }
+command -v xcodebuild >/dev/null 2>&1 || { echo "Error: xcodebuild is unavailable" >&2; exit 127; }
+lock_path="${TMPDIR:-/tmp}/shh-xcodebuild.lock"
+exec lockf -k "$lock_path" xcodebuild "$@"
