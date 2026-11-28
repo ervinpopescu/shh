@@ -5,14 +5,32 @@ import NIOPosix
 import Citadel
 import ShhCore
 
+// swiftlint:disable:next type_body_length
 public final class LiveSFTPRepository: SFTPRepository, SFTPRestrictedUploader, RemoteFileRepository,
     @unchecked Sendable
 {
-    private let sftpClient: SFTPClient
-    private let sshClient: SSHClient?
+    private var sftpClient: SFTPClient?
+    private var sshClient: SSHClient?
     private let customGroup: MultiThreadedEventLoopGroup?
     private let lock = NSLock()
-    private var isClosed = false
+    private var _isClosed = false
+
+    public var isClosed: Bool {
+        lock.withLock { _isClosed }
+    }
+
+    private var activeSFTPClient: SFTPClient {
+        get throws {
+            let (closed, client) = lock.withLock { (_isClosed, sftpClient) }
+            if closed || client == nil {
+                throw SFTPRepositoryError.connectionClosed
+            }
+            if Task.isCancelled {
+                throw SFTPRepositoryError.cancelled
+            }
+            return client!
+        }
+    }
 
     public init(
         sftpClient: SFTPClient,
@@ -49,20 +67,14 @@ public final class LiveSFTPRepository: SFTPRepository, SFTPRestrictedUploader, R
             trustEvaluator: trustEvaluator
         )
 
-        let credential = try await LiveSSHTransport.resolveAuthenticationCredential(
-            identity: identity,
-            credentialStore: credentialStore
+        let authMethod = SSHAuthenticationMethod.custom(
+            LiveSSHUserAuthDelegate(username: host.username) {
+                try await LiveSSHTransport.resolveAuthenticationCredential(
+                    identity: identity,
+                    credentialStore: credentialStore
+                )
+            }
         )
-
-        let authMethod: SSHAuthenticationMethod
-        switch credential {
-        case .password(let password):
-            authMethod = .passwordBased(username: host.username, password: password)
-        case .privateKey(let key):
-            authMethod = .ed25519(username: host.username, privateKey: key)
-        case .none:
-            throw TransportError.authenticationRequired
-        }
 
         let hostKeyValidator = SSHHostKeyValidator.custom(validator)
 
@@ -78,7 +90,6 @@ public final class LiveSFTPRepository: SFTPRepository, SFTPRestrictedUploader, R
             )
         } catch {
             if ownsGroup {
-                try? await Task.sleep(nanoseconds: 10_000_000)
                 try? await eventLoopGroup.shutdownGracefully()
             }
             if let captured = validator.capturedError {
@@ -96,7 +107,6 @@ public final class LiveSFTPRepository: SFTPRepository, SFTPRestrictedUploader, R
         if let captured = validator.capturedError {
             try? await client.close()
             if ownsGroup {
-                try? await Task.sleep(nanoseconds: 10_000_000)
                 try? await eventLoopGroup.shutdownGracefully()
             }
             throw captured
@@ -108,7 +118,6 @@ public final class LiveSFTPRepository: SFTPRepository, SFTPRestrictedUploader, R
         } catch {
             try? await client.close()
             if ownsGroup {
-                try? await Task.sleep(nanoseconds: 10_000_000)
                 try? await eventLoopGroup.shutdownGracefully()
             }
             if Task.isCancelled || error is CancellationError {
@@ -128,28 +137,50 @@ public final class LiveSFTPRepository: SFTPRepository, SFTPRestrictedUploader, R
     }
 
     public func close() async {
-        let alreadyClosed = lock.withLock {
-            let prev = isClosed
-            isClosed = true
-            return prev
+        let (alreadyClosed, groupToShutdown) = lock.withLock {
+            let prev = _isClosed
+            _isClosed = true
+            return (prev, customGroup)
         }
         guard !alreadyClosed else { return }
 
-        if let sshClient {
-            try? await sshClient.close()
+        let eventLoop: EventLoop? = await { () async -> EventLoop? in
+            let (sftp, client) = lock.withLock {
+                let s = sftpClient
+                let c = sshClient
+                sftpClient = nil
+                sshClient = nil
+                return (s, c)
+            }
+            if let sftp {
+                try? await sftp.close()
+                try? await sftp.eventLoop.submit {}.get()
+            }
+            if let client {
+                try? await client.close()
+            }
+            if let sftp {
+                try? await sftp.eventLoop.submit {}.get()
+                return sftp.eventLoop
+            }
+            return nil
+        }()
+
+        if let eventLoop {
+            try? await eventLoop.submit {}.get()
         }
-        if let customGroup {
-            try? await Task.sleep(nanoseconds: 20_000_000)
-            try? await customGroup.shutdownGracefully()
+
+        if let groupToShutdown {
+            try? await groupToShutdown.shutdownGracefully()
         }
     }
 
     // MARK: - SFTPRepository Implementation
 
     public func listDirectory(at path: RemotePath) async throws -> [RemoteFile] {
-        try checkActiveAndCancellation()
+        let sftp = try activeSFTPClient
         do {
-            let names = try await sftpClient.listDirectory(atPath: path.description)
+            let names = try await sftp.listDirectory(atPath: path.description)
             var files: [RemoteFile] = []
             for name in names {
                 for component in name.components {
@@ -172,9 +203,9 @@ public final class LiveSFTPRepository: SFTPRepository, SFTPRestrictedUploader, R
     }
 
     public func fetchAttributes(at path: RemotePath) async throws -> RemoteFile {
-        try checkActiveAndCancellation()
+        let sftp = try activeSFTPClient
         do {
-            let attrs = try await sftpClient.getAttributes(at: path.description)
+            let attrs = try await sftp.getAttributes(at: path.description)
             return mapAttributesToRemoteFile(attrs, at: path)
         } catch {
             throw mapError(error, path: path.description)
@@ -182,9 +213,9 @@ public final class LiveSFTPRepository: SFTPRepository, SFTPRestrictedUploader, R
     }
 
     public func readFile(at path: RemotePath) async throws -> Data {
-        try checkActiveAndCancellation()
+        let sftp = try activeSFTPClient
         do {
-            let file = try await sftpClient.openFile(filePath: path.description, flags: [.read])
+            let file = try await sftp.openFile(filePath: path.description, flags: [.read])
             do {
                 let buffer = try await file.readAll()
                 try? await file.close()
@@ -203,19 +234,28 @@ public final class LiveSFTPRepository: SFTPRepository, SFTPRestrictedUploader, R
         to localURL: URL,
         progress: (@Sendable (TransferProgress) -> Void)? = nil
     ) async throws {
-        try checkActiveAndCancellation()
+        let sftp = try activeSFTPClient
         let tempURL = localURL.deletingLastPathComponent().appendingPathComponent(".\(localURL.lastPathComponent).\(UUID().uuidString).tmp")
 
         do {
-            let attrs = try await sftpClient.getAttributes(at: remotePath.description)
-            let totalBytes = Int64(attrs.size ?? 0)
+            let attrs = try await sftp.getAttributes(at: remotePath.description)
+            guard let remoteSize = attrs.size else {
+                throw SFTPRepositoryError.remoteFailure(
+                    "Remote file attributes did not include file size."
+                )
+            }
+            guard let totalBytes = Int64(exactly: remoteSize) else {
+                throw SFTPRepositoryError.remoteFailure(
+                    "Remote file size exceeds supported bounds."
+                )
+            }
 
             let parentFolder = localURL.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: parentFolder, withIntermediateDirectories: true)
             FileManager.default.createFile(atPath: tempURL.path, contents: nil)
             let fileHandle = try FileHandle(forWritingTo: tempURL)
 
-            let file = try await sftpClient.openFile(filePath: remotePath.description, flags: [.read])
+            let file = try await sftp.openFile(filePath: remotePath.description, flags: [.read])
 
             var bytesTransferred: Int64 = 0
             let chunkSize: UInt32 = 64 * 1024
@@ -236,8 +276,20 @@ public final class LiveSFTPRepository: SFTPRepository, SFTPRestrictedUploader, R
                     }
                 }
 
+                guard bytesTransferred == totalBytes else {
+                    throw SFTPRepositoryError.remoteFailure(
+                        "Downloaded byte count did not match the remote file size."
+                    )
+                }
                 try fileHandle.close()
-                try? await file.close()
+                try await file.close()
+
+                let localSize = try FileManager.default.attributesOfItem(atPath: tempURL.path)[.size] as? NSNumber
+                guard localSize?.int64Value == totalBytes else {
+                    throw SFTPRepositoryError.remoteFailure(
+                        "Downloaded file size did not match the remote file size."
+                    )
+                }
 
                 if FileManager.default.fileExists(atPath: localURL.path) {
                     _ = try FileManager.default.replaceItemAt(localURL, withItemAt: tempURL)
@@ -261,10 +313,11 @@ public final class LiveSFTPRepository: SFTPRepository, SFTPRestrictedUploader, R
         at remotePath: RemotePath,
         progress: (@Sendable (TransferProgress) -> Void)? = nil
     ) async throws {
-        try checkActiveAndCancellation()
+        let sftp = try activeSFTPClient
+        let temporaryPath = temporaryRemotePath(for: remotePath)
         do {
-            let file = try await sftpClient.openFile(
-                filePath: remotePath.description,
+            let file = try await sftp.openFile(
+                filePath: temporaryPath.description,
                 flags: [.write, .create, .truncate]
             )
 
@@ -285,18 +338,33 @@ public final class LiveSFTPRepository: SFTPRepository, SFTPRestrictedUploader, R
                         let chunkData = data.subdata(in: Int(bytesTransferred)..<Int(bytesTransferred) + nextChunkSize)
                         var buffer = ByteBufferAllocator().buffer(capacity: nextChunkSize)
                         buffer.writeBytes(chunkData)
-
                         try await file.write(buffer, at: UInt64(bytesTransferred))
                         bytesTransferred += Int64(nextChunkSize)
                         progress?(TransferProgress(bytesTransferred: bytesTransferred, totalBytes: totalBytes))
                     }
                 }
+                guard bytesTransferred == totalBytes else {
+                    throw SFTPRepositoryError.remoteFailure(
+                        "Uploaded byte count did not match the source file size."
+                    )
+                }
                 try await file.close()
+                let attrs = try await sftp.getAttributes(at: temporaryPath.description)
+                guard let remoteSize = attrs.size,
+                    let verifiedSize = Int64(exactly: remoteSize),
+                    verifiedSize == totalBytes
+                else {
+                    throw SFTPRepositoryError.remoteFailure(
+                        "Uploaded file size did not match the source file size."
+                    )
+                }
+                try await promoteTemporaryFile(at: temporaryPath, to: remotePath, using: sftp)
             } catch {
                 try? await file.close()
                 throw error
             }
         } catch {
+            try? await sftp.remove(at: temporaryPath.description)
             throw mapError(error, path: remotePath.description)
         }
     }
@@ -334,11 +402,14 @@ public final class LiveSFTPRepository: SFTPRepository, SFTPRestrictedUploader, R
             let fileAttributes = try FileManager.default.attributesOfItem(atPath: localURL.path)
             let totalBytes = (fileAttributes[.size] as? NSNumber)?.int64Value ?? 0
             let fileHandle = try FileHandle(forReadingFrom: localURL)
+            defer { try? fileHandle.close() }
 
             var attributes = SFTPFileAttributes.none
             attributes.permissions = permissions ?? PosixPermissions.standardFile.rawValue
-            let file = try await sftpClient.openFile(
-                filePath: remotePath.description,
+            let temporaryPath = temporaryRemotePath(for: remotePath)
+            let sftp = try activeSFTPClient
+            let file = try await sftp.openFile(
+                filePath: temporaryPath.description,
                 flags: [.write, .create, .truncate],
                 attributes: attributes
             )
@@ -357,18 +428,31 @@ public final class LiveSFTPRepository: SFTPRepository, SFTPRestrictedUploader, R
                         guard !chunk.isEmpty else { break }
                         var buffer = ByteBufferAllocator().buffer(capacity: chunk.count)
                         buffer.writeBytes(chunk)
-
                         try await file.write(buffer, at: UInt64(bytesTransferred))
                         bytesTransferred += Int64(chunk.count)
                         progress?(TransferProgress(bytesTransferred: bytesTransferred, totalBytes: totalBytes))
                     }
                 }
 
-                try fileHandle.close()
+                guard bytesTransferred == totalBytes else {
+                    throw SFTPRepositoryError.remoteFailure(
+                        "Uploaded byte count did not match the source file size."
+                    )
+                }
                 try await file.close()
+                let attrs = try await sftp.getAttributes(at: temporaryPath.description)
+                guard let remoteSize = attrs.size,
+                    let verifiedSize = Int64(exactly: remoteSize),
+                    verifiedSize == totalBytes
+                else {
+                    throw SFTPRepositoryError.remoteFailure(
+                        "Uploaded file size did not match the source file size."
+                    )
+                }
+                try await promoteTemporaryFile(at: temporaryPath, to: remotePath, using: sftp)
             } catch {
-                try? fileHandle.close()
                 try? await file.close()
+                try? await sftp.remove(at: temporaryPath.description)
                 throw error
             }
         } catch {
@@ -377,36 +461,36 @@ public final class LiveSFTPRepository: SFTPRepository, SFTPRestrictedUploader, R
     }
 
     public func createDirectory(at path: RemotePath) async throws {
-        try checkActiveAndCancellation()
+        let sftp = try activeSFTPClient
         do {
-            try await sftpClient.createDirectory(atPath: path.description)
+            try await sftp.createDirectory(atPath: path.description)
         } catch {
             throw mapError(error, path: path.description)
         }
     }
 
     public func removeFile(at path: RemotePath) async throws {
-        try checkActiveAndCancellation()
+        let sftp = try activeSFTPClient
         do {
-            try await sftpClient.remove(at: path.description)
+            try await sftp.remove(at: path.description)
         } catch {
             throw mapError(error, path: path.description)
         }
     }
 
     public func removeDirectory(at path: RemotePath) async throws {
-        try checkActiveAndCancellation()
+        let sftp = try activeSFTPClient
         do {
-            try await sftpClient.rmdir(at: path.description)
+            try await sftp.rmdir(at: path.description)
         } catch {
             throw mapError(error, path: path.description)
         }
     }
 
     public func rename(from oldPath: RemotePath, to newPath: RemotePath) async throws {
-        try checkActiveAndCancellation()
+        let sftp = try activeSFTPClient
         do {
-            try await sftpClient.rename(at: oldPath.description, to: newPath.description)
+            try await sftp.rename(at: oldPath.description, to: newPath.description)
         } catch {
             throw mapError(error, path: oldPath.description)
         }
@@ -414,8 +498,43 @@ public final class LiveSFTPRepository: SFTPRepository, SFTPRestrictedUploader, R
 
     // MARK: - Private Helpers
 
+    private func promoteTemporaryFile(
+        at temporaryPath: RemotePath,
+        to remotePath: RemotePath,
+        using sftp: SFTPClient
+    ) async throws {
+        do {
+            try await sftp.rename(at: temporaryPath.description, to: remotePath.description)
+        } catch {
+            let status: SFTPMessage.Status? =
+                if let rawStatus = error as? SFTPMessage.Status {
+                    rawStatus
+                } else if case .errorStatus(let rawStatus) = error as? SFTPError {
+                    rawStatus
+                } else {
+                    nil
+                }
+            // SFTP v3 rename returns SSH_FX_FAILURE when destination exists (v4+ uses SSH_FX_FILE_ALREADY_EXISTS = 11).
+            guard let status, status.errorCode == .failure || status.errorCode == .unknown(11) else {
+                throw error
+            }
+            guard let attrs = try? await sftp.getAttributes(at: remotePath.description),
+                  let rawPerms = attrs.permissions,
+                  PosixPermissions(rawValue: rawPerms).entryType != .directory
+            else {
+                throw error
+            }
+            try await sftp.remove(at: remotePath.description)
+            try await sftp.rename(at: temporaryPath.description, to: remotePath.description)
+        }
+    }
+
+    private func temporaryRemotePath(for path: RemotePath) -> RemotePath {
+        path.parent.appending(".\(path.lastComponent).\(UUID().uuidString).shh-tmp")
+    }
+
     private func checkActiveAndCancellation() throws {
-        let closed = lock.withLock { isClosed }
+        let closed = lock.withLock { _isClosed }
         if closed {
             throw SFTPRepositoryError.connectionClosed
         }
@@ -445,7 +564,7 @@ public final class LiveSFTPRepository: SFTPRepository, SFTPRestrictedUploader, R
 
         let modificationDate = attrs.accessModificationTime?.modificationTime
         let accessDate = attrs.accessModificationTime?.accessTime
-        let size = Int64(attrs.size ?? 0)
+        let size = Int64(clamping: attrs.size ?? 0)
 
         return RemoteFile(
             id: path.description,
@@ -465,7 +584,7 @@ public final class LiveSFTPRepository: SFTPRepository, SFTPRestrictedUploader, R
         let entryType = permissions?.entryType ?? .file
         let modificationDate = attrs.accessModificationTime?.modificationTime
         let accessDate = attrs.accessModificationTime?.accessTime
-        let size = Int64(attrs.size ?? 0)
+        let size = Int64(clamping: attrs.size ?? 0)
 
         return RemoteFile(
             id: path.description,
