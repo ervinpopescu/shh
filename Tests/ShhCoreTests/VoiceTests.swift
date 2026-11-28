@@ -11,6 +11,7 @@ final class VoiceTests: XCTestCase {
         var stopCallCount = 0
         var cancelCallCount = 0
         var handleToReturn: AudioRecordingHandle?
+        var startError: Error?
 
         func setHandleToReturn(_ handle: AudioRecordingHandle?) {
             self.handleToReturn = handle
@@ -18,6 +19,11 @@ final class VoiceTests: XCTestCase {
 
         func start() async throws {
             startCallCount += 1
+            if let startError { throw startError }
+        }
+
+        func setStartError(_ error: Error?) {
+            startError = error
         }
 
         func stop() async throws -> AudioRecordingHandle {
@@ -479,6 +485,23 @@ final class VoiceTests: XCTestCase {
     }
 
     // MARK: - 4. Cancellation & File Cleanup
+
+    func testStartRecordingFailurePublishesFailedState() async throws {
+        let recorder = MockAudioRecorder()
+        await recorder.setStartError(AudioRecorderError.permissionDenied)
+        let coordinator = VoiceSessionCoordinator(recorder: recorder)
+        let host = try Host(
+            name: "Box", hostname: "b.invalid", username: "dev", voicePolicy: .enabled)
+
+        do {
+            try await coordinator.startRecording(host: host, mode: .shellCommand)
+            XCTFail("Expected recorder failure")
+        } catch let error as TranscriptionError {
+            XCTAssertEqual(error, .recorderError(.permissionDenied))
+        }
+        let state = await coordinator.state
+        XCTAssertEqual(state, .failed(.recorderError(.permissionDenied)))
+    }
 
     func testCancelDuringRecordingCleansUp() async throws {
         let recorder = MockAudioRecorder()
