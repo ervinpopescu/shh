@@ -162,6 +162,7 @@ final class LiveSFTPRepositoryTests: XCTestCase {
         var omitSizeForPaths: Set<String> = []
         var omitPermissionsForPaths: Set<String> = []
         var forcedSizeForPaths: [String: UInt64] = [:]
+        var forceTemporarySizeMismatch = false
         var removedPaths: [String] = []
 
         init() {
@@ -180,6 +181,13 @@ final class LiveSFTPRepositoryTests: XCTestCase {
                 let includePermissions = !omitPermissionsForPaths.contains(path)
                 if omitSizeForPaths.contains(path) {
                     var attrs = SFTPFileAttributes.none
+                    if includePermissions {
+                        attrs.permissions = 0o100644
+                    }
+                    return attrs
+                }
+                if forceTemporarySizeMismatch && path.contains(".shh-tmp") {
+                    var attrs = SFTPFileAttributes(size: 0)
                     if includePermissions {
                         attrs.permissions = 0o100644
                     }
@@ -974,6 +982,20 @@ final class LiveSFTPRepositoryTests: XCTestCase {
         } catch {
             // The mock server does not retain zero-byte directory entries after rename.
         }
+
+        delegate.forceTemporarySizeMismatch = true
+        do {
+            try await secondRepo.writeFile(data: Data("size mismatch".utf8), at: RemotePath("/mismatch.txt"))
+        } catch {
+            // Expected verification failure.
+        }
+        try Data("size mismatch".utf8).write(to: emptyURL)
+        do {
+            try await secondRepo.upload(from: emptyURL, to: RemotePath("/mismatch-upload.txt"))
+        } catch {
+            // Expected verification failure.
+        }
+        delegate.forceTemporarySizeMismatch = false
 
         let missingURL = FileManager.default.temporaryDirectory.appendingPathComponent(
             "sftp_missing_\(UUID().uuidString).txt")
