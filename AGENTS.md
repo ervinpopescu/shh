@@ -89,10 +89,10 @@ just doctor device=iphone
 The four session-navigation chrome acceptance scenarios are isolated runs, not one scheme-wide batch: invoke each exact test identifier below separately on its own newly created disposable iPhone simulator, with fresh System/Mocha defaults for the first scenario. A whole-target batch does not satisfy the per-scenario fresh-device or fresh-System-preference requirement.
 
 ```sh
-xcodebuild test -project Shh.xcodeproj -scheme ShhCommandDialUITests -destination 'platform=iOS Simulator,id=<fresh-udid>' -only-testing:ShhCommandDialUITests/SessionNavigationChromeUITests/testSessionNavigationChromeFreshSystemMocha -resultBundlePath tmp/e2e/session-chrome-system-mocha.xcresult -skipPackagePluginValidation -collect-test-diagnostics never
-xcodebuild test -project Shh.xcodeproj -scheme ShhCommandDialUITests -destination 'platform=iOS Simulator,id=<fresh-udid>' -only-testing:ShhCommandDialUITests/SessionNavigationChromeUITests/testSessionNavigationChromeDarkAppMochaTerminal -resultBundlePath tmp/e2e/session-chrome-dark-mocha.xcresult -skipPackagePluginValidation -collect-test-diagnostics never
-xcodebuild test -project Shh.xcodeproj -scheme ShhCommandDialUITests -destination 'platform=iOS Simulator,id=<fresh-udid>' -only-testing:ShhCommandDialUITests/SessionNavigationChromeUITests/testSessionNavigationChromeLightAppMochaTerminal -resultBundlePath tmp/e2e/session-chrome-light-mocha.xcresult -skipPackagePluginValidation -collect-test-diagnostics never
-xcodebuild test -project Shh.xcodeproj -scheme ShhCommandDialUITests -destination 'platform=iOS Simulator,id=<fresh-udid>' -only-testing:ShhCommandDialUITests/SessionNavigationChromeUITests/testSessionNavigationChromeLightAppLatteTerminal -resultBundlePath tmp/e2e/session-chrome-light-latte.xcresult -skipPackagePluginValidation -collect-test-diagnostics never
+bin/xcodebuild-locked test -project Shh.xcodeproj -scheme ShhCommandDialUITests -destination 'platform=iOS Simulator,id=<fresh-udid>' -only-testing:ShhCommandDialUITests/SessionNavigationChromeUITests/testSessionNavigationChromeFreshSystemMocha -resultBundlePath tmp/e2e/session-chrome-system-mocha.xcresult -skipPackagePluginValidation -collect-test-diagnostics never
+bin/xcodebuild-locked test -project Shh.xcodeproj -scheme ShhCommandDialUITests -destination 'platform=iOS Simulator,id=<fresh-udid>' -only-testing:ShhCommandDialUITests/SessionNavigationChromeUITests/testSessionNavigationChromeDarkAppMochaTerminal -resultBundlePath tmp/e2e/session-chrome-dark-mocha.xcresult -skipPackagePluginValidation -collect-test-diagnostics never
+bin/xcodebuild-locked test -project Shh.xcodeproj -scheme ShhCommandDialUITests -destination 'platform=iOS Simulator,id=<fresh-udid>' -only-testing:ShhCommandDialUITests/SessionNavigationChromeUITests/testSessionNavigationChromeLightAppMochaTerminal -resultBundlePath tmp/e2e/session-chrome-light-mocha.xcresult -skipPackagePluginValidation -collect-test-diagnostics never
+bin/xcodebuild-locked test -project Shh.xcodeproj -scheme ShhCommandDialUITests -destination 'platform=iOS Simulator,id=<fresh-udid>' -only-testing:ShhCommandDialUITests/SessionNavigationChromeUITests/testSessionNavigationChromeLightAppLatteTerminal -resultBundlePath tmp/e2e/session-chrome-light-latte.xcresult -skipPackagePluginValidation -collect-test-diagnostics never
 ```
 
 The chrome tests supply `--demo` and `SHH_DEMO_MODE=1` themselves; set OS appearance to light with official `simctl ui` before each run and clean up only the simulator created for that run. The original native dial test also asserts the production HostDetailView `Open session` control has an actual hittable frame of at least 44 points before near-edge activation; see the [`docs/PRODUCT.md` validation boundary](docs/PRODUCT.md#validation-boundary) for the exact isolated invocation.
@@ -102,6 +102,10 @@ The default developer directory is
 `/Applications/Xcode.app/Contents/Developer`; set `DEVELOPER_DIR` to another
 Xcode installation when necessary. CI sets it to the selected Xcode 26
 installation.
+
+Supported local `xcodebuild` commands and cooperating local callers use
+`bin/xcodebuild-locked` and share its lock. CI and other raw `xcodebuild`
+invocations are not serialized unless they use the wrapper.
 
 ### Generate, format, lint, and test
 
@@ -117,7 +121,7 @@ installation.
 | Run all app tests on iPhone | `just test iphone` | Uses the selected available iPhone simulator and writes an `.xcresult` under `tmp/e2e/`. |
 | Run all app tests on iPad | `just test ipad` | Same flow for the selected iPad simulator. |
 | Run focused app tests | `just test-focused test=ShhAppTests/AppContainerTests device=iphone` | The `test` value can name a test class or method. |
-| Run the native Command Dial UI test | `xcodebuild test -project Shh.xcodeproj -scheme ShhCommandDialUITests -destination 'platform=iOS Simulator,id=<fresh-udid>' -only-testing:ShhCommandDialUITests/CommandDialSystemUITests/testCommandDialProductionAccessibilityPath -resultBundlePath tmp/e2e/command-dial.xcresult -skipPackagePluginValidation -collect-test-diagnostics never` | Run this exact test on one fresh disposable iPhone simulator; the test supplies `--demo` and `SHH_DEMO_MODE=1`, so inspect kept screenshots and hierarchy attachments, then terminate and delete that exact simulator. This scheme is intentionally outside `just test` and `just ci`. |
+| Run the native Command Dial UI test | `bin/xcodebuild-locked test -project Shh.xcodeproj -scheme ShhCommandDialUITests -destination 'platform=iOS Simulator,id=<fresh-udid>' -only-testing:ShhCommandDialUITests/CommandDialSystemUITests/testCommandDialProductionAccessibilityPath -resultBundlePath tmp/e2e/command-dial.xcresult -skipPackagePluginValidation -collect-test-diagnostics never` | Run this exact test on one fresh disposable iPhone simulator; the test supplies `--demo` and `SHH_DEMO_MODE=1`, so inspect kept screenshots and hierarchy attachments, then terminate and delete that exact simulator. This scheme is intentionally outside `just test` and `just ci`. |
 | Build the app | `just build iphone` | Generates the project and builds for a simulator or explicit device UDID. |
 | Inspect simulator/device readiness | `just doctor device=ipad` | Pass `udid=<id>` to inspect a specific target. |
 | List simulators and connected devices | `just devices` | Read-only inventory of simulator states and connected physical devices. |
