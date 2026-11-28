@@ -1,4 +1,5 @@
 import XCTest
+
 @testable import ShhTerminal
 
 private final class TerminalOutputSink {
@@ -17,8 +18,12 @@ final class TerminalScrollIntentTests: XCTestCase {
         var state = TerminalScrollIntentReducer.State()
         let context = TerminalScrollContext(surface: .primary, mouseReporting: false)
 
-        XCTAssertEqual(reducer.reduce(.init(phase: .began), context: context, state: &state), [.native])
-        XCTAssertEqual(reducer.reduce(.init(phase: .changed, translationY: -500), context: context, state: &state), [.native])
+        XCTAssertEqual(
+            reducer.reduce(.init(phase: .began), context: context, state: &state), [.native])
+        XCTAssertEqual(
+            reducer.reduce(
+                .init(phase: .changed, translationY: -500), context: context, state: &state),
+            [.native])
     }
 
     func testPrimaryMultiplexerWithMouseReportingEmitsWheelIntents() {
@@ -31,11 +36,13 @@ final class TerminalScrollIntentTests: XCTestCase {
 
         XCTAssertEqual(reducer.reduce(.init(phase: .began), context: context, state: &state), [])
         XCTAssertEqual(
-            reducer.reduce(.init(phase: .changed, translationY: -30), context: context, state: &state),
+            reducer.reduce(
+                .init(phase: .changed, translationY: -30), context: context, state: &state),
             [.mouseWheel(.up)]
         )
         XCTAssertEqual(
-            reducer.reduce(.init(phase: .changed, translationY: 30), context: context, state: &state),
+            reducer.reduce(
+                .init(phase: .changed, translationY: 30), context: context, state: &state),
             [.mouseWheel(.down)]
         )
     }
@@ -48,9 +55,11 @@ final class TerminalScrollIntentTests: XCTestCase {
             mouseReporting: false
         )
 
-        XCTAssertEqual(reducer.reduce(.init(phase: .began), context: context, state: &state), [.native])
         XCTAssertEqual(
-            reducer.reduce(.init(phase: .changed, translationY: -80), context: context, state: &state),
+            reducer.reduce(.init(phase: .began), context: context, state: &state), [.native])
+        XCTAssertEqual(
+            reducer.reduce(
+                .init(phase: .changed, translationY: -80), context: context, state: &state),
             [.native]
         )
     }
@@ -58,10 +67,12 @@ final class TerminalScrollIntentTests: XCTestCase {
     func testAlternateScreenQuantizesRowsAndBoundsOutput() {
         var reducer = TerminalScrollIntentReducer()
         var state = TerminalScrollIntentReducer.State()
-        let context = TerminalScrollContext(surface: .alternate, mouseReporting: false, rowHeight: 20, rowCount: 24)
+        let context = TerminalScrollContext(
+            surface: .alternate, mouseReporting: false, rowHeight: 20, rowCount: 24)
 
         _ = reducer.reduce(.init(phase: .began), context: context, state: &state)
-        let intents = reducer.reduce(.init(phase: .changed, translationY: -85), context: context, state: &state)
+        let intents = reducer.reduce(
+            .init(phase: .changed, translationY: -85), context: context, state: &state)
         XCTAssertEqual(intents, [.key(.up), .key(.up), .key(.up), .key(.up)])
         XCTAssertLessThanOrEqual(intents.count, 4)
     }
@@ -73,25 +84,33 @@ final class TerminalScrollIntentTests: XCTestCase {
 
         _ = reducer.reduce(.init(phase: .began), context: context, state: &state)
         XCTAssertEqual(
-            reducer.reduce(.init(phase: .changed, translationY: -30), context: context, state: &state),
+            reducer.reduce(
+                .init(phase: .changed, translationY: -30), context: context, state: &state),
             [.mouseWheel(.up)]
         )
         XCTAssertEqual(
-            reducer.reduce(.init(phase: .changed, translationY: 30), context: context, state: &state),
+            reducer.reduce(
+                .init(phase: .changed, translationY: 30), context: context, state: &state),
             [.mouseWheel(.down)]
         )
-        XCTAssertTrue(reducer.reduce(.init(phase: .cancelled), context: context, state: &state).isEmpty)
-        XCTAssertTrue(reducer.reduce(.init(phase: .changed, translationY: 100), context: context, state: &state).isEmpty)
+        XCTAssertTrue(
+            reducer.reduce(.init(phase: .cancelled), context: context, state: &state).isEmpty)
+        XCTAssertTrue(
+            reducer.reduce(
+                .init(phase: .changed, translationY: 100), context: context, state: &state
+            ).isEmpty)
     }
 
     func testMouseModeBatchesWheelTicksWithinReducerLimit() {
         var reducer = TerminalScrollIntentReducer()
         var state = TerminalScrollIntentReducer.State()
-        let context = TerminalScrollContext(surface: .alternate, mouseReporting: true, rowHeight: 20)
+        let context = TerminalScrollContext(
+            surface: .alternate, mouseReporting: true, rowHeight: 20)
 
         _ = reducer.reduce(.init(phase: .began), context: context, state: &state)
         XCTAssertEqual(
-            reducer.reduce(.init(phase: .changed, translationY: -100), context: context, state: &state),
+            reducer.reduce(
+                .init(phase: .changed, translationY: -100), context: context, state: &state),
             Array(repeating: .mouseWheel(.up), count: 4),
             "Large movement remains batched but bounded to four wheel ticks"
         )
@@ -100,10 +119,13 @@ final class TerminalScrollIntentTests: XCTestCase {
     func testVelocityIsBoundedAndCanRequestPageIntent() {
         var reducer = TerminalScrollIntentReducer(maximumIntentsPerUpdate: 8)
         var state = TerminalScrollIntentReducer.State()
-        let context = TerminalScrollContext(surface: .alternate, mouseReporting: false, rowHeight: 20, rowCount: 24)
+        let context = TerminalScrollContext(
+            surface: .alternate, mouseReporting: false, rowHeight: 20, rowCount: 24)
 
         _ = reducer.reduce(.init(phase: .began), context: context, state: &state)
-        let intents = reducer.reduce(.init(phase: .changed, translationY: -100, velocityY: -10_000), context: context, state: &state)
+        let intents = reducer.reduce(
+            .init(phase: .changed, translationY: -100, velocityY: -10_000), context: context,
+            state: &state)
         XCTAssertEqual(intents.first, .key(.pageUp))
         XCTAssertLessThanOrEqual(intents.count, 1)
     }
@@ -121,11 +143,15 @@ final class TerminalScrollIntentTests: XCTestCase {
             [.copyModeFallback]
         )
         XCTAssertEqual(
-            reducer.reduce(.init(phase: .changed, translationY: -80, velocityY: -2_000), context: context, state: &state),
+            reducer.reduce(
+                .init(phase: .changed, translationY: -80, velocityY: -2_000), context: context,
+                state: &state),
             []
         )
         XCTAssertEqual(
-            reducer.reduce(.init(phase: .changed, translationY: 80, velocityY: 2_000), context: context, state: &state),
+            reducer.reduce(
+                .init(phase: .changed, translationY: 80, velocityY: 2_000), context: context,
+                state: &state),
             []
         )
         XCTAssertEqual(
@@ -149,11 +175,15 @@ final class TerminalScrollIntentTests: XCTestCase {
         XCTAssertEqual(reducer.reduce(.init(phase: .began), context: context, state: &state), [])
 
         // Changed phase must emit navigation keys rather than being swallowed
-        let upIntents = reducer.reduce(.init(phase: .changed, translationY: -85), context: context, state: &state)
-        XCTAssertFalse(upIntents.isEmpty, "Alternate screen touches must not be swallowed when copyModeFallback is unavailable")
+        let upIntents = reducer.reduce(
+            .init(phase: .changed, translationY: -85), context: context, state: &state)
+        XCTAssertFalse(
+            upIntents.isEmpty,
+            "Alternate screen touches must not be swallowed when copyModeFallback is unavailable")
         XCTAssertEqual(upIntents, [.key(.up), .key(.up), .key(.up), .key(.up)])
 
-        let downIntents = reducer.reduce(.init(phase: .changed, translationY: 50), context: context, state: &state)
+        let downIntents = reducer.reduce(
+            .init(phase: .changed, translationY: 50), context: context, state: &state)
         XCTAssertFalse(downIntents.isEmpty)
         XCTAssertEqual(downIntents, [.key(.down), .key(.down)])
     }
@@ -167,12 +197,19 @@ final class TerminalScrollIntentTests: XCTestCase {
             copyModeFallbackAvailable: true
         )
 
-        XCTAssertEqual(reducer.reduce(.init(phase: .began), context: context, state: &state), [.copyModeFallback])
+        XCTAssertEqual(
+            reducer.reduce(.init(phase: .began), context: context, state: &state),
+            [.copyModeFallback])
         XCTAssertEqual(reducer.reduce(.init(phase: .ended), context: context, state: &state), [])
-        XCTAssertEqual(reducer.reduce(.init(phase: .began), context: context, state: &state), [.copyModeFallback])
+        XCTAssertEqual(
+            reducer.reduce(.init(phase: .began), context: context, state: &state),
+            [.copyModeFallback])
 
-        XCTAssertEqual(reducer.reduce(.init(phase: .cancelled), context: context, state: &state), [])
-        XCTAssertEqual(reducer.reduce(.init(phase: .began), context: context, state: &state), [.copyModeFallback])
+        XCTAssertEqual(
+            reducer.reduce(.init(phase: .cancelled), context: context, state: &state), [])
+        XCTAssertEqual(
+            reducer.reduce(.init(phase: .began), context: context, state: &state),
+            [.copyModeFallback])
     }
 
     @MainActor
@@ -214,13 +251,19 @@ import UIKit
 import SwiftTerm
 
 extension TerminalScrollIntentTests {
+    private struct MountedHostView {
+        let controller: ShhTerminalController
+        let hostView: ShhInternalTerminalHostView
+        let coordinator: ShhTerminalView.Coordinator
+        let window: UIWindow
+    }
+
     @MainActor
-    func testHostViewPrimaryScreenScrollbackNeverInterceptsTouches() {
+    private func makeMountedHostView() -> MountedHostView {
         let controller = ShhTerminalController()
-        let options = TerminalOptions.default
         let hostView = ShhInternalTerminalHostView(
             frame: CGRect(x: 0, y: 0, width: 393, height: 852),
-            options: options,
+            options: .default,
             controller: controller
         )
         let coordinator = ShhTerminalView.Coordinator(controller: controller)
@@ -233,6 +276,20 @@ extension TerminalScrollIntentTests {
         window.rootViewController = vc
         window.makeKeyAndVisible()
         hostView.layoutIfNeeded()
+        return MountedHostView(
+            controller: controller,
+            hostView: hostView,
+            coordinator: coordinator,
+            window: window
+        )
+    }
+
+    @MainActor
+    func testHostViewPrimaryScreenScrollbackNeverInterceptsTouches() {
+        let mounted = makeMountedHostView()
+        defer { _ = mounted }
+        let controller = mounted.controller
+        let hostView = mounted.hostView
 
         hostView.feed(text: "shh-terminal: primary buffer\r\nline 1\r\nline 2\r\nline 3\r\n")
 
@@ -280,22 +337,10 @@ extension TerminalScrollIntentTests {
 
     @MainActor
     func testHostViewMouseModeTranslatesSwipesToWheelEvents() async {
-        let controller = ShhTerminalController()
-        let hostView = ShhInternalTerminalHostView(
-            frame: CGRect(x: 0, y: 0, width: 393, height: 852),
-            options: .default,
-            controller: controller
-        )
-        let coordinator = ShhTerminalView.Coordinator(controller: controller)
-        hostView.terminalDelegate = coordinator
-        controller.attachEngine(hostView, firstResponder: hostView)
-
-        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
-        let vc = UIViewController()
-        vc.view = hostView
-        window.rootViewController = vc
-        window.makeKeyAndVisible()
-        hostView.layoutIfNeeded()
+        let mounted = makeMountedHostView()
+        defer { _ = mounted }
+        let controller = mounted.controller
+        let hostView = mounted.hostView
 
         // Turn on SGR mouse tracking: 1000h (mouse tracking), 1006h (SGR mode)
         hostView.feed(text: "\u{1b}[?1000h\u{1b}[?1006h")
@@ -337,7 +382,8 @@ extension TerminalScrollIntentTests {
         hostView.processScrollGesture(phase: .ended, translationY: 0)
 
         // A separate physical downward swipe reports one wheel-down event.
-        hostView.processScrollGesture(phase: .began, translationY: 0, location: CGPoint(x: 100, y: 100))
+        hostView.processScrollGesture(
+            phase: .began, translationY: 0, location: CGPoint(x: 100, y: 100))
         let wheelDown = expectation(description: "wheel-down output")
         output.expectation = wheelDown
         hostView.processScrollGesture(
@@ -358,22 +404,10 @@ extension TerminalScrollIntentTests {
 
     @MainActor
     func testHostViewPrimaryTmuxMouseReportingRoutesWheelEvents() async {
-        let controller = ShhTerminalController()
-        let hostView = ShhInternalTerminalHostView(
-            frame: CGRect(x: 0, y: 0, width: 393, height: 852),
-            options: .default,
-            controller: controller
-        )
-        let coordinator = ShhTerminalView.Coordinator(controller: controller)
-        hostView.terminalDelegate = coordinator
-        controller.attachEngine(hostView, firstResponder: hostView)
-
-        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
-        let vc = UIViewController()
-        vc.view = hostView
-        window.rootViewController = vc
-        window.makeKeyAndVisible()
-        hostView.layoutIfNeeded()
+        let mounted = makeMountedHostView()
+        defer { _ = mounted }
+        let controller = mounted.controller
+        let hostView = mounted.hostView
 
         controller.copyModeFallbackEnabled = true
         hostView.feed(text: "\u{1b}[?1000h\u{1b}[?1006h")
@@ -384,7 +418,9 @@ extension TerminalScrollIntentTests {
             hostView.gestureRecognizerShouldBegin(hostView.scrollGesture),
             "Primary tmux scrolling must route through its enabled mouse protocol"
         )
-        XCTAssertTrue(hostView.allowMouseReporting, "Mouse reporting stays enabled until the wheel gesture begins")
+        XCTAssertTrue(
+            hostView.allowMouseReporting,
+            "Mouse reporting stays enabled until the wheel gesture begins")
 
         let output = TerminalOutputSink()
         var fallbackRequested = false
@@ -392,23 +428,29 @@ extension TerminalScrollIntentTests {
         controller.onCopyModeFallbackRequested = { fallbackRequested = true }
 
         hostView.processScrollGesture(phase: .began, translationY: 0, location: CGPoint(x: 0, y: 0))
-        XCTAssertFalse(hostView.allowMouseReporting, "SwiftTerm's drag reporter must be suppressed during touch-wheel routing")
+        XCTAssertFalse(
+            hostView.allowMouseReporting,
+            "SwiftTerm's drag reporter must be suppressed during touch-wheel routing")
         let wheelUp = expectation(description: "tmux wheel-up output")
         output.expectation = wheelUp
-        hostView.processScrollGesture(phase: .changed, translationY: -50, location: CGPoint(x: 0, y: 0))
+        hostView.processScrollGesture(
+            phase: .changed, translationY: -50, location: CGPoint(x: 0, y: 0))
         await fulfillment(of: [wheelUp], timeout: 1)
         output.expectation = nil
         let upOutput = String(decoding: output.data, as: UTF8.self)
-        XCTAssertTrue(upOutput.contains("\u{1b}[<64;1;1M"), "Expected tmux wheel-up event: \(upOutput)")
+        XCTAssertTrue(
+            upOutput.contains("\u{1b}[<64;1;1M"), "Expected tmux wheel-up event: \(upOutput)")
 
         output.data.removeAll()
         let wheelDown = expectation(description: "tmux wheel-down output")
         output.expectation = wheelDown
-        hostView.processScrollGesture(phase: .changed, translationY: 50, location: CGPoint(x: 0, y: 0))
+        hostView.processScrollGesture(
+            phase: .changed, translationY: 50, location: CGPoint(x: 0, y: 0))
         await fulfillment(of: [wheelDown], timeout: 1)
         output.expectation = nil
         let downOutput = String(decoding: output.data, as: UTF8.self)
-        XCTAssertTrue(downOutput.contains("\u{1b}[<65;1;1M"), "Expected tmux wheel-down event: \(downOutput)")
+        XCTAssertTrue(
+            downOutput.contains("\u{1b}[<65;1;1M"), "Expected tmux wheel-down event: \(downOutput)")
 
         hostView.processScrollGesture(phase: .ended, translationY: 0)
         XCTAssertTrue(hostView.allowMouseReporting)
@@ -418,27 +460,16 @@ extension TerminalScrollIntentTests {
         controller.copyModeFallbackEnabled = false
         hostView.setNeedsLayout()
         hostView.layoutIfNeeded()
-        XCTAssertTrue(hostView.allowMouseReporting, "Leaving tmux mode must restore mouse reporting")
+        XCTAssertTrue(
+            hostView.allowMouseReporting, "Leaving tmux mode must restore mouse reporting")
     }
 
     @MainActor
     func testHostViewPrimaryTmuxLegacyMouseReportingUsesLegacyWheelEncoding() async {
-        let controller = ShhTerminalController()
-        let hostView = ShhInternalTerminalHostView(
-            frame: CGRect(x: 0, y: 0, width: 393, height: 852),
-            options: .default,
-            controller: controller
-        )
-        let coordinator = ShhTerminalView.Coordinator(controller: controller)
-        hostView.terminalDelegate = coordinator
-        controller.attachEngine(hostView, firstResponder: hostView)
-
-        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
-        let vc = UIViewController()
-        vc.view = hostView
-        window.rootViewController = vc
-        window.makeKeyAndVisible()
-        hostView.layoutIfNeeded()
+        let mounted = makeMountedHostView()
+        defer { _ = mounted }
+        let controller = mounted.controller
+        let hostView = mounted.hostView
 
         // Keep tracking enabled but explicitly select the legacy X10 protocol.
         hostView.feed(text: "\u{1b}[?1000h\u{1b}[?1006l")
@@ -470,22 +501,10 @@ extension TerminalScrollIntentTests {
 
     @MainActor
     func testHostViewAlternateScreenQuantizesNavigationKeys() async {
-        let controller = ShhTerminalController()
-        let hostView = ShhInternalTerminalHostView(
-            frame: CGRect(x: 0, y: 0, width: 393, height: 852),
-            options: .default,
-            controller: controller
-        )
-        let coordinator = ShhTerminalView.Coordinator(controller: controller)
-        hostView.terminalDelegate = coordinator
-        controller.attachEngine(hostView, firstResponder: hostView)
-
-        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
-        let vc = UIViewController()
-        vc.view = hostView
-        window.rootViewController = vc
-        window.makeKeyAndVisible()
-        hostView.layoutIfNeeded()
+        let mounted = makeMountedHostView()
+        defer { _ = mounted }
+        let controller = mounted.controller
+        let hostView = mounted.hostView
 
         // Enter alternate screen buffer
         hostView.feed(text: "\u{1b}[?1049h")
@@ -505,7 +524,9 @@ extension TerminalScrollIntentTests {
         output.expectation = nil
 
         let receivedUp = String(decoding: output.data, as: UTF8.self)
-        XCTAssertTrue(receivedUp.contains("\u{1b}[A") || receivedUp.contains("\u{1b}OA"), "Expected arrow up sequence: \(receivedUp)")
+        XCTAssertTrue(
+            receivedUp.contains("\u{1b}[A") || receivedUp.contains("\u{1b}OA"),
+            "Expected arrow up sequence: \(receivedUp)")
 
         output.data.removeAll()
         // High velocity physical swipe up -> page up
@@ -515,29 +536,19 @@ extension TerminalScrollIntentTests {
         await fulfillment(of: [pageUp], timeout: 1)
         output.expectation = nil
         let receivedPageDown = String(decoding: output.data, as: UTF8.self)
-        XCTAssertTrue(receivedPageDown.contains("\u{1b}[5~"), "Expected page up sequence: \(receivedPageDown)")
+        XCTAssertTrue(
+            receivedPageDown.contains("\u{1b}[5~"), "Expected page up sequence: \(receivedPageDown)"
+        )
 
         hostView.processScrollGesture(phase: .ended, translationY: 0)
     }
 
     @MainActor
     func testHostViewTmuxFallbackSuppressesKeyInjectionAcrossFullGesture() {
-        let controller = ShhTerminalController()
-        let hostView = ShhInternalTerminalHostView(
-            frame: CGRect(x: 0, y: 0, width: 393, height: 852),
-            options: .default,
-            controller: controller
-        )
-        let coordinator = ShhTerminalView.Coordinator(controller: controller)
-        hostView.terminalDelegate = coordinator
-        controller.attachEngine(hostView, firstResponder: hostView)
-
-        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
-        let vc = UIViewController()
-        vc.view = hostView
-        window.rootViewController = vc
-        window.makeKeyAndVisible()
-        hostView.layoutIfNeeded()
+        let mounted = makeMountedHostView()
+        defer { _ = mounted }
+        let controller = mounted.controller
+        let hostView = mounted.hostView
 
         // Enable tmux fallback mode and alternate buffer
         controller.copyModeFallbackEnabled = true
@@ -564,27 +575,19 @@ extension TerminalScrollIntentTests {
         // 3. Ended phase
         hostView.processScrollGesture(phase: .ended, translationY: 0)
         XCTAssertTrue(ptyOutput.isEmpty, "Ended phase must not send bytes to PTY")
-        XCTAssertEqual(fallbackCount, 1, "Fallback callback should only be requested once per gesture")
+        XCTAssertEqual(
+            fallbackCount, 1, "Fallback callback should only be requested once per gesture")
     }
 
     @MainActor
-    func testHostViewTmuxFallbackWithoutRegisteredHandlerEmitsNavigationKeysAndNeverSwallowsScrolling() async {
-        let controller = ShhTerminalController()
-        let hostView = ShhInternalTerminalHostView(
-            frame: CGRect(x: 0, y: 0, width: 393, height: 852),
-            options: .default,
-            controller: controller
-        )
-        let coordinator = ShhTerminalView.Coordinator(controller: controller)
-        hostView.terminalDelegate = coordinator
-        controller.attachEngine(hostView, firstResponder: hostView)
-
-        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
-        let vc = UIViewController()
-        vc.view = hostView
-        window.rootViewController = vc
-        window.makeKeyAndVisible()
-        hostView.layoutIfNeeded()
+    func
+        testHostViewTmuxFallbackWithoutRegisteredHandlerEmitsNavigationKeysAndNeverSwallowsScrolling()
+        async
+    {
+        let mounted = makeMountedHostView()
+        defer { _ = mounted }
+        let controller = mounted.controller
+        let hostView = mounted.hostView
 
         // Enable tmux fallback mode, but keep onCopyModeFallbackRequested nil (production state)
         controller.copyModeFallbackEnabled = true
@@ -608,8 +611,12 @@ extension TerminalScrollIntentTests {
         await fulfillment(of: [arrowUp], timeout: 1)
         output.expectation = nil
         let receivedUp = String(decoding: output.data, as: UTF8.self)
-        XCTAssertFalse(receivedUp.isEmpty, "Touch scrolling must never be swallowed when copy mode fallback handler is unwired")
-        XCTAssertTrue(receivedUp.contains("\u{1b}[A") || receivedUp.contains("\u{1b}OA"), "Expected arrow up sequence: \(receivedUp)")
+        XCTAssertFalse(
+            receivedUp.isEmpty,
+            "Touch scrolling must never be swallowed when copy mode fallback handler is unwired")
+        XCTAssertTrue(
+            receivedUp.contains("\u{1b}[A") || receivedUp.contains("\u{1b}OA"),
+            "Expected arrow up sequence: \(receivedUp)")
 
         output.data.removeAll()
         // 3. Changed phase with high velocity physical swipe up -> page up
@@ -620,7 +627,9 @@ extension TerminalScrollIntentTests {
         output.expectation = nil
         let receivedPageDown = String(decoding: output.data, as: UTF8.self)
         XCTAssertFalse(receivedPageDown.isEmpty, "Touch scrolling must emit page navigation keys")
-        XCTAssertTrue(receivedPageDown.contains("\u{1b}[5~"), "Expected page up sequence: \(receivedPageDown)")
+        XCTAssertTrue(
+            receivedPageDown.contains("\u{1b}[5~"), "Expected page up sequence: \(receivedPageDown)"
+        )
 
         hostView.processScrollGesture(phase: .ended, translationY: 0)
     }
@@ -641,18 +650,26 @@ extension TerminalScrollIntentTests {
         // Select text
         hostView.feed(text: "Some selectable text")
         hostView.setSelectionRange(start: Position(col: 0, row: 0), end: Position(col: 5, row: 0))
-        XCTAssertFalse(hostView.gestureRecognizerShouldBegin(hostView.scrollGesture), "Gesture must not begin when active selection exists")
+        XCTAssertFalse(
+            hostView.gestureRecognizerShouldBegin(hostView.scrollGesture),
+            "Gesture must not begin when active selection exists")
         hostView.selectNone()
-        XCTAssertTrue(hostView.gestureRecognizerShouldBegin(hostView.scrollGesture), "Clearing selection must restore scrolling")
+        XCTAssertTrue(
+            hostView.gestureRecognizerShouldBegin(hostView.scrollGesture),
+            "Clearing selection must restore scrolling")
 
         // Gesture simultaneous recognition:
         // Pinch zoom should recognize simultaneously
         let pinch = UIPinchGestureRecognizer()
-        XCTAssertTrue(hostView.gestureRecognizer(hostView.scrollGesture, shouldRecognizeSimultaneouslyWith: pinch))
+        XCTAssertTrue(
+            hostView.gestureRecognizer(
+                hostView.scrollGesture, shouldRecognizeSimultaneouslyWith: pinch))
 
         // Other pan gesture (e.g. SwiftTerm mouse drag) should NOT recognize simultaneously
         let pan = UIPanGestureRecognizer()
-        XCTAssertFalse(hostView.gestureRecognizer(hostView.scrollGesture, shouldRecognizeSimultaneouslyWith: pan))
+        XCTAssertFalse(
+            hostView.gestureRecognizer(
+                hostView.scrollGesture, shouldRecognizeSimultaneouslyWith: pan))
     }
 }
 #endif

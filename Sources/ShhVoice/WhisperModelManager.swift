@@ -1,6 +1,6 @@
 import Foundation
-import WhisperKit
 import ShhCore
+import WhisperKit
 
 // MARK: - Supported Model Tiers
 
@@ -27,9 +27,9 @@ public enum WhisperModelTier: String, CaseIterable, Codable, Sendable {
 
     public var estimatedSizeBytes: Int64 {
         switch self {
-        case .tiny: return 75_000_000     // ~75 MB
-        case .base: return 145_000_000    // ~145 MB
-        case .small: return 480_000_000   // ~480 MB
+        case .tiny: return 75_000_000  // ~75 MB
+        case .base: return 145_000_000  // ~145 MB
+        case .small: return 480_000_000  // ~480 MB
         }
     }
 
@@ -40,24 +40,18 @@ public enum WhisperModelTier: String, CaseIterable, Codable, Sendable {
 
     public var minimumRAMBytes: UInt64 {
         switch self {
-        case .tiny: return 1_000_000_000   // 1 GB
-        case .base: return 1_500_000_000   // 1.5 GB
+        case .tiny: return 1_000_000_000  // 1 GB
+        case .base: return 1_500_000_000  // 1.5 GB
         case .small: return 3_000_000_000  // 3 GB
         }
     }
 
     public static func match(identifier: String) -> WhisperModelTier? {
         let cleaned = identifier.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if cleaned == "tiny" || cleaned == "openai_whisper-tiny" || cleaned.hasSuffix("whisper-tiny") {
-            return .tiny
+        return Self.allCases.first { tier in
+            cleaned == tier.rawValue || cleaned == tier.defaultModelID
+                || cleaned.hasSuffix("whisper-\(tier.rawValue)")
         }
-        if cleaned == "base" || cleaned == "openai_whisper-base" || cleaned.hasSuffix("whisper-base") {
-            return .base
-        }
-        if cleaned == "small" || cleaned == "openai_whisper-small" || cleaned.hasSuffix("whisper-small") {
-            return .small
-        }
-        return nil
     }
 }
 
@@ -72,7 +66,9 @@ public struct SystemDeviceResourceChecker: DeviceResourceChecking {
     public init() {}
 
     public func availableDiskSpace(at url: URL) throws -> Int64 {
-        let keys: Set<URLResourceKey> = [.volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey]
+        let keys: Set<URLResourceKey> = [
+            .volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey,
+        ]
         let values = try url.resourceValues(forKeys: keys)
         if let important = values.volumeAvailableCapacityForImportantUsage {
             return important
@@ -106,13 +102,16 @@ public struct StandardWhisperModelValidator: WhisperModelValidating {
             folderURL.deletingLastPathComponent()
                 .deletingLastPathComponent()
                 .deletingLastPathComponent()
-                .appendingPathComponent(tier.defaultModelID, isDirectory: true)
+                .appendingPathComponent(tier.defaultModelID, isDirectory: true),
         ]
 
-        guard let validDir = candidates.first(where: { candidate in
-            var isDir: ObjCBool = false
-            return FileManager.default.fileExists(atPath: candidate.path, isDirectory: &isDir) && isDir.boolValue
-        }) else {
+        guard
+            let validDir = candidates.first(where: { candidate in
+                var isDir: ObjCBool = false
+                return FileManager.default.fileExists(atPath: candidate.path, isDirectory: &isDir)
+                    && isDir.boolValue
+            })
+        else {
             return false
         }
 
@@ -125,14 +124,15 @@ public struct StandardWhisperModelValidator: WhisperModelValidating {
         for item in contents {
             let itemURL = validDir.appendingPathComponent(item)
             var itemIsDir: ObjCBool = false
-            if FileManager.default.fileExists(atPath: itemURL.path, isDirectory: &itemIsDir) {
-                if !itemIsDir.boolValue {
-                    let attrs = try FileManager.default.attributesOfItem(atPath: itemURL.path)
-                    let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
-                    if size <= 0 {
-                        return false
-                    }
-                }
+            guard FileManager.default.fileExists(atPath: itemURL.path, isDirectory: &itemIsDir),
+                !itemIsDir.boolValue
+            else {
+                continue
+            }
+            let attrs = try FileManager.default.attributesOfItem(atPath: itemURL.path)
+            let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+            guard size > 0 else {
+                return false
             }
         }
         return true
@@ -183,7 +183,9 @@ public actor WhisperModelManager {
     private var activeDownloadTasks: [WhisperModelTier: Task<URL, Error>] = [:]
 
     public static func defaultModelsDirectory() -> URL {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        let appSupport = FileManager.default.urls(
+            for: .applicationSupportDirectory, in: .userDomainMask
+        ).first!
         return appSupport.appendingPathComponent("Shh/Models", isDirectory: true)
     }
 
@@ -210,7 +212,8 @@ public actor WhisperModelManager {
 
         var initialStates: [WhisperModelTier: VoiceModelState] = [:]
         for tier in WhisperModelTier.allCases {
-            let modelDir = Self.resolvedModelDirectory(in: modelsDirectory, fileManager: fileManager, for: tier)
+            let modelDir = Self.resolvedModelDirectory(
+                in: modelsDirectory, fileManager: fileManager, for: tier)
             if fileManager.fileExists(atPath: modelDir.path) {
                 if (try? validator.validateModel(at: modelDir, tier: tier)) == true {
                     let attrs = try? fileManager.attributesOfItem(atPath: modelDir.path)
@@ -259,7 +262,8 @@ public actor WhisperModelManager {
         guard try validator.validateModel(at: modelDir, tier: tier) else {
             try? fileManager.removeItem(at: modelDir)
             states[tier] = .notInstalled
-            throw TranscriptionError.transcriptionFailed(reason: "Model '\(tier.defaultModelID)' is incomplete or corrupt on disk")
+            throw TranscriptionError.transcriptionFailed(
+                reason: "Model '\(tier.defaultModelID)' is incomplete or corrupt on disk")
         }
         return modelDir
     }
@@ -286,7 +290,8 @@ public actor WhisperModelManager {
             let reqMB = tier.minimumRAMBytes / (1024 * 1024)
             let actMB = memory / (1024 * 1024)
             let err = TranscriptionError.transcriptionFailed(
-                reason: "Insufficient RAM for \(tier.displayName): requires at least \(reqMB)MB, but device has \(actMB)MB"
+                reason:
+                    "Insufficient RAM for \(tier.displayName): requires at least \(reqMB)MB, but device has \(actMB)MB"
             )
             states[tier] = .unavailable(reason: "Device memory insufficient")
             throw err
@@ -299,14 +304,16 @@ public actor WhisperModelManager {
                 let reqMB = tier.requiredDiskSpaceBytes / (1024 * 1024)
                 let actMB = freeSpace / (1024 * 1024)
                 let err = TranscriptionError.transcriptionFailed(
-                    reason: "Insufficient disk space for \(tier.displayName): requires \(reqMB)MB free, but only \(actMB)MB available"
+                    reason:
+                        "Insufficient disk space for \(tier.displayName): requires \(reqMB)MB free, but only \(actMB)MB available"
                 )
                 throw err
             }
         } catch let err as TranscriptionError {
             throw err
         } catch {
-            throw TranscriptionError.transcriptionFailed(reason: "Failed to query available disk space: \(error.localizedDescription)")
+            throw TranscriptionError.transcriptionFailed(
+                reason: "Failed to query available disk space: \(error.localizedDescription)")
         }
 
         states[tier] = .downloading(fractionCompleted: 0.0)
@@ -324,7 +331,8 @@ public actor WhisperModelManager {
             guard try validator.validateModel(at: targetURL, tier: tier) else {
                 try? FileManager.default.removeItem(at: targetURL)
                 throw TranscriptionError.transcriptionFailed(
-                    reason: "Model '\(tier.defaultModelID)' downloaded but failed integrity check (corrupt or incomplete)"
+                    reason:
+                        "Model '\(tier.defaultModelID)' downloaded but failed integrity check (corrupt or incomplete)"
                 )
             }
 
@@ -344,16 +352,11 @@ public actor WhisperModelManager {
             activeDownloadTasks[tier] = nil
             states[tier] = .installed(installedAt: Date())
             return resultURL
-        } catch is CancellationError {
-            activeDownloadTasks[tier] = nil
-            cleanupPartialDownload(tier: tier)
-            states[tier] = .notInstalled
-            throw TranscriptionError.cancelled
         } catch {
             activeDownloadTasks[tier] = nil
             cleanupPartialDownload(tier: tier)
             states[tier] = .notInstalled
-            throw error
+            throw error is CancellationError ? TranscriptionError.cancelled : error
         }
     }
 
@@ -397,12 +400,15 @@ public actor WhisperModelManager {
         try deleteModel(tier)
     }
 
-    public static func resolvedModelDirectory(in modelsDirectory: URL, fileManager: FileManager = .default, for tier: WhisperModelTier) -> URL {
+    public static func resolvedModelDirectory(
+        in modelsDirectory: URL, fileManager: FileManager = .default, for tier: WhisperModelTier
+    ) -> URL {
         let direct = modelsDirectory.appendingPathComponent(tier.defaultModelID, isDirectory: true)
         if fileManager.fileExists(atPath: direct.path) {
             return direct
         }
-        let hfPath = modelsDirectory
+        let hfPath =
+            modelsDirectory
             .appendingPathComponent("models", isDirectory: true)
             .appendingPathComponent("argmaxinc", isDirectory: true)
             .appendingPathComponent("whisperkit-coreml", isDirectory: true)

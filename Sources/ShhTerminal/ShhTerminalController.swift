@@ -1,7 +1,8 @@
-import Foundation
 import Combine
+import Foundation
 import ShhCore
 import SwiftTerm
+
 #if canImport(UIKit) && canImport(SwiftUI)
 import UIKit
 import SwiftUI
@@ -125,7 +126,7 @@ internal protocol TerminalEngineBridge: AnyObject {
     func currentTranscript(limit: Int) -> String
 }
 
-internal extension TerminalEngineBridge {
+extension TerminalEngineBridge {
     func setTheme(_ theme: TerminalThemePreset) {}
     func setFontSize(_ pointSize: Double) {}
     func recalculateSize() {}
@@ -387,8 +388,10 @@ public final class ShhTerminalController: ObservableObject {
 
     public func isRiskyUnbracketedPaste(_ text: String) -> Bool {
         guard !bracketedPasteMode else { return false }
-        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
-        return normalized.contains("\n") && !normalized.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(
+            of: "\r", with: "\n")
+        return normalized.contains("\n")
+            && !normalized.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     public func reset() {
@@ -448,9 +451,12 @@ public final class ShhTerminalController: ObservableObject {
         attachedBridge?.clearSearch()
     }
 
+    private func headlessOccurrenceCount(for query: String) -> Int {
+        currentTranscript(limit: 5000).components(separatedBy: query).count - 1
+    }
+
     private func headlessFindNext(_ query: String) -> Bool {
-        let transcript = currentTranscript(limit: 5000)
-        let occurrences = transcript.components(separatedBy: query).count - 1
+        let occurrences = headlessOccurrenceCount(for: query)
         guard occurrences > 0 else {
             headlessSearchQuery = ""
             headlessSearchIndex = 0
@@ -466,8 +472,7 @@ public final class ShhTerminalController: ObservableObject {
     }
 
     private func headlessFindPrevious(_ query: String) -> Bool {
-        let transcript = currentTranscript(limit: 5000)
-        let occurrences = transcript.components(separatedBy: query).count - 1
+        let occurrences = headlessOccurrenceCount(for: query)
         guard occurrences > 0 else {
             headlessSearchQuery = ""
             headlessSearchIndex = 0
@@ -483,8 +488,7 @@ public final class ShhTerminalController: ObservableObject {
     }
 
     private func headlessSearchMatchSummary(_ query: String) -> (index: Int, total: Int) {
-        let transcript = currentTranscript(limit: 5000)
-        let occurrences = transcript.components(separatedBy: query).count - 1
+        let occurrences = headlessOccurrenceCount(for: query)
         guard occurrences > 0 else { return (0, 0) }
         if headlessSearchQuery != query {
             return (0, occurrences)
@@ -554,7 +558,8 @@ public final class ShhTerminalController: ObservableObject {
     public func synchronizeViewportMeasurement() {
         #if canImport(UIKit) && canImport(SwiftUI)
         guard let hostView = persistentHostView,
-              let measuredSize = hostView.synchronouslyMeasuredSize else { return }
+            let measuredSize = hostView.synchronouslyMeasuredSize
+        else { return }
         guard measuredSize != size || !hasMeasuredViewport else { return }
         handleResize(columns: measuredSize.columns, rows: measuredSize.rows)
         #endif
@@ -572,12 +577,8 @@ public final class ShhTerminalController: ObservableObject {
 
     public func requestFirstResponder() {
         hasPendingFirstResponderRequest = true
-        if let bridge = firstResponderBridge {
-            let success = bridge.requestFirstResponder()
-            if success {
-                hasPendingFirstResponderRequest = false
-                updateFirstResponder(true)
-            }
+        if firstResponderBridge?.requestFirstResponder() == true {
+            updateFirstResponder(true)
         }
     }
 
@@ -587,9 +588,7 @@ public final class ShhTerminalController: ObservableObject {
 
     public func resignFirstResponder() {
         hasPendingFirstResponderRequest = false
-        if let bridge = firstResponderBridge {
-            _ = bridge.resignFirstResponder()
-        }
+        _ = firstResponderBridge?.resignFirstResponder()
         updateFirstResponder(false)
     }
 
@@ -629,24 +628,15 @@ public final class ShhTerminalController: ObservableObject {
         bridge.setFontSize(terminalFontSize)
         bridge.resize(size: size)
 
-        if hasPendingFirstResponderRequest {
-            if firstResponder?.requestFirstResponder() == true {
-                hasPendingFirstResponderRequest = false
-                updateFirstResponder(true)
-            }
+        if hasPendingFirstResponderRequest, firstResponder?.requestFirstResponder() == true {
+            updateFirstResponder(true)
         }
     }
 
     internal func detachEngine(_ bridge: (any TerminalEngineBridge)? = nil) {
-        if let bridge {
-            if self.attachedBridge === bridge {
-                self.attachedBridge = nil
-                self.firstResponderBridge = nil
-            }
-        } else {
-            self.attachedBridge = nil
-            self.firstResponderBridge = nil
-        }
+        guard bridge == nil || attachedBridge === bridge else { return }
+        attachedBridge = nil
+        firstResponderBridge = nil
     }
 
     // MARK: - Access to Headless Terminal (Internal for Tests)
@@ -674,7 +664,9 @@ private final class HeadlessBridgeDelegate: TerminalDelegate {
 
     func setTerminalIconTitle(source: SwiftTerm.Terminal, title: String) {}
 
-    func windowCommand(source: SwiftTerm.Terminal, command: SwiftTerm.Terminal.WindowManipulationCommand) -> [UInt8]? {
+    func windowCommand(
+        source: SwiftTerm.Terminal, command: SwiftTerm.Terminal.WindowManipulationCommand
+    ) -> [UInt8]? {
         nil
     }
 

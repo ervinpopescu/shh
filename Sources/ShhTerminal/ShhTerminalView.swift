@@ -5,8 +5,8 @@ import SwiftTerm
 import ShhCore
 import os.lock
 
-private extension UIColor {
-    convenience init(terminalColor: TerminalColor) {
+extension UIColor {
+    fileprivate convenience init(terminalColor: TerminalColor) {
         self.init(
             red: CGFloat(terminalColor.red) / 255,
             green: CGFloat(terminalColor.green) / 255,
@@ -71,7 +71,9 @@ public struct ShhTerminalView: UIViewRepresentable {
         uiView.updateSizeIfNeeded()
     }
 
-    public static func dismantleUIView(_ uiView: ShhInternalTerminalHostView, coordinator: Coordinator) {
+    public static func dismantleUIView(
+        _ uiView: ShhInternalTerminalHostView, coordinator: Coordinator
+    ) {
         _ = uiView.resignFirstResponder()
         if uiView.controller?.persistentHostView !== uiView {
             uiView.controller?.detachEngine(uiView)
@@ -115,7 +117,7 @@ public struct ShhTerminalView: UIViewRepresentable {
 
         public func scrolled(source: TerminalView, position: Double) {}
 
-        public func requestOpenLink(source: TerminalView, link: String, params: [String : String]) {}
+        public func requestOpenLink(source: TerminalView, link: String, params: [String: String]) {}
 
         public func bell(source: TerminalView) {
             Task { @MainActor [weak self] in
@@ -159,9 +161,10 @@ private final class TerminalInteractionStateBox: Sendable {
     }
 }
 
-public final class ShhInternalTerminalHostView: TerminalView, TerminalEngineBridge, TerminalFirstResponderBridge, UIGestureRecognizerDelegate {
+public final class ShhInternalTerminalHostView: TerminalView, TerminalEngineBridge,
+    TerminalFirstResponderBridge, UIGestureRecognizerDelegate
+{
     weak var controller: ShhTerminalController?
-    private var lastAppliedBoundsSize: CGSize = .zero
     private var pinchBasePointSize: Double?
     internal var scrollGesture: UIPanGestureRecognizer!
     private var scrollReducer = TerminalScrollIntentReducer()
@@ -301,11 +304,9 @@ public final class ShhInternalTerminalHostView: TerminalView, TerminalEngineBrid
         for intent in intents {
             applyScrollIntent(intent, at: location)
         }
-        if phase == .ended || phase == .cancelled {
-            if suspendedMouseReporting {
-                allowMouseReporting = previousAllowMouseReporting
-                suspendedMouseReporting = false
-            }
+        if suspendedMouseReporting, phase == .ended || phase == .cancelled {
+            allowMouseReporting = previousAllowMouseReporting
+            suspendedMouseReporting = false
         }
     }
 
@@ -382,10 +383,6 @@ public final class ShhInternalTerminalHostView: TerminalView, TerminalEngineBrid
         return true
     }
 
-    public override func layoutSubviews() {
-        super.layoutSubviews()
-    }
-
     func updateSizeIfNeeded() {
         setNeedsLayout()
         layoutIfNeeded()
@@ -424,10 +421,8 @@ public final class ShhInternalTerminalHostView: TerminalView, TerminalEngineBrid
 
     public override func didMoveToWindow() {
         super.didMoveToWindow()
-        if window != nil && controller?.hasPendingFirstResponderRequest == true {
-            if becomeFirstResponder() {
-                controller?.updateFirstResponder(true)
-            }
+        if window != nil, controller?.hasPendingFirstResponderRequest == true {
+            _ = becomeFirstResponder()
         }
     }
 
@@ -448,7 +443,8 @@ public final class ShhInternalTerminalHostView: TerminalView, TerminalEngineBrid
         var handledPress: UIPress?
         for press in presses {
             guard let key = press.key,
-                  key.modifierFlags.contains(.command) else { continue }
+                key.modifierFlags.contains(.command)
+            else { continue }
             let shortcut: TerminalZoomShortcut?
             switch key.charactersIgnoringModifiers {
             case "+", "=":
@@ -515,9 +511,11 @@ public final class ShhInternalTerminalHostView: TerminalView, TerminalEngineBrid
         caretTextColor = UIColor(terminalColor: palette.background)
         selectedTextBackgroundColor = UIColor(terminalColor: palette.selection)
         selectedTextForegroundColor = UIColor(terminalColor: palette.foreground)
-        installColors(palette.ansi.map { color in
-            SwiftTerm.Color(red8: UInt16(color.red), green8: UInt16(color.green), blue8: UInt16(color.blue))
-        })
+        installColors(
+            palette.ansi.map { color in
+                SwiftTerm.Color(
+                    red8: UInt16(color.red), green8: UInt16(color.green), blue8: UInt16(color.blue))
+            })
         backgroundColor = UIColor(terminalColor: palette.background)
         setNeedsDisplay()
     }

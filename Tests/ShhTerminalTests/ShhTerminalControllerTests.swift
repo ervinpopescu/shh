@@ -1,6 +1,8 @@
-import XCTest
 import ShhCore
+import XCTest
+
 @testable import ShhTerminal
+
 #if canImport(UIKit) && canImport(SwiftUI)
 import UIKit
 import SwiftUI
@@ -8,6 +10,52 @@ import SwiftUI
 
 @MainActor
 final class ShhTerminalControllerTests: XCTestCase {
+    private final class StubTerminalEngine: TerminalEngineBridge {
+        var bracketedPasteMode = false
+        var isAlternateScreenActive = false
+        var currentSize: TerminalSize
+        var appliedFontSize: Double?
+        var appliedTheme: TerminalThemePreset?
+        var recalculationCount = 0
+        var matchSummary: (index: Int, total: Int)
+        var selection: String?
+        var transcript: String
+
+        init(
+            currentSize: TerminalSize = TerminalSize(columns: 80, rows: 24),
+            matchSummary: (index: Int, total: Int) = (0, 0),
+            selection: String? = nil,
+            transcript: String = ""
+        ) {
+            self.currentSize = currentSize
+            self.matchSummary = matchSummary
+            self.selection = selection
+            self.transcript = transcript
+        }
+
+        func feed(data: Data) {}
+        func feed(text: String) {}
+        func resize(size: TerminalSize) { currentSize = size }
+        func setFontSize(_ pointSize: Double) { appliedFontSize = pointSize }
+        func setTheme(_ theme: TerminalThemePreset) { appliedTheme = theme }
+        func recalculateSize() { recalculationCount += 1 }
+        func changeScrollback(_ limit: Int) {}
+        func findNext(_ term: String) -> Bool { true }
+        func findPrevious(_ term: String) -> Bool { true }
+        func searchMatchSummary(_ term: String) -> (index: Int, total: Int) { matchSummary }
+        func clearSearch() {}
+        func selectAll() {}
+        func selectNone() {}
+        func getSelection() -> String? { selection }
+        func currentTranscript(limit: Int) -> String { transcript }
+    }
+
+    private final class MemoryFontSizeStore: TerminalFontSizeStore {
+        var value: Double?
+        func load() -> Double? { value }
+        func save(_ pointSize: Double) { value = pointSize }
+    }
+
     func testDefaultConfigurationAndRenderingEngine() {
         let controller = ShhTerminalController()
 
@@ -15,7 +63,9 @@ final class ShhTerminalControllerTests: XCTestCase {
         XCTAssertEqual(controller.configuration.resizeDebounceInterval, 0.150, accuracy: 0.001)
         XCTAssertEqual(controller.configuration.initialSize, TerminalSize(columns: 80, rows: 24))
         XCTAssertEqual(controller.size, TerminalSize(columns: 80, rows: 24))
-        XCTAssertFalse(controller.isMetalEnabled, "CoreGraphics/CoreText rendering should be used by default (Metal disabled)")
+        XCTAssertFalse(
+            controller.isMetalEnabled,
+            "CoreGraphics/CoreText rendering should be used by default (Metal disabled)")
         XCTAssertFalse(controller.bracketedPasteMode)
     }
 
@@ -82,25 +132,7 @@ final class ShhTerminalControllerTests: XCTestCase {
         controller.handleResize(columns: 42, rows: 18)
         controller.reset()
 
-        final class MockEngine: TerminalEngineBridge {
-            var bracketedPasteMode = false
-            var isAlternateScreenActive = false
-            var currentSize = TerminalSize(columns: 80, rows: 24)
-            func feed(data: Data) {}
-            func feed(text: String) {}
-            func resize(size: TerminalSize) { currentSize = size }
-            func changeScrollback(_ limit: Int) {}
-            func findNext(_ term: String) -> Bool { true }
-            func findPrevious(_ term: String) -> Bool { true }
-            func searchMatchSummary(_ term: String) -> (index: Int, total: Int) { (0, 0) }
-            func clearSearch() {}
-            func selectAll() {}
-            func selectNone() {}
-            func getSelection() -> String? { nil }
-            func currentTranscript(limit: Int) -> String { "" }
-        }
-
-        let engine = MockEngine()
+        let engine = StubTerminalEngine()
         controller.attachEngine(engine, firstResponder: nil)
         XCTAssertEqual(engine.currentSize, TerminalSize(columns: 42, rows: 18))
     }
@@ -165,7 +197,7 @@ final class ShhTerminalControllerTests: XCTestCase {
 
         // OSC 0/2 to set title: ESC ] 0 ; NewTitle BEL
         controller.feed("\u{1b}]0;RemoteServer\u{07}")
-        controller.feed("\u{07}") // BEL
+        controller.feed("\u{07}")  // BEL
 
         let exp = expectation(description: "Title and bell delivered")
         DispatchQueue.main.async {
@@ -206,24 +238,6 @@ final class ShhTerminalControllerTests: XCTestCase {
             }
         }
 
-        final class MockEngine: TerminalEngineBridge {
-            var bracketedPasteMode: Bool = false
-            var isAlternateScreenActive: Bool = false
-            var currentSize: TerminalSize = TerminalSize(columns: 80, rows: 24)
-            func feed(data: Data) {}
-            func feed(text: String) {}
-            func resize(size: TerminalSize) {}
-            func changeScrollback(_ limit: Int) {}
-            func findNext(_ term: String) -> Bool { true }
-            func findPrevious(_ term: String) -> Bool { true }
-            func searchMatchSummary(_ term: String) -> (index: Int, total: Int) { (1, 1) }
-            func clearSearch() {}
-            func selectAll() {}
-            func selectNone() {}
-            func getSelection() -> String? { "mock selection" }
-            func currentTranscript(limit: Int) -> String { "mock transcript" }
-        }
-
         var responderChanges: [Bool] = []
         controller.onFirstResponderChange = { responderChanges.append($0) }
 
@@ -233,7 +247,11 @@ final class ShhTerminalControllerTests: XCTestCase {
         XCTAssertFalse(controller.isFirstResponder)
 
         // Attach view
-        let mockEngine = MockEngine()
+        let mockEngine = StubTerminalEngine(
+            matchSummary: (1, 1),
+            selection: "mock selection",
+            transcript: "mock transcript"
+        )
         let mockResponder = MockResponder()
         controller.attachEngine(mockEngine, firstResponder: mockResponder)
 
@@ -356,7 +374,8 @@ final class ShhTerminalControllerTests: XCTestCase {
         controller.handlePasteRequest("git status\nrm -rf /")
         XCTAssertEqual(requestedRisky.count, 1)
         XCTAssertEqual(requestedRisky.last, "git status\nrm -rf /")
-        XCTAssertEqual(outbound.count, 1, "Risky unbracketed paste must not be sent directly to onOutput")
+        XCTAssertEqual(
+            outbound.count, 1, "Risky unbracketed paste must not be sent directly to onOutput")
 
         // 3. Multi-line bracketed: safe, immediately dispatched wrapped in bracketed paste markers
         controller.feed("\u{1b}[?2004h")
@@ -400,7 +419,9 @@ final class ShhTerminalControllerTests: XCTestCase {
         XCTAssertFalse(controller.isFirstResponder)
 
         controller.updateFirstResponder(true)
-        XCTAssertFalse(controller.hasPendingFirstResponderRequest, "Acquiring first responder must clear pending request")
+        XCTAssertFalse(
+            controller.hasPendingFirstResponderRequest,
+            "Acquiring first responder must clear pending request")
         XCTAssertTrue(controller.isFirstResponder)
     }
 
@@ -419,12 +440,6 @@ final class ShhTerminalControllerTests: XCTestCase {
     }
 
     func testTerminalFontSizeClampsAndResets() {
-        final class MemoryStore: TerminalFontSizeStore {
-            var value: Double?
-            func load() -> Double? { value }
-            func save(_ pointSize: Double) { value = pointSize }
-        }
-
         XCTAssertEqual(TerminalFontSize.minimumPointSize, 5.0)
         XCTAssertEqual(TerminalFontSize.presets, [6, 8, 10, 12, 14, 16, 18])
         XCTAssertEqual(TerminalFontSize.clamped(5.0), 5.0)
@@ -435,7 +450,7 @@ final class ShhTerminalControllerTests: XCTestCase {
         XCTAssertEqual(TerminalFontSize.percentage(for: 8.0), 57)
         XCTAssertEqual(TerminalFontSize.percentage(for: 14.0), 100)
 
-        let store = MemoryStore()
+        let store = MemoryFontSizeStore()
         let controller = ShhTerminalController(fontSizeStore: store)
 
         controller.setTerminalFontSize(100)
@@ -453,13 +468,7 @@ final class ShhTerminalControllerTests: XCTestCase {
     }
 
     func testTerminalFontSizePersistenceAndShortcuts() {
-        final class MemoryStore: TerminalFontSizeStore {
-            var value: Double?
-            func load() -> Double? { value }
-            func save(_ pointSize: Double) { value = pointSize }
-        }
-
-        let store = MemoryStore()
+        let store = MemoryFontSizeStore()
         let first = ShhTerminalController(fontSizeStore: store)
         first.handleZoomShortcut(.increase)
         XCTAssertEqual(store.value, TerminalFontSize.defaultPointSize + 1)
@@ -473,14 +482,9 @@ final class ShhTerminalControllerTests: XCTestCase {
     }
 
     func testPinchScalingUsesGestureBaselineAndClamps() {
-        final class MemoryStore: TerminalFontSizeStore {
-            func load() -> Double? { nil }
-            func save(_ pointSize: Double) {}
-        }
-
         let controller = ShhTerminalController(
             configuration: ShhTerminalConfiguration(initialFontSize: 14),
-            fontSizeStore: MemoryStore()
+            fontSizeStore: MemoryFontSizeStore()
         )
 
         controller.applyPinch(scale: 1.5, basePointSize: 14)
@@ -492,39 +496,12 @@ final class ShhTerminalControllerTests: XCTestCase {
     }
 
     func testFontChangeRecalculatesGeometryAndDeliversResize() {
-        final class MockEngine: TerminalEngineBridge {
-            var bracketedPasteMode = false
-            var isAlternateScreenActive = false
-            var currentSize = TerminalSize(columns: 100, rows: 30)
-            var appliedFontSize: Double?
-            var recalculationCount = 0
-            func feed(data: Data) {}
-            func feed(text: String) {}
-            func resize(size: TerminalSize) {}
-            func setFontSize(_ pointSize: Double) { appliedFontSize = pointSize }
-            func recalculateSize() { recalculationCount += 1 }
-            func changeScrollback(_ limit: Int) {}
-            func findNext(_ term: String) -> Bool { false }
-            func findPrevious(_ term: String) -> Bool { false }
-            func searchMatchSummary(_ term: String) -> (index: Int, total: Int) { (0, 0) }
-            func clearSearch() {}
-            func selectAll() {}
-            func selectNone() {}
-            func getSelection() -> String? { nil }
-            func currentTranscript(limit: Int) -> String { "" }
-        }
-
-        final class MemoryFontSizeStore: TerminalFontSizeStore {
-            func load() -> Double? { nil }
-            func save(_ pointSize: Double) {}
-        }
-
         let config = ShhTerminalConfiguration(resizeDebounceInterval: 0.01)
         let controller = ShhTerminalController(
             configuration: config,
             fontSizeStore: MemoryFontSizeStore()
         )
-        let engine = MockEngine()
+        let engine = StubTerminalEngine(currentSize: TerminalSize(columns: 100, rows: 30))
         controller.attachEngine(engine, firstResponder: nil)
 
         let exp = expectation(description: "font resize delivered")
@@ -553,28 +530,8 @@ final class ShhTerminalControllerTests: XCTestCase {
     }
 
     func testThemeApplicationUpdatesControllerWithoutResettingSize() {
-        final class MockEngine: TerminalEngineBridge {
-            var bracketedPasteMode = false
-            var isAlternateScreenActive = false
-            var currentSize = TerminalSize(columns: 80, rows: 24)
-            var appliedTheme: TerminalThemePreset?
-            func feed(data: Data) {}
-            func feed(text: String) {}
-            func resize(size: TerminalSize) {}
-            func setTheme(_ theme: TerminalThemePreset) { appliedTheme = theme }
-            func changeScrollback(_ limit: Int) {}
-            func findNext(_ term: String) -> Bool { false }
-            func findPrevious(_ term: String) -> Bool { false }
-            func searchMatchSummary(_ term: String) -> (index: Int, total: Int) { (0, 0) }
-            func clearSearch() {}
-            func selectAll() {}
-            func selectNone() {}
-            func getSelection() -> String? { nil }
-            func currentTranscript(limit: Int) -> String { "" }
-        }
-
         let controller = ShhTerminalController()
-        let engine = MockEngine()
+        let engine = StubTerminalEngine()
         controller.attachEngine(engine, firstResponder: nil)
         controller.setTerminalTheme(.nord)
 
@@ -584,41 +541,25 @@ final class ShhTerminalControllerTests: XCTestCase {
     }
 
     func testDetachEngineIdentityProtection() {
-        final class TestEngine: TerminalEngineBridge {
-            var bracketedPasteMode: Bool = false
-            var isAlternateScreenActive: Bool = false
-            var currentSize: TerminalSize = TerminalSize(columns: 80, rows: 24)
-            func feed(data: Data) {}
-            func feed(text: String) {}
-            func resize(size: TerminalSize) {}
-            func changeScrollback(_ limit: Int) {}
-            func findNext(_ term: String) -> Bool { true }
-            func findPrevious(_ term: String) -> Bool { true }
-            func searchMatchSummary(_ term: String) -> (index: Int, total: Int) { (0, 0) }
-            func clearSearch() {}
-            func selectAll() {}
-            func selectNone() {}
-            func getSelection() -> String? { nil }
-            func currentTranscript(limit: Int) -> String { "" }
-        }
-
         let controller = ShhTerminalController()
-        let engine1 = TestEngine()
-        let engine2 = TestEngine()
+        let engine1 = StubTerminalEngine()
+        let engine2 = StubTerminalEngine()
 
         controller.attachEngine(engine1, firstResponder: nil)
         XCTAssertTrue(controller.attachedBridge === engine1)
 
         // Detaching a different engine must NOT sever the current attached engine
         controller.detachEngine(engine2)
-        XCTAssertTrue(controller.attachedBridge === engine1, "Detaching non-matching bridge must not nil active bridge")
+        XCTAssertTrue(
+            controller.attachedBridge === engine1,
+            "Detaching non-matching bridge must not nil active bridge")
 
         // Detaching the active engine severs it
         controller.detachEngine(engine1)
         XCTAssertNil(controller.attachedBridge)
     }
 
-#if canImport(UIKit) && canImport(SwiftUI)
+    #if canImport(UIKit) && canImport(SwiftUI)
     func testResetWhileMountedFollowedByUpdateReattachAndVisibleByteDelivery() async {
         let controller = ShhTerminalController()
         let representable = ShhTerminalView(controller: controller)
@@ -631,7 +572,9 @@ final class ShhTerminalControllerTests: XCTestCase {
         XCTAssertTrue(controller.persistentHostView === hostView)
         XCTAssertTrue(controller.attachedBridge === hostView)
         XCTAssertTrue(hostView.controller === controller)
-        XCTAssertNil(hostView.inputAccessoryView, "hostView inputAccessoryView must be nil to prevent SwiftTerm accessory view")
+        XCTAssertNil(
+            hostView.inputAccessoryView,
+            "hostView inputAccessoryView must be nil to prevent SwiftTerm accessory view")
 
         // 2. Initial visible byte delivery
         controller.feed(Data("Initial visible output\r\n".utf8))
@@ -651,20 +594,29 @@ final class ShhTerminalControllerTests: XCTestCase {
         // 4. SwiftUI updateUIView while view remains mounted must identity-aware reattach hostView
         representable.updateUIView(hostView, coordinator: coordinator)
 
-        XCTAssertTrue(controller.persistentHostView === hostView, "updateUIView must reattach persistentHostView")
-        XCTAssertTrue(controller.attachedBridge === hostView, "updateUIView must reattach active UI bridge")
+        XCTAssertTrue(
+            controller.persistentHostView === hostView,
+            "updateUIView must reattach persistentHostView")
+        XCTAssertTrue(
+            controller.attachedBridge === hostView, "updateUIView must reattach active UI bridge")
         XCTAssertTrue(hostView.controller === controller)
         XCTAssertTrue(hostView.terminalDelegate === coordinator)
 
         // 5. Subsequent visible-byte delivery must now reach the visible terminal view
         controller.feed(Data("Visible bytes restored\r\n".utf8))
         let restoredTranscript = hostView.currentTranscript(limit: 10)
-        XCTAssertTrue(restoredTranscript.contains("Visible bytes restored"), "Subsequent bytes must feed the visible terminal")
+        XCTAssertTrue(
+            restoredTranscript.contains("Visible bytes restored"),
+            "Subsequent bytes must feed the visible terminal")
 
         // 6. Ordinary navigation dismantle must NOT sever host view or active engine
         ShhTerminalView.dismantleUIView(hostView, coordinator: coordinator)
-        XCTAssertTrue(controller.persistentHostView === hostView, "Ordinary navigation dismantle must preserve persistentHostView")
-        XCTAssertTrue(controller.attachedBridge === hostView, "Ordinary navigation dismantle must preserve attachedBridge for buffer streaming")
+        XCTAssertTrue(
+            controller.persistentHostView === hostView,
+            "Ordinary navigation dismantle must preserve persistentHostView")
+        XCTAssertTrue(
+            controller.attachedBridge === hostView,
+            "Ordinary navigation dismantle must preserve attachedBridge for buffer streaming")
 
         controller.feed(Data("Streamed during background dismantle\r\n".utf8))
         let backgroundTranscript = hostView.currentTranscript(limit: 10)
@@ -696,7 +648,9 @@ final class ShhTerminalControllerTests: XCTestCase {
         // 8. Preserve VoiceOver transcript equivalence
         let fullTranscript = controller.currentTranscript(limit: 20)
         let viewTranscript = hostView.currentTranscript(limit: 20)
-        XCTAssertEqual(fullTranscript, viewTranscript, "VoiceOver transcript through controller must match visible host view transcript")
+        XCTAssertEqual(
+            fullTranscript, viewTranscript,
+            "VoiceOver transcript through controller must match visible host view transcript")
 
         // 9. Preserve first responder behavior
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 800, height: 600))
@@ -819,11 +773,15 @@ final class ShhTerminalControllerTests: XCTestCase {
         hostingController.view.setNeedsLayout()
         hostingController.view.layoutIfNeeded()
 
-        XCTAssertTrue(controller.persistentHostView === hostView, "Hosting controller update must reattach host view")
-        XCTAssertTrue(controller.attachedBridge === hostView, "Hosting controller update must reattach attachedBridge")
+        XCTAssertTrue(
+            controller.persistentHostView === hostView,
+            "Hosting controller update must reattach host view")
+        XCTAssertTrue(
+            controller.attachedBridge === hostView,
+            "Hosting controller update must reattach attachedBridge")
 
         controller.feed(Data("Hosting Visible Bytes\r\n".utf8))
         XCTAssertTrue(hostView.currentTranscript(limit: 10).contains("Hosting Visible Bytes"))
     }
-#endif
+    #endif
 }

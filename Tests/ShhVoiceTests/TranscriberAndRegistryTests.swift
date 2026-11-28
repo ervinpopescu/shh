@@ -1,5 +1,6 @@
-import XCTest
 import Foundation
+import XCTest
+
 @testable import ShhCore
 @testable import ShhVoice
 
@@ -11,7 +12,8 @@ final class TranscriberAndRegistryTests: XCTestCase {
         try super.setUpWithError()
         tempModelsDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("ShhTranscriberTests_\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: tempModelsDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: tempModelsDir, withIntermediateDirectories: true)
     }
 
     override func tearDownWithError() throws {
@@ -22,11 +24,6 @@ final class TranscriberAndRegistryTests: XCTestCase {
     }
 
     // MARK: - Mocks
-
-    final class Box<T>: @unchecked Sendable {
-        var value: T
-        init(_ value: T) { self.value = value }
-    }
 
     final class MockWhisperKitEngine: WhisperKitEngine, @unchecked Sendable {
         var transcriptToReturn: String = "git status"
@@ -72,11 +69,13 @@ final class TranscriberAndRegistryTests: XCTestCase {
             lastContextualStrings = contextualStrings
 
             guard requiresOnDevice else {
-                throw TranscriptionError.transcriptionFailed(reason: "requiresOnDevice must be true")
+                throw TranscriptionError.transcriptionFailed(
+                    reason: "requiresOnDevice must be true")
             }
 
             guard supportsOnDeviceRecognition else {
-                throw TranscriptionError.transcriptionFailed(reason: "Device does not support on-device recognition")
+                throw TranscriptionError.transcriptionFailed(
+                    reason: "Device does not support on-device recognition")
             }
 
             if delayNanos > 0 {
@@ -94,11 +93,15 @@ final class TranscriberAndRegistryTests: XCTestCase {
     }
 
     final class SimpleDownloader: WhisperModelDownloading, @unchecked Sendable {
-        func download(tier: WhisperModelTier, downloadBase: URL, progress: (@Sendable (Double) -> Void)?) async throws -> URL {
-            let modelDir = downloadBase.appendingPathComponent(tier.defaultModelID, isDirectory: true)
+        func download(
+            tier: WhisperModelTier, downloadBase: URL, progress: (@Sendable (Double) -> Void)?
+        ) async throws -> URL {
+            let modelDir = downloadBase.appendingPathComponent(
+                tier.defaultModelID, isDirectory: true)
             try FileManager.default.createDirectory(at: modelDir, withIntermediateDirectories: true)
             let configData = "{\"model\": true}".data(using: .utf8)!
-            FileManager.default.createFile(atPath: modelDir.appendingPathComponent("config.json").path, contents: configData)
+            FileManager.default.createFile(
+                atPath: modelDir.appendingPathComponent("config.json").path, contents: configData)
             return modelDir
         }
     }
@@ -119,15 +122,15 @@ final class TranscriberAndRegistryTests: XCTestCase {
             engine: engine
         )
 
-        let handle = try AudioRecordingHandle.createTemporary(fileExtension: "wav")
+        let handle = try makeTempWavHandle()
         defer { handle.cleanup() }
-        let wavData = VoiceAudioFormat.createSyntheticWavData(duration: 0.5)
-        try wavData.write(to: handle.url)
 
         let progressValuesBox = Box<[Double]>([])
-        let result = try await transcriber.transcribe(recording: handle, progress: { p in
-            progressValuesBox.value.append(p)
-        })
+        let result = try await transcriber.transcribe(
+            recording: handle,
+            progress: { progress in
+                progressValuesBox.value.append(progress)
+            })
 
         XCTAssertEqual(result, "tmux attach -t 0")
         XCTAssertEqual(engine.transcribeCallCount, 1)
@@ -145,23 +148,21 @@ final class TranscriberAndRegistryTests: XCTestCase {
             engine: engine
         )
 
-        let handle = try AudioRecordingHandle.createTemporary(fileExtension: "wav")
+        let handle = try makeTempWavHandle()
         defer { handle.cleanup() }
-        let wavData = VoiceAudioFormat.createSyntheticWavData(duration: 0.5)
-        try wavData.write(to: handle.url)
 
-        do {
-            _ = try await transcriber.transcribe(recording: handle)
-            XCTFail("Expected modelNotInstalled error")
-        } catch let err as TranscriptionError {
-            if case .modelNotInstalled(let id) = err {
-                XCTAssertEqual(id, "openai_whisper-tiny")
-            } else {
-                XCTFail("Expected modelNotInstalled, got \(err)")
+        await assertTranscriptionError(
+            operation: {
+                try await transcriber.transcribe(recording: handle)
+            },
+            verify: { err in
+                if case .modelNotInstalled(let id) = err {
+                    XCTAssertEqual(id, "openai_whisper-tiny")
+                } else {
+                    XCTFail("Expected modelNotInstalled, got \(err)")
+                }
             }
-        } catch {
-            XCTFail("Unexpected error: \(error)")
-        }
+        )
     }
 
     func testWhisperKitTranscriberFallsBackToInstalledTierWhenRequestedTierMissing() async throws {
@@ -180,10 +181,8 @@ final class TranscriberAndRegistryTests: XCTestCase {
             engine: engine
         )
 
-        let handle = try AudioRecordingHandle.createTemporary(fileExtension: "wav")
+        let handle = try makeTempWavHandle()
         defer { handle.cleanup() }
-        let wavData = VoiceAudioFormat.createSyntheticWavData(duration: 0.5)
-        try wavData.write(to: handle.url)
 
         let result = try await transcriber.transcribe(recording: handle)
         XCTAssertEqual(result, "fallback base transcript")
@@ -196,28 +195,29 @@ final class TranscriberAndRegistryTests: XCTestCase {
         _ = try await manager.downloadModel(.tiny)
 
         let engine = MockWhisperKitEngine()
-        engine.delayNanos = 200_000_000 // 200ms delay
+        engine.delayNanos = 200_000_000  // 200ms delay
 
         let transcriber = WhisperKitTranscriber(
             modelManager: manager,
             modelID: "openai_whisper-tiny",
-            timeout: 0.05, // 50ms timeout
+            timeout: 0.05,  // 50ms timeout
             engine: engine
         )
 
-        let handle = try AudioRecordingHandle.createTemporary(fileExtension: "wav")
+        let handle = try makeTempWavHandle()
         defer { handle.cleanup() }
-        let wavData = VoiceAudioFormat.createSyntheticWavData(duration: 0.5)
-        try wavData.write(to: handle.url)
 
-        do {
-            _ = try await transcriber.transcribe(recording: handle)
-            XCTFail("Expected timeout or cancelled error")
-        } catch let err as TranscriptionError {
-            XCTAssertTrue(err == .timeout || err == .cancelled, "Expected timeout or cancelled, got \(err)")
-        } catch {
-            XCTFail("Unexpected error: \(error)")
-        }
+        await assertTranscriptionError(
+            operation: {
+                try await transcriber.transcribe(recording: handle)
+            },
+            verify: { err in
+                XCTAssertTrue(
+                    err == .timeout || err == .cancelled,
+                    "Expected timeout or cancelled, got \(err)"
+                )
+            }
+        )
     }
 
     // MARK: - AppleSpeechTranscriber Tests
@@ -231,10 +231,8 @@ final class TranscriberAndRegistryTests: XCTestCase {
             engine: engine
         )
 
-        let handle = try AudioRecordingHandle.createTemporary(fileExtension: "wav")
+        let handle = try makeTempWavHandle()
         defer { handle.cleanup() }
-        let wavData = VoiceAudioFormat.createSyntheticWavData(duration: 0.5)
-        try wavData.write(to: handle.url)
 
         let result = try await transcriber.transcribe(recording: handle)
         XCTAssertEqual(result, "curl -I https://example.com")
@@ -248,52 +246,58 @@ final class TranscriberAndRegistryTests: XCTestCase {
 
     func testAppleSpeechTranscriberRejectsWhenOnDeviceUnsupported() async throws {
         let engine = MockAppleSpeechEngine()
-        engine.supportsOnDeviceRecognition = false // Device does not support on-device
+        engine.supportsOnDeviceRecognition = false  // Device does not support on-device
 
         let transcriber = AppleSpeechTranscriber(engine: engine)
 
-        let handle = try AudioRecordingHandle.createTemporary(fileExtension: "wav")
+        let handle = try makeTempWavHandle()
         defer { handle.cleanup() }
-        let wavData = VoiceAudioFormat.createSyntheticWavData(duration: 0.5)
-        try wavData.write(to: handle.url)
 
-        do {
-            _ = try await transcriber.transcribe(recording: handle)
-            XCTFail("Expected transcriptionFailed error when on-device unsupported")
-        } catch let err as TranscriptionError {
-            if case .transcriptionFailed(let reason) = err {
-                XCTAssertTrue(reason.contains("On-device speech recognition is not supported"), "Reason: \(reason)")
-            } else {
-                XCTFail("Expected transcriptionFailed, got \(err)")
+        await assertTranscriptionError(
+            operation: {
+                try await transcriber.transcribe(recording: handle)
+            },
+            verify: { err in
+                if case .transcriptionFailed(let reason) = err {
+                    XCTAssertTrue(
+                        reason.contains("On-device speech recognition is not supported"),
+                        "Reason: \(reason)"
+                    )
+                } else {
+                    XCTFail("Expected transcriptionFailed, got \(err)")
+                }
+                XCTAssertEqual(
+                    engine.recognizeCallCount,
+                    0,
+                    "Engine must not be called when on-device recognition is unsupported"
+                )
             }
-            XCTAssertEqual(engine.recognizeCallCount, 0, "Engine must not be called when on-device recognition is unsupported")
-        } catch {
-            XCTFail("Unexpected error: \(error)")
-        }
+        )
     }
 
     func testAppleSpeechTranscriberTimeoutThrows() async throws {
         let engine = MockAppleSpeechEngine()
-        engine.delayNanos = 200_000_000 // 200ms delay
+        engine.delayNanos = 200_000_000  // 200ms delay
 
         let transcriber = AppleSpeechTranscriber(
-            timeout: 0.05, // 50ms timeout
+            timeout: 0.05,  // 50ms timeout
             engine: engine
         )
 
-        let handle = try AudioRecordingHandle.createTemporary(fileExtension: "wav")
+        let handle = try makeTempWavHandle()
         defer { handle.cleanup() }
-        let wavData = VoiceAudioFormat.createSyntheticWavData(duration: 0.5)
-        try wavData.write(to: handle.url)
 
-        do {
-            _ = try await transcriber.transcribe(recording: handle)
-            XCTFail("Expected timeout or cancelled error")
-        } catch let err as TranscriptionError {
-            XCTAssertTrue(err == .timeout || err == .cancelled, "Expected timeout or cancelled, got \(err)")
-        } catch {
-            XCTFail("Unexpected error: \(error)")
-        }
+        await assertTranscriptionError(
+            operation: {
+                try await transcriber.transcribe(recording: handle)
+            },
+            verify: { err in
+                XCTAssertTrue(
+                    err == .timeout || err == .cancelled,
+                    "Expected timeout or cancelled, got \(err)"
+                )
+            }
+        )
     }
 
     // MARK: - Registry & Selection Tests
@@ -319,24 +323,27 @@ final class TranscriberAndRegistryTests: XCTestCase {
         XCTAssertEqual(registry.selectedProviderID, VoiceProviderRegistry.whisperProviderID)
         let activeTranscriber = registry.activeTranscriber()
 
-        let handle = try AudioRecordingHandle.createTemporary(fileExtension: "wav")
+        let handle = try makeTempWavHandle()
         defer { handle.cleanup() }
-        let wavData = VoiceAudioFormat.createSyntheticWavData(duration: 0.5)
-        try wavData.write(to: handle.url)
 
         // Invariant: When localWhisper fails, it MUST NOT silently fall back to Apple Speech!
-        do {
-            _ = try await activeTranscriber.transcribe(recording: handle)
-            XCTFail("Expected whisper to fail because model is not downloaded")
-        } catch let err as TranscriptionError {
-            if case .modelNotInstalled = err {
-                // Expected failure from WhisperKit
-            } else {
-                XCTFail("Expected modelNotInstalled, got \(err)")
+        await assertTranscriptionError(
+            operation: {
+                try await activeTranscriber.transcribe(recording: handle)
+            },
+            verify: { err in
+                guard case .modelNotInstalled = err else {
+                    XCTFail("Expected modelNotInstalled, got \(err)")
+                    return
+                }
+                // Verify Apple Speech engine was NEVER called!
+                XCTAssertEqual(
+                    appleEngine.recognizeCallCount,
+                    0,
+                    "Must NEVER silently invoke fallback provider"
+                )
             }
-            // Verify Apple Speech engine was NEVER called!
-            XCTAssertEqual(appleEngine.recognizeCallCount, 0, "Must NEVER silently invoke fallback provider")
-        }
+        )
 
         // 2. Explicit selection of Apple Speech fallback
         try registry.selectProvider(id: VoiceProviderRegistry.appleSpeechProviderID)

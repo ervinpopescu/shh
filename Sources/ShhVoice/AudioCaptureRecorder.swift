@@ -1,6 +1,7 @@
-import Foundation
 import AVFoundation
+import Foundation
 import ShhCore
+
 #if canImport(UIKit)
 import UIKit
 #endif
@@ -75,28 +76,15 @@ public final class SystemAudioSessionManager: AudioSessionManaging, @unchecked S
 
     public var recordPermission: AudioRecordPermission {
         #if os(iOS)
-        if #available(iOS 17.0, *) {
-            switch AVAudioApplication.shared.recordPermission {
-            case .granted:
-                return .granted
-            case .denied:
-                return .denied
-            case .undetermined:
-                return .undetermined
-            @unknown default:
-                return .undetermined
-            }
-        } else {
-            switch AVAudioSession.sharedInstance().recordPermission {
-            case .granted:
-                return .granted
-            case .denied:
-                return .denied
-            case .undetermined:
-                return .undetermined
-            @unknown default:
-                return .undetermined
-            }
+        switch AVAudioApplication.shared.recordPermission {
+        case .granted:
+            return .granted
+        case .denied:
+            return .denied
+        case .undetermined:
+            return .undetermined
+        @unknown default:
+            return .undetermined
         }
         #else
         return .granted
@@ -105,24 +93,17 @@ public final class SystemAudioSessionManager: AudioSessionManaging, @unchecked S
 
     public func requestRecordPermission() async -> Bool {
         #if os(iOS)
-        if #available(iOS 17.0, *) {
-            return await AVAudioApplication.requestRecordPermission()
-        } else {
-            return await withCheckedContinuation { continuation in
-                AVAudioSession.sharedInstance().requestRecordPermission { granted in
-                    continuation.resume(returning: granted)
-                }
-            }
-        }
+        await AVAudioApplication.requestRecordPermission()
         #else
-        return true
+        true
         #endif
     }
 
     public func activateSession() throws {
         #if os(iOS)
         let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.playAndRecord, mode: .spokenAudio, options: [.duckOthers, .defaultToSpeaker])
+        try session.setCategory(
+            .playAndRecord, mode: .spokenAudio, options: [.duckOthers, .defaultToSpeaker])
         try session.setActive(true, options: [])
         #endif
     }
@@ -134,7 +115,9 @@ public final class SystemAudioSessionManager: AudioSessionManaging, @unchecked S
     }
 }
 
-public final class DefaultAudioRecordingEngine: NSObject, AudioRecordingEngine, AVAudioRecorderDelegate, @unchecked Sendable {
+public final class DefaultAudioRecordingEngine: NSObject, AudioRecordingEngine,
+    AVAudioRecorderDelegate, @unchecked Sendable
+{
     private var recorder: AVAudioRecorder?
 
     public init(url: URL, settings: [String: Any]) throws {
@@ -189,15 +172,17 @@ public final class SystemAudioLifecycleNotifier: AudioLifecycleNotifier, @unchec
             queue: nil
         ) { notification in
             guard let userInfo = notification.userInfo,
-                  let typeValue = userInfo[AVAudioSessionInterruptionTypeKey] as? UInt,
-                  let type = AVAudioSession.InterruptionType(rawValue: typeValue) else {
+                let typeValue = userInfo[AVAudioSessionInterruptionTypeKey] as? UInt,
+                let type = AVAudioSession.InterruptionType(rawValue: typeValue)
+            else {
                 return
             }
             if type == .began {
                 onInterruption(.began)
             } else {
                 let optionsValue = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
-                let shouldResume = (optionsValue & AVAudioSession.InterruptionOptions.shouldResume.rawValue) != 0
+                let shouldResume =
+                    (optionsValue & AVAudioSession.InterruptionOptions.shouldResume.rawValue) != 0
                 onInterruption(.ended(shouldResume: shouldResume))
             }
         }
@@ -209,8 +194,9 @@ public final class SystemAudioLifecycleNotifier: AudioLifecycleNotifier, @unchec
             queue: nil
         ) { notification in
             guard let userInfo = notification.userInfo,
-                  let reasonValue = userInfo[AVAudioSessionRouteChangeReasonKey] as? UInt,
-                  let reason = AVAudioSession.RouteChangeReason(rawValue: reasonValue) else {
+                let reasonValue = userInfo[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                let reason = AVAudioSession.RouteChangeReason(rawValue: reasonValue)
+            else {
                 return
             }
             if reason == .oldDeviceUnavailable {
@@ -284,9 +270,11 @@ public actor AudioCaptureRecorder: AudioRecorder {
         self.engineFactory = engineFactory
         self.lifecycleNotifier = lifecycleNotifier
         self.timeoutSleeper = timeoutSleeper
-        self.tempFileFactory = tempFileFactory ?? {
-            try AudioRecordingHandle.createTemporary(fileExtension: VoiceAudioFormat.fileExtension)
-        }
+        self.tempFileFactory =
+            tempFileFactory ?? {
+                try AudioRecordingHandle.createTemporary(
+                    fileExtension: VoiceAudioFormat.fileExtension)
+            }
         self.onInterruption = onInterruption
     }
 
@@ -328,7 +316,8 @@ public actor AudioCaptureRecorder: AudioRecorder {
         do {
             try sessionManager.activateSession()
         } catch {
-            throw AudioRecorderError.deviceUnavailable(reason: "Failed to activate audio session: \(error.localizedDescription)")
+            throw AudioRecorderError.deviceUnavailable(
+                reason: "Failed to activate audio session: \(error.localizedDescription)")
         }
 
         // 3. Create protected temporary file
@@ -337,23 +326,28 @@ public actor AudioCaptureRecorder: AudioRecorder {
             handle = try tempFileFactory()
         } catch {
             try? sessionManager.deactivateSession()
-            throw AudioRecorderError.temporaryFileError(reason: "Failed to create secure temporary file: \(error.localizedDescription)")
+            throw AudioRecorderError.temporaryFileError(
+                reason: "Failed to create secure temporary file: \(error.localizedDescription)")
         }
 
         // 4. Initialize recording engine
         let engine: any AudioRecordingEngine
         do {
-            engine = try engineFactory.makeEngine(url: handle.url, settings: VoiceAudioFormat.pcmRecorderSettings)
+            engine = try engineFactory.makeEngine(
+                url: handle.url, settings: VoiceAudioFormat.pcmRecorderSettings)
         } catch {
             handle.cleanup()
             try? sessionManager.deactivateSession()
-            throw AudioRecorderError.captureFailed(reason: "Failed to instantiate audio recorder engine: \(error.localizedDescription)")
+            throw AudioRecorderError.captureFailed(
+                reason: "Failed to instantiate audio recorder engine: \(error.localizedDescription)"
+            )
         }
 
         guard engine.record() else {
             handle.cleanup()
             try? sessionManager.deactivateSession()
-            throw AudioRecorderError.captureFailed(reason: "AVAudioRecorder refused to start recording")
+            throw AudioRecorderError.captureFailed(
+                reason: "AVAudioRecorder refused to start recording")
         }
 
         self.activeEngine = engine
@@ -365,20 +359,20 @@ public actor AudioCaptureRecorder: AudioRecorder {
             onInterruption: { [weak self] event in
                 if case .began = event {
                     Task { [weak self] in
-                        await self?.handleInterruption()
+                        await self?.cancelForLifecycleEvent()
                     }
                 }
             },
             onRouteChange: { [weak self] reason in
                 if reason == .oldDeviceUnavailable {
                     Task { [weak self] in
-                        await self?.handleRouteChange()
+                        await self?.cancelForLifecycleEvent()
                     }
                 }
             },
             onBackground: { [weak self] in
                 Task { [weak self] in
-                    await self?.handleBackground()
+                    await self?.cancelForLifecycleEvent()
                 }
             }
         )
@@ -393,7 +387,7 @@ public actor AudioCaptureRecorder: AudioRecorder {
                 return
             }
             guard !Task.isCancelled else { return }
-            await self?.handleMaxDurationReached()
+            await self?.cancelForLifecycleEvent()
         }
     }
 
@@ -416,12 +410,7 @@ public actor AudioCaptureRecorder: AudioRecorder {
         self.recordingStartTime = nil
 
         // Validate duration and minimum data presence
-        guard duration >= minDuration else {
-            handle.cleanup()
-            throw AudioRecorderError.recordingTooShort
-        }
-
-        guard handle.exists, let size = handle.sizeBytes, size > 44 else {
+        guard duration >= minDuration, handle.exists, let size = handle.sizeBytes, size > 44 else {
             handle.cleanup()
             throw AudioRecorderError.recordingTooShort
         }
@@ -450,24 +439,8 @@ public actor AudioCaptureRecorder: AudioRecorder {
 
     // MARK: - Lifecycle Handlers
 
-    private func handleInterruption() async {
-        await cancel()
-        onInterruption?()
-    }
-
-    private func handleRouteChange() async {
-        await cancel()
-        onInterruption?()
-    }
-
-    private func handleBackground() async {
+    private func cancelForLifecycleEvent() async {
         // App backgrounding must cancel recording and delete temporary files immediately.
-        await cancel()
-        onInterruption?()
-    }
-
-    private func handleMaxDurationReached() async {
-        // Max duration reached: cancel and cleanup
         await cancel()
         onInterruption?()
     }
