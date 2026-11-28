@@ -1,3 +1,4 @@
+// swiftlint:disable file_length
 import XCTest
 @testable import Shh
 import Crypto
@@ -1352,6 +1353,176 @@ final class AppContainerTests: XCTestCase {
         XCTAssertEqual(container.secondaryTerminalController.terminalTheme, .catppuccinMocha)
     }
 
+    func testSetupSFTPRejectsNonSSHHostProfilesWithUnsupportedError() async throws {
+        let container = AppContainer()
+        let proxyJumpHost = try Host(
+            name: "Internal Host",
+            hostname: "internal.example.com",
+            username: "appuser",
+            connection: .proxyJump(ProxyJumpOptions(hopHostIDs: [UUID()]))
+        )
+
+        await container.setupSFTPForHost(proxyJumpHost)
+
+        XCTAssertNil(container.sftpRepository)
+        XCTAssertNotNil(container.lastSFTPFailure)
+        let expectedReason = ConnectionFailure.from(
+            error: TransportError.unsupported,
+            host: proxyJumpHost
+        ).reason
+        XCTAssertEqual(container.sftpErrorMessage, expectedReason)
+    }
+
+    func testSwitchingSecondaryPaneHostsClosesPreviousSFTPRepository() async throws {
+        let host1 = try Host(
+            name: "Host 1",
+            hostname: "host1.example.com",
+            username: "user1",
+            connection: .ssh(SSHOptions())
+        )
+        let host2 = try Host(
+            name: "Host 2",
+            hostname: "host2.example.com",
+            username: "user2",
+            connection: .ssh(SSHOptions())
+        )
+
+        let spy1 = SpyClosableSFTPRepository(hostName: host1.name)
+        let spy2 = SpyClosableSFTPRepository(hostName: host2.name)
+
+        let container = AppContainer(
+            sftpConnector: { host, _, _, _, _ in
+                if host.id == host1.id {
+                    return spy1
+                } else {
+                    return spy2
+                }
+            }
+        )
+
+        container.openSecondarySFTP(for: host1)
+        try await waitUntil {
+            (container.sftpRepository as? SpyClosableSFTPRepository) === spy1
+        }
+        XCTAssertTrue((container.sftpRepository as? SpyClosableSFTPRepository) === spy1)
+        XCTAssertEqual(spy1.closeCallCount, 0)
+        XCTAssertEqual(container.secondaryPaneMode, .sftp(host1))
+
+        container.openSecondarySFTP(for: host2)
+        try await waitUntil {
+            (container.sftpRepository as? SpyClosableSFTPRepository) === spy2
+        }
+        XCTAssertTrue((container.sftpRepository as? SpyClosableSFTPRepository) === spy2)
+        XCTAssertEqual(spy1.closeCallCount, 1, "Previous SFTP repository must be closed when switching secondary-pane host")
+        XCTAssertEqual(spy2.closeCallCount, 0)
+        XCTAssertEqual(container.secondaryPaneMode, .sftp(host2))
+    }
+
+    func testReopeningSecondarySFTPForPrimaryHostAfterClosingOtherHostReconnects() async throws {
+        let host1 = try Host(
+            name: "Host 1",
+            hostname: "host1.example.com",
+            username: "user1",
+            connection: .ssh(SSHOptions())
+        )
+        let host2 = try Host(
+            name: "Host 2",
+            hostname: "host2.example.com",
+            username: "user2",
+            connection: .ssh(SSHOptions())
+        )
+
+        let spy1Initial = SpyClosableSFTPRepository(hostName: "host1-initial")
+        let spy2 = SpyClosableSFTPRepository(hostName: "host2")
+        let spy1Reconnected = SpyClosableSFTPRepository(hostName: "host1-reconnected")
+
+        actor RepoSequence {
+            private var repos: [SpyClosableSFTPRepository]
+            init(_ repos: [SpyClosableSFTPRepository]) { self.repos = repos }
+            func next() -> SpyClosableSFTPRepository { repos.removeFirst() }
+        }
+        let host1Repos = RepoSequence([spy1Initial, spy1Reconnected])
+
+        let transport = ControllableTransport()
+        let container = AppContainer(
+            transport: transport,
+            sftpConnector: { host, _, _, _, _ in
+                if host.id == host1.id {
+                    return await host1Repos.next()
+                } else {
+                    return spy2
+                }
+            }
+        )
+
+        // 1. Primary connected to host1
+        await container.connect(to: host1)
+        try await waitUntil {
+            (container.sftpRepository as? SpyClosableSFTPRepository) === spy1Initial
+        }
+        XCTAssertEqual(container.activeHost?.id, host1.id)
+        XCTAssertEqual(container.sftpHostID, host1.id)
+
+        // 2. Open secondary SFTP on host2
+        container.openSecondarySFTP(for: host2)
+        try await waitUntil {
+            (container.sftpRepository as? SpyClosableSFTPRepository) === spy2
+        }
+        XCTAssertEqual(spy1Initial.closeCallCount, 1)
+        XCTAssertEqual(container.sftpHostID, host2.id)
+
+        // 3. Close secondary pane (activeHost remains host1, sftpHostID remains host2)
+        container.closeSecondaryPane()
+        XCTAssertEqual(container.secondaryPaneMode, .none)
+        XCTAssertEqual(container.activeHost?.id, host1.id)
+        XCTAssertEqual(container.sftpHostID, host2.id)
+
+        // 4. Re-open secondary SFTP on host1 -> must reconnect to host1 and close host2's repo
+        container.openSecondarySFTP(for: host1)
+        try await waitUntil {
+            (container.sftpRepository as? SpyClosableSFTPRepository) === spy1Reconnected
+        }
+        XCTAssertTrue((container.sftpRepository as? SpyClosableSFTPRepository) === spy1Reconnected)
+        XCTAssertEqual(container.sftpHostID, host1.id)
+        XCTAssertEqual(spy2.closeCallCount, 1, "host2 repository must be closed when reopening secondary SFTP for primary host1")
+    }
+
+    func testSwitchingSecondarySFTPToMoshHostClosesPreviousSSHRepository() async throws {
+        let sshHost = try Host(
+            name: "SSH Host",
+            hostname: "ssh.example.com",
+            username: "user1",
+            connection: .ssh(SSHOptions())
+        )
+        let moshHost = try Host(
+            name: "Mosh Host",
+            hostname: "mosh.example.com",
+            username: "user1",
+            connection: .mosh(MoshOptions())
+        )
+
+        let spySSH = SpyClosableSFTPRepository(hostName: sshHost.name)
+        let container = AppContainer(
+            sftpConnector: { _, _, _, _, _ in spySSH }
+        )
+
+        container.openSecondarySFTP(for: sshHost)
+        try await waitUntil {
+            (container.sftpRepository as? SpyClosableSFTPRepository) === spySSH
+        }
+        XCTAssertEqual(container.sftpHostID, sshHost.id)
+        XCTAssertFalse(spySSH.isClosed)
+
+        container.openSecondarySFTP(for: moshHost)
+        try await waitUntil {
+            spySSH.isClosed && container.sftpRepository == nil
+        }
+        XCTAssertTrue(spySSH.isClosed, "Previous SSH SFTP repository must be closed when switching to a Mosh host")
+        XCTAssertNil(container.sftpRepository)
+        XCTAssertNil(container.sftpHostID)
+        XCTAssertEqual(container.secondaryPaneMode, .sftp(moshHost))
+    }
+
     private func waitUntil(
         timeout: TimeInterval = 5,
         condition: () -> Bool
@@ -1560,3 +1731,48 @@ final class MockBackgroundTaskManager: BackgroundTaskManaging, @unchecked Sendab
     }
 }
 #endif
+
+private final class SpyClosableSFTPRepository: ClosableSFTPRepository, @unchecked Sendable {
+    let hostName: String
+    private let lock = NSLock()
+    private var _closeCallCount = 0
+
+    var closeCallCount: Int {
+        lock.withLock { _closeCallCount }
+    }
+
+    var isClosed: Bool {
+        closeCallCount > 0
+    }
+
+    init(hostName: String) {
+        self.hostName = hostName
+    }
+
+    func close() async {
+        lock.withLock { _closeCallCount += 1 }
+    }
+
+    func listDirectory(at path: RemotePath) async throws -> [RemoteFile] { [] }
+    func readFile(at path: RemotePath) async throws -> Data { Data() }
+    func download(from remotePath: RemotePath, to localURL: URL, progress: (@Sendable (TransferProgress) -> Void)?) async throws {}
+    func writeFile(data: Data, at remotePath: RemotePath, progress: (@Sendable (TransferProgress) -> Void)?) async throws {}
+    func upload(from localURL: URL, to remotePath: RemotePath, progress: (@Sendable (TransferProgress) -> Void)?) async throws {}
+    func createDirectory(at path: RemotePath) async throws {}
+    func removeFile(at path: RemotePath) async throws {}
+    func removeDirectory(at path: RemotePath) async throws {}
+    func rename(from oldPath: RemotePath, to newPath: RemotePath) async throws {}
+    func fetchAttributes(at path: RemotePath) async throws -> RemoteFile {
+        RemoteFile(
+            id: path.description,
+            name: path.lastComponent,
+            path: path,
+            entryType: .file,
+            size: 0,
+            permissions: nil,
+            modificationDate: nil,
+            accessDate: nil,
+            symlinkTarget: nil
+        )
+    }
+}
