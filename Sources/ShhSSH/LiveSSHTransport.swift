@@ -1,5 +1,5 @@
-import Foundation
 @preconcurrency import Crypto
+import Foundation
 import NIOCore
 import NIOPosix
 @preconcurrency import NIOSSH
@@ -103,40 +103,25 @@ final class LiveSSHHandshakeHandler: ChannelInboundHandler, @unchecked Sendable 
     }
 
     deinit {
-        let shouldFail = lock.withLock {
-            if !completed {
-                completed = true
-                return true
-            }
-            return false
-        }
-        if shouldFail {
-            promise.fail(TransportError.cancelled)
+        fail(TransportError.cancelled)
+    }
+
+    private func claimCompletion() -> Bool {
+        lock.withLock {
+            guard !completed else { return false }
+            completed = true
+            return true
         }
     }
 
     func succeed() {
-        let shouldSucceed = lock.withLock {
-            if !completed {
-                completed = true
-                return true
-            }
-            return false
-        }
-        if shouldSucceed {
+        if claimCompletion() {
             promise.succeed(())
         }
     }
 
     func fail(_ error: Error) {
-        let shouldFail = lock.withLock {
-            if !completed {
-                completed = true
-                return true
-            }
-            return false
-        }
-        if shouldFail {
+        if claimCompletion() {
             promise.fail(error)
         }
     }
@@ -225,7 +210,8 @@ public struct ResolvedTransportTarget: Equatable, Sendable {
 }
 
 public struct LiveSSHTransport: SSHTransport {
-    public typealias HostResolver = @Sendable (UUID) async throws -> (ShhCore.Host, IdentityDescriptor?)
+    public typealias HostResolver =
+        @Sendable (UUID) async throws -> (ShhCore.Host, IdentityDescriptor?)
     public let credentialStore: any CredentialStore
     public let hostResolver: HostResolver?
     public let keepaliveInterval: TimeInterval
@@ -267,13 +253,15 @@ public struct LiveSSHTransport: SSHTransport {
     ) async throws -> any SSHConnection {
         switch host.connection {
         case .ssh(let options):
-            return try await performConnectWithTimeout(
-                host: host,
-                identity: identity,
-                trustEvaluator: trustEvaluator,
-                initialSize: initialSize,
-                options: options
-            )
+            return try await withConnectTimeout(seconds: options.connectTimeoutSeconds) {
+                try await self.performConnect(
+                    host: host,
+                    identity: identity,
+                    trustEvaluator: trustEvaluator,
+                    initialSize: initialSize,
+                    options: options
+                )
+            }
         case .proxyJump(let jumpOptions):
             var resolvedHops: [(ShhCore.Host, IdentityDescriptor?)] = []
             if !jumpOptions.config.hops.isEmpty {
@@ -308,22 +296,31 @@ public struct LiveSSHTransport: SSHTransport {
             }
 
             if resolvedHops.isEmpty {
-                return try await performConnectWithTimeout(
-                    host: host,
-                    identity: identity,
-                    trustEvaluator: trustEvaluator,
-                    initialSize: initialSize,
-                    options: jumpOptions.sshOptions
-                )
+                return try await withConnectTimeout(
+                    seconds: jumpOptions.sshOptions.connectTimeoutSeconds
+                ) {
+                    try await self.performConnect(
+                        host: host,
+                        identity: identity,
+                        trustEvaluator: trustEvaluator,
+                        initialSize: initialSize,
+                        options: jumpOptions.sshOptions
+                    )
+                }
             } else {
-                return try await performConnectProxyJumpWithTimeout(
-                    hops: resolvedHops,
-                    target: host,
-                    targetIdentity: identity,
-                    trustEvaluator: trustEvaluator,
-                    initialSize: initialSize,
-                    options: jumpOptions.sshOptions
-                )
+                let hopsSnapshot = resolvedHops
+                return try await withConnectTimeout(
+                    seconds: jumpOptions.sshOptions.connectTimeoutSeconds
+                ) {
+                    try await self.performConnectProxyJump(
+                        hops: hopsSnapshot,
+                        target: host,
+                        targetIdentity: identity,
+                        trustEvaluator: trustEvaluator,
+                        initialSize: initialSize,
+                        options: jumpOptions.sshOptions
+                    )
+                }
             }
         case .mosh:
             let moshTransport: any SSHTransport = LiveMoshTransport(sshTransport: self)
@@ -339,57 +336,31 @@ public struct LiveSSHTransport: SSHTransport {
             // host-key validation and installed only in the connection redactor.
             let target = try await Self.resolveTransportTarget(
                 for: host, credentialStore: nil)
-            let effectiveHost = try ShhCore.Host(
-                id: host.id,
-                name: host.name,
-                hostname: target.hostname,
-                port: target.port,
-                username: host.username,
-                groupID: host.groupID,
-                tagIDs: host.tagIDs,
-                identityID: host.identityID,
-                connection: .cloudflareAccess(cfOptions),
-                health: host.health,
-                lastUsedAt: host.lastUsedAt,
-                tmuxPreferences: host.tmuxPreferences,
-                voicePolicy: host.voicePolicy,
-                isProduction: host.isProduction,
-                forwardingRules: host.forwardingRules
-            )
-            return try await performConnectWithTimeout(
-                host: effectiveHost,
-                identity: identity,
-                trustEvaluator: trustEvaluator,
-                initialSize: initialSize,
-                options: target.options,
-                additionalSecretRefs: [cfOptions.clientSecretKeychainRef]
-            )
-        case .tailscale(let tsOptions):
+            let effectiveHost = try Self.retargetedHost(
+                host, hostname: target.hostname, port: target.port)
+            return try await withConnectTimeout(seconds: target.options.connectTimeoutSeconds) {
+                try await self.performConnect(
+                    host: effectiveHost,
+                    identity: identity,
+                    trustEvaluator: trustEvaluator,
+                    initialSize: initialSize,
+                    options: target.options,
+                    additionalSecretRefs: [cfOptions.clientSecretKeychainRef]
+                )
+            }
+        case .tailscale:
             let target = try await resolveTransportTarget(for: host)
-            let effectiveHost = try ShhCore.Host(
-                id: host.id,
-                name: host.name,
-                hostname: target.hostname,
-                port: target.port,
-                username: host.username,
-                groupID: host.groupID,
-                tagIDs: host.tagIDs,
-                identityID: host.identityID,
-                connection: .tailscale(tsOptions),
-                health: host.health,
-                lastUsedAt: host.lastUsedAt,
-                tmuxPreferences: host.tmuxPreferences,
-                voicePolicy: host.voicePolicy,
-                isProduction: host.isProduction,
-                forwardingRules: host.forwardingRules
-            )
-            return try await performConnectWithTimeout(
-                host: effectiveHost,
-                identity: identity,
-                trustEvaluator: trustEvaluator,
-                initialSize: initialSize,
-                options: target.options
-            )
+            let effectiveHost = try Self.retargetedHost(
+                host, hostname: target.hostname, port: target.port)
+            return try await withConnectTimeout(seconds: target.options.connectTimeoutSeconds) {
+                try await self.performConnect(
+                    host: effectiveHost,
+                    identity: identity,
+                    trustEvaluator: trustEvaluator,
+                    initialSize: initialSize,
+                    options: target.options
+                )
+            }
         }
     }
 
@@ -404,16 +375,18 @@ public struct LiveSSHTransport: SSHTransport {
         let effectiveOptions: SSHOptions
         if let options {
             effectiveOptions = options
-        } else if case .ssh(let opts) = target.connection {
-            effectiveOptions = opts
-        } else if case .proxyJump(let jumpOpts) = target.connection {
-            effectiveOptions = jumpOpts.sshOptions
-        } else if case .cloudflareAccess = target.connection {
-            effectiveOptions = SSHOptions()
-        } else if case .tailscale(let tsOpts) = target.connection {
-            effectiveOptions = SSHOptions(strictHostKeyChecking: tsOpts.checkHostKey ? .trustedOnly : .prompt)
         } else {
-            effectiveOptions = SSHOptions()
+            switch target.connection {
+            case .ssh(let opts):
+                effectiveOptions = opts
+            case .proxyJump(let jumpOpts):
+                effectiveOptions = jumpOpts.sshOptions
+            case .tailscale(let tsOpts):
+                effectiveOptions = SSHOptions(
+                    strictHostKeyChecking: tsOpts.checkHostKey ? .trustedOnly : .prompt)
+            case .cloudflareAccess, .mosh:
+                effectiveOptions = SSHOptions()
+            }
         }
 
         if hops.isEmpty {
@@ -425,17 +398,43 @@ public struct LiveSSHTransport: SSHTransport {
             )
         }
 
-        return try await performConnectProxyJumpWithTimeout(
-            hops: hops,
-            target: target,
-            targetIdentity: targetIdentity,
-            trustEvaluator: trustEvaluator,
-            initialSize: initialSize,
-            options: effectiveOptions
+        return try await withConnectTimeout(seconds: effectiveOptions.connectTimeoutSeconds) {
+            try await self.performConnectProxyJump(
+                hops: hops,
+                target: target,
+                targetIdentity: targetIdentity,
+                trustEvaluator: trustEvaluator,
+                initialSize: initialSize,
+                options: effectiveOptions
+            )
+        }
+    }
+
+    private static func retargetedHost(_ host: ShhCore.Host, hostname: String, port: UInt16) throws
+        -> ShhCore.Host
+    {
+        try ShhCore.Host(
+            id: host.id,
+            name: host.name,
+            hostname: hostname,
+            port: port,
+            username: host.username,
+            groupID: host.groupID,
+            tagIDs: host.tagIDs,
+            identityID: host.identityID,
+            connection: host.connection,
+            health: host.health,
+            lastUsedAt: host.lastUsedAt,
+            tmuxPreferences: host.tmuxPreferences,
+            voicePolicy: host.voicePolicy,
+            isProduction: host.isProduction,
+            forwardingRules: host.forwardingRules
         )
     }
 
-    public func resolveTransportTarget(for host: ShhCore.Host) async throws -> ResolvedTransportTarget {
+    public func resolveTransportTarget(for host: ShhCore.Host) async throws
+        -> ResolvedTransportTarget
+    {
         try await Self.resolveTransportTarget(for: host, credentialStore: credentialStore)
     }
 
@@ -492,9 +491,11 @@ public struct LiveSSHTransport: SSHTransport {
             }
 
             if let store = credentialStore, !cfOpts.clientSecretKeychainRef.isEmpty {
-                if let secretData = try? await store.load(reference: cfOpts.clientSecretKeychainRef),
-                   let secret = String(data: secretData, encoding: .utf8),
-                   !secret.isEmpty {
+                if let secretData = try? await store.load(
+                    reference: cfOpts.clientSecretKeychainRef),
+                    let secret = String(data: secretData, encoding: .utf8),
+                    !secret.isEmpty
+                {
                     secretString = secret
                     headers["CF-Access-Client-Secret"] = secret
                 }
@@ -517,29 +518,18 @@ public struct LiveSSHTransport: SSHTransport {
         }
     }
 
-    private func performConnectWithTimeout(
-        host: ShhCore.Host,
-        identity: IdentityDescriptor?,
-        trustEvaluator: any HostTrustEvaluator,
-        initialSize: TerminalSize,
-        options: SSHOptions,
-        additionalSecretRefs: [String] = []
+    private func withConnectTimeout(
+        seconds: TimeInterval,
+        operation: @escaping @Sendable () async throws -> any SSHConnection
     ) async throws -> any SSHConnection {
         do {
-            if options.connectTimeoutSeconds > 0 {
+            if seconds > 0 {
                 return try await withThrowingTaskGroup(of: (any SSHConnection).self) { group in
                     group.addTask {
-                        try await self.performConnect(
-                            host: host,
-                            identity: identity,
-                            trustEvaluator: trustEvaluator,
-                            initialSize: initialSize,
-                            options: options,
-                            additionalSecretRefs: additionalSecretRefs
-                        )
+                        try await operation()
                     }
                     group.addTask {
-                        let nanos = UInt64(max(0.001, options.connectTimeoutSeconds) * 1_000_000_000)
+                        let nanos = UInt64(max(0.001, seconds) * 1_000_000_000)
                         try await Task.sleep(nanoseconds: nanos)
                         throw TransportError.timeout
                     }
@@ -554,14 +544,7 @@ public struct LiveSSHTransport: SSHTransport {
                     }
                 }
             } else {
-                return try await performConnect(
-                    host: host,
-                    identity: identity,
-                    trustEvaluator: trustEvaluator,
-                    initialSize: initialSize,
-                    options: options,
-                    additionalSecretRefs: additionalSecretRefs
-                )
+                return try await operation()
             }
         } catch {
             if Task.isCancelled || error is CancellationError {
@@ -571,58 +554,228 @@ public struct LiveSSHTransport: SSHTransport {
         }
     }
 
-    private func performConnectProxyJumpWithTimeout(
-        hops: [(ShhCore.Host, IdentityDescriptor?)],
-        target: ShhCore.Host,
-        targetIdentity: IdentityDescriptor?,
+    private func loadRedactionSecret(reference: String?) async -> String? {
+        guard let reference, !reference.isEmpty,
+            let secretData = try? await credentialStore.load(reference: reference),
+            let secretString = String(data: secretData, encoding: .utf8),
+            !secretString.isEmpty
+        else {
+            return nil
+        }
+        return secretString
+    }
+
+    private func makeClientConfiguration(
+        for host: ShhCore.Host,
+        identity: IdentityDescriptor?,
+        options: SSHOptions,
+        trustEvaluator: any HostTrustEvaluator
+    ) -> (config: SSHClientConfiguration, validator: HostKeyValidatorDelegate) {
+        let validator = HostKeyValidatorDelegate(
+            hostname: host.hostname,
+            port: host.port,
+            strictChecking: options.strictHostKeyChecking,
+            trustEvaluator: trustEvaluator
+        )
+        let credStore = self.credentialStore
+        let userAuthDelegate = LiveSSHUserAuthDelegate(
+            username: host.username,
+            resolveCredential: {
+                try await Self.resolveAuthenticationCredential(
+                    identity: identity, credentialStore: credStore)
+            }
+        )
+        let config = SSHClientConfiguration(
+            userAuthDelegate: userAuthDelegate,
+            serverAuthDelegate: validator
+        )
+        return (config, validator)
+    }
+
+    private func openTunneledChannel(
+        from parentChannel: Channel,
+        to host: ShhCore.Host,
+        identity: IdentityDescriptor?,
+        options: SSHOptions,
         trustEvaluator: any HostTrustEvaluator,
-        initialSize: TerminalSize,
-        options: SSHOptions
-    ) async throws -> any SSHConnection {
-        do {
-            if options.connectTimeoutSeconds > 0 {
-                return try await withThrowingTaskGroup(of: (any SSHConnection).self) { group in
-                    group.addTask {
-                        try await self.performConnectProxyJump(
-                            hops: hops,
-                            target: target,
-                            targetIdentity: targetIdentity,
-                            trustEvaluator: trustEvaluator,
-                            initialSize: initialSize,
-                            options: options
+        eventLoopGroup: EventLoopGroup,
+        inboundRouter: InboundChildChannelRouter?,
+        label: String,
+        openedChannels: inout [Channel],
+        lastValidator: inout HostKeyValidatorDelegate?
+    ) async throws -> Channel {
+        if Task.isCancelled { throw TransportError.cancelled }
+
+        let (config, validator) = makeClientConfiguration(
+            for: host,
+            identity: identity,
+            options: options,
+            trustEvaluator: trustEvaluator
+        )
+        lastValidator = validator
+
+        let handshakePromise = eventLoopGroup.next().makePromise(of: Void.self)
+        let handshakeHandler = LiveSSHHandshakeHandler(promise: handshakePromise)
+        defer {
+            handshakeHandler.fail(TransportError.cancelled)
+        }
+
+        let defaultOrigin = try? SocketAddress(ipAddress: "127.0.0.1", port: 0)
+        let localOrigin = parentChannel.localAddress ?? defaultOrigin!
+        let directSettings = SSHChannelType.DirectTCPIP(
+            targetHost: host.hostname,
+            targetPort: Int(host.port),
+            originatorAddress: localOrigin
+        )
+
+        let nextChannel = try await parentChannel.eventLoop.flatSubmit { [inboundRouter] in
+            do {
+                let currentSSHHandler = try parentChannel.pipeline.syncOperations.handler(
+                    type: NIOSSHHandler.self
+                )
+                let childPromise = parentChannel.eventLoop.makePromise(of: Channel.self)
+                currentSSHHandler.createChannel(
+                    childPromise, channelType: .directTCPIP(directSettings)
+                ) { childChannel, channelType in
+                    guard case .directTCPIP = channelType else {
+                        return childChannel.eventLoop.makeFailedFuture(
+                            TransportError.remoteFailure(
+                                "Failed to open direct-tcpip channel for \(label)")
                         )
                     }
-                    group.addTask {
-                        let nanos = UInt64(max(0.001, options.connectTimeoutSeconds) * 1_000_000_000)
-                        try await Task.sleep(nanoseconds: nanos)
-                        throw TransportError.timeout
-                    }
-
-                    do {
-                        let connection = try await group.next()!
-                        group.cancelAll()
-                        return connection
-                    } catch {
-                        group.cancelAll()
-                        throw error
-                    }
+                    let codec = DataToBufferCodec()
+                    let nestedSSHHandler = NIOSSHHandler(
+                        role: .client(config),
+                        allocator: childChannel.allocator,
+                        inboundChildChannelInitializer: inboundRouter.map { router in
+                            { [weak router] child, type in
+                                guard let router else { return child.close() }
+                                return router.handle(childChannel: child, type: type)
+                            }
+                        }
+                    )
+                    return addHandlersOnEventLoop(
+                        codec,
+                        nestedSSHHandler,
+                        handshakeHandler,
+                        to: childChannel.pipeline
+                    )
                 }
-            } else {
-                return try await performConnectProxyJump(
-                    hops: hops,
-                    target: target,
-                    targetIdentity: targetIdentity,
-                    trustEvaluator: trustEvaluator,
-                    initialSize: initialSize,
-                    options: options
-                )
+                return childPromise.futureResult
+            } catch {
+                return parentChannel.eventLoop.makeFailedFuture(error)
             }
-        } catch {
-            if Task.isCancelled || error is CancellationError {
-                throw TransportError.cancelled
-            }
-            throw error
+        }.get()
+        openedChannels.append(nextChannel)
+
+        if Task.isCancelled { throw TransportError.cancelled }
+
+        let closeMessage =
+            label == "target"
+            ? "Target connection closed before handshake"
+            : "Bastion hop connection closed before handshake"
+        nextChannel.closeFuture.whenComplete { _ in
+            handshakeHandler.fail(TransportError.remoteFailure(closeMessage))
         }
+
+        try await withTaskCancellationHandler {
+            try await handshakePromise.futureResult.get()
+        } onCancel: {
+            handshakeHandler.fail(TransportError.cancelled)
+            _ = nextChannel.close()
+        }
+
+        if let captured = validator.capturedError {
+            throw captured
+        }
+
+        return nextChannel
+    }
+
+    private func openInteractiveSession(
+        on channel: Channel,
+        hopChannels: [Channel],
+        eventLoopGroup: EventLoopGroup,
+        ownsGroup: Bool,
+        redactor: Redactor,
+        inboundRouter: InboundChildChannelRouter?,
+        initialSize: TerminalSize,
+        createdConnection: inout LiveSSHConnection?
+    ) async throws -> LiveSSHConnection {
+        let router = InboundEventRouter()
+        let (sessionChannel, sessionHandler) = try await channel.eventLoop.flatSubmit {
+            channel.pipeline.handler(type: NIOSSHHandler.self).flatMap { sshHandler in
+                let childPromise = channel.eventLoop.makePromise(of: Channel.self)
+                let handlerPromise = channel.eventLoop.makePromise(
+                    of: LiveSSHChildChannelHandler.self)
+                childPromise.futureResult.whenFailure { error in
+                    handlerPromise.fail(error)
+                }
+                sshHandler.createChannel(childPromise, channelType: .session) {
+                    newChildChannel, channelType in
+                    guard channelType == .session else {
+                        handlerPromise.fail(
+                            TransportError.remoteFailure("Unexpected channel type: \(channelType)"))
+                        return newChildChannel.close()
+                    }
+                    let handler = LiveSSHChildChannelHandler(
+                        onData: { data in router.onData(data) },
+                        onClosed: { router.onClosed() },
+                        onError: { error in router.onError(error) }
+                    )
+                    handlerPromise.succeed(handler)
+                    return newChildChannel.pipeline.addHandler(handler)
+                }
+                return childPromise.futureResult.flatMap { child in
+                    handlerPromise.futureResult.map { handler in (child, handler) }
+                }
+            }
+        }.get()
+
+        let connection = LiveSSHConnection(
+            childChannel: sessionChannel,
+            parentChannel: channel,
+            hopChannels: hopChannels,
+            eventLoopGroup: eventLoopGroup,
+            ownsGroup: ownsGroup,
+            redactor: redactor,
+            inboundRouter: inboundRouter
+        )
+        createdConnection = connection
+        router.setConnection(connection)
+
+        let ptyRequest = SSHChannelRequestEvent.PseudoTerminalRequest(
+            wantReply: true,
+            term: "xterm-256color",
+            terminalCharacterWidth: initialSize.columns,
+            terminalRowHeight: initialSize.rows,
+            terminalPixelWidth: 0,
+            terminalPixelHeight: 0,
+            terminalModes: SSHTerminalModes([:])
+        )
+        let ptyPromise = sessionChannel.eventLoop.makePromise(of: Void.self)
+        sessionHandler.addPendingReplyPromise(ptyPromise)
+        try await sessionChannel.triggerUserOutboundEvent(ptyRequest).get()
+        try await withTaskCancellationHandler {
+            try await ptyPromise.futureResult.get()
+        } onCancel: {
+            channel.close(promise: nil)
+        }
+
+        if Task.isCancelled { throw TransportError.cancelled }
+
+        let shellRequest = SSHChannelRequestEvent.ShellRequest(wantReply: true)
+        let shellPromise = sessionChannel.eventLoop.makePromise(of: Void.self)
+        sessionHandler.addPendingReplyPromise(shellPromise)
+        try await sessionChannel.triggerUserOutboundEvent(shellRequest).get()
+        try await withTaskCancellationHandler {
+            try await shellPromise.futureResult.get()
+        } onCancel: {
+            channel.close(promise: nil)
+        }
+
+        connection.startSSHKeepalive(interval: keepaliveInterval, timeout: keepaliveTimeout)
+        return connection
     }
 
     private func performConnect(
@@ -637,25 +790,11 @@ public struct LiveSSHTransport: SSHTransport {
 
         let ownsGroup = (customGroup == nil)
         let eventLoopGroup = customGroup ?? MultiThreadedEventLoopGroup(numberOfThreads: 1)
-
-        let validator = HostKeyValidatorDelegate(
-            hostname: host.hostname,
-            port: host.port,
-            strictChecking: options.strictHostKeyChecking,
+        let (clientConfig, validator) = makeClientConfiguration(
+            for: host,
+            identity: identity,
+            options: options,
             trustEvaluator: trustEvaluator
-        )
-
-        let credStore = self.credentialStore
-        let userAuthDelegate = LiveSSHUserAuthDelegate(
-            username: host.username,
-            resolveCredential: {
-                try await Self.resolveAuthenticationCredential(identity: identity, credentialStore: credStore)
-            }
-        )
-
-        let clientConfig = SSHClientConfiguration(
-            userAuthDelegate: userAuthDelegate,
-            serverAuthDelegate: validator
         )
 
         var rawChannel: Channel?
@@ -663,12 +802,18 @@ public struct LiveSSHTransport: SSHTransport {
 
         do {
             var bootstrap = ClientBootstrap(group: eventLoopGroup)
-                .channelOption(ChannelOptions.socket(SocketOptionLevel(SOL_SOCKET), SO_REUSEADDR), value: 1)
-                .channelOption(ChannelOptions.socket(SocketOptionLevel(SOL_SOCKET), SO_KEEPALIVE), value: 1)
-                .channelOption(ChannelOptions.socket(SocketOptionLevel(IPPROTO_TCP), TCP_NODELAY), value: 1)
+                .channelOption(
+                    ChannelOptions.socket(SocketOptionLevel(SOL_SOCKET), SO_REUSEADDR), value: 1
+                )
+                .channelOption(
+                    ChannelOptions.socket(SocketOptionLevel(SOL_SOCKET), SO_KEEPALIVE), value: 1
+                )
+                .channelOption(
+                    ChannelOptions.socket(SocketOptionLevel(IPPROTO_TCP), TCP_NODELAY), value: 1)
 
             if options.connectTimeoutSeconds > 0 {
-                bootstrap = bootstrap.connectTimeout(.milliseconds(Int64(options.connectTimeoutSeconds * 1000)))
+                bootstrap = bootstrap.connectTimeout(
+                    .milliseconds(Int64(options.connectTimeoutSeconds * 1000)))
             }
 
             let handshakePromise = eventLoopGroup.next().makePromise(of: Void.self)
@@ -682,7 +827,8 @@ public struct LiveSSHTransport: SSHTransport {
                 let sshHandler = NIOSSHHandler(
                     role: .client(clientConfig),
                     allocator: channel.allocator,
-                    inboundChildChannelInitializer: { [weak inboundRouter] childChannel, channelType in
+                    inboundChildChannelInitializer: {
+                        [weak inboundRouter] childChannel, channelType in
                         guard let inboundRouter else { return childChannel.close() }
                         return inboundRouter.handle(childChannel: childChannel, type: channelType)
                     }
@@ -692,13 +838,15 @@ public struct LiveSSHTransport: SSHTransport {
 
             let channel = try await withTaskCancellationHandler {
                 try await bootstrap.connect(host: host.hostname, port: Int(host.port)).get()
-            } onCancel: {}
+            } onCancel: {
+            }
             rawChannel = channel
 
             if Task.isCancelled { throw TransportError.cancelled }
 
             channel.closeFuture.whenComplete { _ in
-                handshakeHandler.fail(TransportError.remoteFailure("Connection closed before handshake"))
+                handshakeHandler.fail(
+                    TransportError.remoteFailure("Connection closed before handshake"))
             }
 
             try await withTaskCancellationHandler {
@@ -714,94 +862,27 @@ public struct LiveSSHTransport: SSHTransport {
                 throw captured
             }
 
-            let router = InboundEventRouter()
-            let (childChannel, childHandler) = try await channel.eventLoop.flatSubmit {
-                channel.pipeline.handler(type: NIOSSHHandler.self).flatMap { sshHandler in
-                    let childPromise = channel.eventLoop.makePromise(of: Channel.self)
-                    let handlerPromise = channel.eventLoop.makePromise(of: LiveSSHChildChannelHandler.self)
-                    childPromise.futureResult.whenFailure { error in
-                        handlerPromise.fail(error)
-                    }
-                    sshHandler.createChannel(childPromise, channelType: .session) { newChildChannel, channelType in
-                        guard channelType == .session else {
-                            handlerPromise.fail(TransportError.remoteFailure("Unexpected channel type: \(channelType)"))
-                            return newChildChannel.close()
-                        }
-                        let handler = LiveSSHChildChannelHandler(
-                            onData: { data in router.onData(data) },
-                            onClosed: { router.onClosed() },
-                            onError: { error in router.onError(error) }
-                        )
-                        handlerPromise.succeed(handler)
-                        return newChildChannel.pipeline.addHandler(handler)
-                    }
-                    return childPromise.futureResult.flatMap { child in
-                        handlerPromise.futureResult.map { handler in (child, handler) }
-                    }
-                }
-            }.get()
-
             var redactionSecrets: [String] = []
-            if let identity = identity,
-               let secretData = try? await credentialStore.load(reference: identity.keychainReference),
-               let secretString = String(data: secretData, encoding: .utf8),
-               !secretString.isEmpty {
-                redactionSecrets.append(secretString)
+            if let secret = await loadRedactionSecret(reference: identity?.keychainReference) {
+                redactionSecrets.append(secret)
             }
             for ref in additionalSecretRefs {
-                if !ref.isEmpty,
-                   let secretData = try? await credentialStore.load(reference: ref),
-                   let secretString = String(data: secretData, encoding: .utf8),
-                   !secretString.isEmpty {
-                    redactionSecrets.append(secretString)
+                if let secret = await loadRedactionSecret(reference: ref) {
+                    redactionSecrets.append(secret)
                 }
             }
             let redactor = Redactor(secrets: redactionSecrets)
 
-            let connection = LiveSSHConnection(
-                childChannel: childChannel,
-                parentChannel: channel,
+            return try await openInteractiveSession(
+                on: channel,
                 hopChannels: [channel],
                 eventLoopGroup: eventLoopGroup,
                 ownsGroup: ownsGroup,
                 redactor: redactor,
-                inboundRouter: inboundRouter
+                inboundRouter: inboundRouter,
+                initialSize: initialSize,
+                createdConnection: &createdConnection
             )
-            createdConnection = connection
-            router.setConnection(connection)
-
-            let ptyRequest = SSHChannelRequestEvent.PseudoTerminalRequest(
-                wantReply: true,
-                term: "xterm-256color",
-                terminalCharacterWidth: initialSize.columns,
-                terminalRowHeight: initialSize.rows,
-                terminalPixelWidth: 0,
-                terminalPixelHeight: 0,
-                terminalModes: SSHTerminalModes([:])
-            )
-            let ptyPromise = childChannel.eventLoop.makePromise(of: Void.self)
-            childHandler.addPendingReplyPromise(ptyPromise)
-            try await childChannel.triggerUserOutboundEvent(ptyRequest).get()
-            try await withTaskCancellationHandler {
-                try await ptyPromise.futureResult.get()
-            } onCancel: {
-                channel.close(promise: nil)
-            }
-
-            if Task.isCancelled { throw TransportError.cancelled }
-
-            let shellRequest = SSHChannelRequestEvent.ShellRequest(wantReply: true)
-            let shellPromise = childChannel.eventLoop.makePromise(of: Void.self)
-            childHandler.addPendingReplyPromise(shellPromise)
-            try await childChannel.triggerUserOutboundEvent(shellRequest).get()
-            try await withTaskCancellationHandler {
-                try await shellPromise.futureResult.get()
-            } onCancel: {
-                channel.close(promise: nil)
-            }
-
-            connection.startSSHKeepalive(interval: keepaliveInterval, timeout: keepaliveTimeout)
-            return connection
         } catch {
             if let createdConnection {
                 await createdConnection.close()
@@ -840,34 +921,27 @@ public struct LiveSSHTransport: SSHTransport {
 
             // Hop 1: Direct TCP bootstrap
             let (b1Host, b1Identity) = firstHop
-            let b1Validator = HostKeyValidatorDelegate(
-                hostname: b1Host.hostname,
-                port: b1Host.port,
-                strictChecking: options.strictHostKeyChecking,
+            let (b1Config, b1Validator) = makeClientConfiguration(
+                for: b1Host,
+                identity: b1Identity,
+                options: options,
                 trustEvaluator: trustEvaluator
             )
             lastValidator = b1Validator
 
-            let credStore = self.credentialStore
-            let b1AuthDelegate = LiveSSHUserAuthDelegate(
-                username: b1Host.username,
-                resolveCredential: {
-                    try await Self.resolveAuthenticationCredential(identity: b1Identity, credentialStore: credStore)
-                }
-            )
-
-            let b1Config = SSHClientConfiguration(
-                userAuthDelegate: b1AuthDelegate,
-                serverAuthDelegate: b1Validator
-            )
-
             var bootstrap = ClientBootstrap(group: eventLoopGroup)
-                .channelOption(ChannelOptions.socket(SocketOptionLevel(SOL_SOCKET), SO_REUSEADDR), value: 1)
-                .channelOption(ChannelOptions.socket(SocketOptionLevel(SOL_SOCKET), SO_KEEPALIVE), value: 1)
-                .channelOption(ChannelOptions.socket(SocketOptionLevel(IPPROTO_TCP), TCP_NODELAY), value: 1)
+                .channelOption(
+                    ChannelOptions.socket(SocketOptionLevel(SOL_SOCKET), SO_REUSEADDR), value: 1
+                )
+                .channelOption(
+                    ChannelOptions.socket(SocketOptionLevel(SOL_SOCKET), SO_KEEPALIVE), value: 1
+                )
+                .channelOption(
+                    ChannelOptions.socket(SocketOptionLevel(IPPROTO_TCP), TCP_NODELAY), value: 1)
 
             if options.connectTimeoutSeconds > 0 {
-                bootstrap = bootstrap.connectTimeout(.milliseconds(Int64(options.connectTimeoutSeconds * 1000)))
+                bootstrap = bootstrap.connectTimeout(
+                    .milliseconds(Int64(options.connectTimeoutSeconds * 1000)))
             }
 
             let b1HandshakePromise = eventLoopGroup.next().makePromise(of: Void.self)
@@ -887,13 +961,15 @@ public struct LiveSSHTransport: SSHTransport {
 
             let b1Channel = try await withTaskCancellationHandler {
                 try await bootstrap.connect(host: b1Host.hostname, port: Int(b1Host.port)).get()
-            } onCancel: {}
+            } onCancel: {
+            }
             openedChannels.append(b1Channel)
 
             if Task.isCancelled { throw TransportError.cancelled }
 
             b1Channel.closeFuture.whenComplete { _ in
-                b1HandshakeHandler.fail(TransportError.remoteFailure("Bastion connection closed before handshake"))
+                b1HandshakeHandler.fail(
+                    TransportError.remoteFailure("Bastion connection closed before handshake"))
             }
 
             try await withTaskCancellationHandler {
@@ -907,283 +983,63 @@ public struct LiveSSHTransport: SSHTransport {
                 throw captured
             }
 
-            if let b1Identity = b1Identity,
-               let secretData = try? await credentialStore.load(reference: b1Identity.keychainReference),
-               let secretString = String(data: secretData, encoding: .utf8),
-               !secretString.isEmpty {
-                redactionSecrets.append(secretString)
+            if let secret = await loadRedactionSecret(reference: b1Identity?.keychainReference) {
+                redactionSecrets.append(secret)
             }
 
             var currentChannel = b1Channel
 
             // Intermediate hops: Bastion 2, Bastion 3, etc.
-            if hops.count > 1 {
-                for i in 1..<hops.count {
-                    if Task.isCancelled { throw TransportError.cancelled }
-
-                    let (hopHost, hopIdentity) = hops[i]
-                    let hopValidator = HostKeyValidatorDelegate(
-                        hostname: hopHost.hostname,
-                        port: hopHost.port,
-                        strictChecking: options.strictHostKeyChecking,
-                        trustEvaluator: trustEvaluator
-                    )
-                    lastValidator = hopValidator
-
-                    let hopAuthDelegate = LiveSSHUserAuthDelegate(
-                        username: hopHost.username,
-                        resolveCredential: {
-                            try await Self.resolveAuthenticationCredential(identity: hopIdentity, credentialStore: credStore)
-                        }
-                    )
-
-                    let hopConfig = SSHClientConfiguration(
-                        userAuthDelegate: hopAuthDelegate,
-                        serverAuthDelegate: hopValidator
-                    )
-
-                    let hopHandshakePromise = eventLoopGroup.next().makePromise(of: Void.self)
-                    let hopHandshakeHandler = LiveSSHHandshakeHandler(promise: hopHandshakePromise)
-                    defer {
-                        hopHandshakeHandler.fail(TransportError.cancelled)
-                    }
-
-                    let defaultOrigin = try? SocketAddress(ipAddress: "127.0.0.1", port: 0)
-                    let localOrigin = currentChannel.localAddress ?? defaultOrigin!
-                    let directSettings = SSHChannelType.DirectTCPIP(
-                        targetHost: hopHost.hostname,
-                        targetPort: Int(hopHost.port),
-                        originatorAddress: localOrigin
-                    )
-
-                    let hopParentChannel = currentChannel
-                    let nextChannel = try await hopParentChannel.eventLoop.flatSubmit {
-                        do {
-                            let currentSSHHandler = try hopParentChannel.pipeline.syncOperations.handler(
-                                type: NIOSSHHandler.self
-                            )
-                            let childPromise = hopParentChannel.eventLoop.makePromise(of: Channel.self)
-                            currentSSHHandler.createChannel(childPromise, channelType: .directTCPIP(directSettings)) { childChannel, channelType in
-                                guard case .directTCPIP = channelType else {
-                                    return childChannel.eventLoop.makeFailedFuture(TransportError.remoteFailure("Failed to open direct-tcpip channel for hop"))
-                                }
-                                let codec = DataToBufferCodec()
-                                let nestedSSHHandler = NIOSSHHandler(
-                                    role: .client(hopConfig),
-                                    allocator: childChannel.allocator,
-                                    inboundChildChannelInitializer: nil
-                                )
-                                return addHandlersOnEventLoop(
-                                    codec,
-                                    nestedSSHHandler,
-                                    hopHandshakeHandler,
-                                    to: childChannel.pipeline
-                                )
-                            }
-                            return childPromise.futureResult
-                        } catch {
-                            return hopParentChannel.eventLoop.makeFailedFuture(error)
-                        }
-                    }.get()
-                    openedChannels.append(nextChannel)
-
-                    if Task.isCancelled { throw TransportError.cancelled }
-
-                    nextChannel.closeFuture.whenComplete { _ in
-                        hopHandshakeHandler.fail(TransportError.remoteFailure("Bastion hop connection closed before handshake"))
-                    }
-
-                    try await withTaskCancellationHandler {
-                        try await hopHandshakePromise.futureResult.get()
-                    } onCancel: {
-                        hopHandshakeHandler.fail(TransportError.cancelled)
-                        _ = nextChannel.close()
-                    }
-
-                    if let captured = hopValidator.capturedError {
-                        throw captured
-                    }
-
-                    if let hopIdentity = hopIdentity,
-                       let secretData = try? await credentialStore.load(reference: hopIdentity.keychainReference),
-                       let secretString = String(data: secretData, encoding: .utf8),
-                       !secretString.isEmpty {
-                        redactionSecrets.append(secretString)
-                    }
-
-                    currentChannel = nextChannel
+            for (hopHost, hopIdentity) in hops.dropFirst() {
+                currentChannel = try await openTunneledChannel(
+                    from: currentChannel,
+                    to: hopHost,
+                    identity: hopIdentity,
+                    options: options,
+                    trustEvaluator: trustEvaluator,
+                    eventLoopGroup: eventLoopGroup,
+                    inboundRouter: nil,
+                    label: "hop",
+                    openedChannels: &openedChannels,
+                    lastValidator: &lastValidator
+                )
+                if let secret = await loadRedactionSecret(reference: hopIdentity?.keychainReference)
+                {
+                    redactionSecrets.append(secret)
                 }
             }
 
             // Target connection over direct-tcpip on the last bastion
-            if Task.isCancelled { throw TransportError.cancelled }
-
-            let targetValidator = HostKeyValidatorDelegate(
-                hostname: target.hostname,
-                port: target.port,
-                strictChecking: options.strictHostKeyChecking,
-                trustEvaluator: trustEvaluator
-            )
-            lastValidator = targetValidator
-
-            let targetAuthDelegate = LiveSSHUserAuthDelegate(
-                username: target.username,
-                resolveCredential: {
-                    try await Self.resolveAuthenticationCredential(identity: targetIdentity, credentialStore: credStore)
-                }
-            )
-
-            let targetConfig = SSHClientConfiguration(
-                userAuthDelegate: targetAuthDelegate,
-                serverAuthDelegate: targetValidator
-            )
-
-            let targetHandshakePromise = eventLoopGroup.next().makePromise(of: Void.self)
-            let targetHandshakeHandler = LiveSSHHandshakeHandler(promise: targetHandshakePromise)
-            defer {
-                targetHandshakeHandler.fail(TransportError.cancelled)
-            }
-
             let targetInboundRouter = InboundChildChannelRouter()
-            let defaultOrigin = try? SocketAddress(ipAddress: "127.0.0.1", port: 0)
-            let localOrigin = currentChannel.localAddress ?? defaultOrigin!
-            let targetDirectSettings = SSHChannelType.DirectTCPIP(
-                targetHost: target.hostname,
-                targetPort: Int(target.port),
-                originatorAddress: localOrigin
+            let targetTransportChannel = try await openTunneledChannel(
+                from: currentChannel,
+                to: target,
+                identity: targetIdentity,
+                options: options,
+                trustEvaluator: trustEvaluator,
+                eventLoopGroup: eventLoopGroup,
+                inboundRouter: targetInboundRouter,
+                label: "target",
+                openedChannels: &openedChannels,
+                lastValidator: &lastValidator
             )
-
-            let targetParentChannel = currentChannel
-            let targetTransportChannel = try await targetParentChannel.eventLoop.flatSubmit { [targetInboundRouter] in
-                do {
-                    let currentSSHHandler = try targetParentChannel.pipeline.syncOperations.handler(
-                        type: NIOSSHHandler.self
-                    )
-                    let childPromise = targetParentChannel.eventLoop.makePromise(of: Channel.self)
-                    currentSSHHandler.createChannel(childPromise, channelType: .directTCPIP(targetDirectSettings)) { childChannel, channelType in
-                        guard case .directTCPIP = channelType else {
-                            return childChannel.eventLoop.makeFailedFuture(TransportError.remoteFailure("Failed to open direct-tcpip channel for target"))
-                        }
-                        let codec = DataToBufferCodec()
-                        let nestedSSHHandler = NIOSSHHandler(
-                            role: .client(targetConfig),
-                            allocator: childChannel.allocator,
-                            inboundChildChannelInitializer: { [weak targetInboundRouter] child, type in
-                                guard let targetInboundRouter else { return child.close() }
-                                return targetInboundRouter.handle(childChannel: child, type: type)
-                            }
-                        )
-                        return addHandlersOnEventLoop(
-                            codec,
-                            nestedSSHHandler,
-                            targetHandshakeHandler,
-                            to: childChannel.pipeline
-                        )
-                    }
-                    return childPromise.futureResult
-                } catch {
-                    return targetParentChannel.eventLoop.makeFailedFuture(error)
-                }
-            }.get()
-            openedChannels.append(targetTransportChannel)
-
-            if Task.isCancelled { throw TransportError.cancelled }
-
-            targetTransportChannel.closeFuture.whenComplete { _ in
-                targetHandshakeHandler.fail(TransportError.remoteFailure("Target connection closed before handshake"))
-            }
-
-            try await withTaskCancellationHandler {
-                try await targetHandshakePromise.futureResult.get()
-            } onCancel: {
-                targetHandshakeHandler.fail(TransportError.cancelled)
-                _ = targetTransportChannel.close()
-            }
-
-            if let captured = targetValidator.capturedError {
-                throw captured
-            }
-
-            if let targetIdentity = targetIdentity,
-               let secretData = try? await credentialStore.load(reference: targetIdentity.keychainReference),
-               let secretString = String(data: secretData, encoding: .utf8),
-               !secretString.isEmpty {
-                redactionSecrets.append(secretString)
+            if let secret = await loadRedactionSecret(reference: targetIdentity?.keychainReference)
+            {
+                redactionSecrets.append(secret)
             }
 
             // Interactive session channel on target
-            let router = InboundEventRouter()
-            let (sessionChannel, sessionHandler) = try await targetTransportChannel.eventLoop.flatSubmit {
-                targetTransportChannel.pipeline.handler(type: NIOSSHHandler.self).flatMap { targetSSHHandler in
-                    let childPromise = targetTransportChannel.eventLoop.makePromise(of: Channel.self)
-                    let handlerPromise = targetTransportChannel.eventLoop.makePromise(of: LiveSSHChildChannelHandler.self)
-                    childPromise.futureResult.whenFailure { error in
-                        handlerPromise.fail(error)
-                    }
-                    targetSSHHandler.createChannel(childPromise, channelType: .session) { newChildChannel, channelType in
-                        guard channelType == .session else {
-                            handlerPromise.fail(TransportError.remoteFailure("Unexpected channel type: \(channelType)"))
-                            return newChildChannel.close()
-                        }
-                        let handler = LiveSSHChildChannelHandler(
-                            onData: { data in router.onData(data) },
-                            onClosed: { router.onClosed() },
-                            onError: { error in router.onError(error) }
-                        )
-                        handlerPromise.succeed(handler)
-                        return newChildChannel.pipeline.addHandler(handler)
-                    }
-                    return childPromise.futureResult.flatMap { child in
-                        handlerPromise.futureResult.map { handler in (child, handler) }
-                    }
-                }
-            }.get()
-
             let redactor = Redactor(secrets: redactionSecrets)
-            let connection = LiveSSHConnection(
-                childChannel: sessionChannel,
-                parentChannel: targetTransportChannel,
+            return try await openInteractiveSession(
+                on: targetTransportChannel,
                 hopChannels: openedChannels,
                 eventLoopGroup: eventLoopGroup,
                 ownsGroup: ownsGroup,
                 redactor: redactor,
-                inboundRouter: targetInboundRouter
+                inboundRouter: targetInboundRouter,
+                initialSize: initialSize,
+                createdConnection: &createdConnection
             )
-            createdConnection = connection
-            router.setConnection(connection)
-
-            let ptyRequest = SSHChannelRequestEvent.PseudoTerminalRequest(
-                wantReply: true,
-                term: "xterm-256color",
-                terminalCharacterWidth: initialSize.columns,
-                terminalRowHeight: initialSize.rows,
-                terminalPixelWidth: 0,
-                terminalPixelHeight: 0,
-                terminalModes: SSHTerminalModes([:])
-            )
-            let ptyPromise = sessionChannel.eventLoop.makePromise(of: Void.self)
-            sessionHandler.addPendingReplyPromise(ptyPromise)
-            try await sessionChannel.triggerUserOutboundEvent(ptyRequest).get()
-            try await withTaskCancellationHandler {
-                try await ptyPromise.futureResult.get()
-            } onCancel: {
-                _ = targetTransportChannel.close()
-            }
-
-            if Task.isCancelled { throw TransportError.cancelled }
-
-            let shellRequest = SSHChannelRequestEvent.ShellRequest(wantReply: true)
-            let shellPromise = sessionChannel.eventLoop.makePromise(of: Void.self)
-            sessionHandler.addPendingReplyPromise(shellPromise)
-            try await sessionChannel.triggerUserOutboundEvent(shellRequest).get()
-            try await withTaskCancellationHandler {
-                try await shellPromise.futureResult.get()
-            } onCancel: {
-                _ = targetTransportChannel.close()
-            }
-
-            connection.startSSHKeepalive(interval: keepaliveInterval, timeout: keepaliveTimeout)
-            return connection
         } catch {
             if let createdConnection {
                 await createdConnection.close()
@@ -1233,7 +1089,8 @@ public struct LiveSSHTransport: SSHTransport {
                 let privateKey = try Ed25519Parser.parse(from: data)
                 return .privateKey(privateKey)
             } catch {
-                throw TransportError.invalidPrivateKey(detail: "Failed to parse Ed25519 private key from credential")
+                throw TransportError.invalidPrivateKey(
+                    detail: "Failed to parse Ed25519 private key from credential")
             }
         case .agent:
             throw TransportError.unsupported
@@ -1282,20 +1139,23 @@ public struct LiveSSHTransport: SSHTransport {
             return .connectionRefused
         }
 
-        if description.contains("nodename nor servname") ||
-            description.contains("unknownhost") ||
-            description.contains("hostname could not be resolved") ||
-            description.contains("name resolution") ||
-            description.contains("eai_") ||
-            description.contains("no address associated") {
+        if description.contains("nodename nor servname") || description.contains("unknownhost")
+            || description.contains("hostname could not be resolved")
+            || description.contains("name resolution") || description.contains("eai_")
+            || description.contains("no address associated")
+        {
             return .dnsFailure("DNS resolution failed for hostname")
         }
 
-        if description.contains("unreachable") || description.contains("network is down") || description.contains("network unreachable") {
+        if description.contains("unreachable") || description.contains("network is down")
+            || description.contains("network unreachable")
+        {
             return .networkUnavailable
         }
 
-        if description.contains("authentication") || description.contains("auth failed") || description.contains("permission denied") {
+        if description.contains("authentication") || description.contains("auth failed")
+            || description.contains("permission denied")
+        {
             return .authenticationRequired
         }
 

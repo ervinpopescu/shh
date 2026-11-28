@@ -81,10 +81,6 @@ final class SOCKS5ServerHandler: ChannelInboundHandler, @unchecked Sendable {
         self.onChannelOpened = onChannelOpened
     }
 
-    func channelActive(context: ChannelHandlerContext) {
-        context.fireChannelActive()
-    }
-
     func channelInactive(context: ChannelHandlerContext) {
         _ = sshChannel?.close()
         context.fireChannelInactive()
@@ -129,6 +125,16 @@ final class SOCKS5ServerHandler: ChannelInboundHandler, @unchecked Sendable {
         _ = context.close()
     }
 
+    private func failAndClose(context: ChannelHandlerContext, replyBytes: [UInt8]? = nil) {
+        if let replyBytes {
+            var reply = context.channel.allocator.buffer(capacity: replyBytes.count)
+            reply.writeBytes(replyBytes)
+            context.writeAndFlush(wrapOutboundOut(reply), promise: nil)
+        }
+        state = .failed
+        _ = context.close()
+    }
+
     private func processBuffer(context: ChannelHandlerContext, buffer: inout ByteBuffer) throws {
         switch state {
         case .awaitingGreeting:
@@ -136,8 +142,7 @@ final class SOCKS5ServerHandler: ChannelInboundHandler, @unchecked Sendable {
 
             let ver = buffer.getInteger(at: buffer.readerIndex, as: UInt8.self) ?? 0
             guard ver == 0x05 else {
-                state = .failed
-                _ = context.close()
+                failAndClose(context: context)
                 return
             }
 
@@ -156,11 +161,7 @@ final class SOCKS5ServerHandler: ChannelInboundHandler, @unchecked Sendable {
                     try processBuffer(context: context, buffer: &buffer)
                 }
             } else {
-                var reply = context.channel.allocator.buffer(capacity: 2)
-                reply.writeBytes([0x05, 0xFF])
-                context.writeAndFlush(self.wrapOutboundOut(reply), promise: nil)
-                state = .failed
-                _ = context.close()
+                failAndClose(context: context, replyBytes: [0x05, 0xFF])
             }
 
         case .awaitingRequest:
@@ -171,17 +172,14 @@ final class SOCKS5ServerHandler: ChannelInboundHandler, @unchecked Sendable {
             let atyp = buffer.getInteger(at: buffer.readerIndex + 3, as: UInt8.self) ?? 0
 
             guard ver == 0x05 else {
-                state = .failed
-                _ = context.close()
+                failAndClose(context: context)
                 return
             }
 
             guard cmd == 0x01 else {
-                var reply = context.channel.allocator.buffer(capacity: 10)
-                reply.writeBytes([0x05, 0x07, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
-                context.writeAndFlush(self.wrapOutboundOut(reply), promise: nil)
-                state = .failed
-                _ = context.close()
+                failAndClose(
+                    context: context,
+                    replyBytes: [0x05, 0x07, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
                 return
             }
 
@@ -189,7 +187,7 @@ final class SOCKS5ServerHandler: ChannelInboundHandler, @unchecked Sendable {
             let targetPort: Int
 
             switch atyp {
-            case 0x01: // IPv4
+            case 0x01:  // IPv4
                 guard buffer.readableBytes >= 10 else { return }
                 buffer.moveReaderIndex(forwardBy: 4)
                 let b0 = buffer.readInteger(as: UInt8.self) ?? 0
@@ -200,26 +198,25 @@ final class SOCKS5ServerHandler: ChannelInboundHandler, @unchecked Sendable {
                 targetHost = "\(b0).\(b1).\(b2).\(b3)"
                 targetPort = Int(port)
 
-            case 0x03: // Domain name
+            case 0x03:  // Domain name
                 guard buffer.readableBytes >= 5 else { return }
-                let domainLen = Int(buffer.getInteger(at: buffer.readerIndex + 4, as: UInt8.self) ?? 0)
+                let domainLen = Int(
+                    buffer.getInteger(at: buffer.readerIndex + 4, as: UInt8.self) ?? 0)
                 guard buffer.readableBytes >= 4 + 1 + domainLen + 2 else { return }
                 buffer.moveReaderIndex(forwardBy: 5)
                 guard let domainBytes = buffer.readBytes(length: domainLen) else {
-                    state = .failed
-                    _ = context.close()
+                    failAndClose(context: context)
                     return
                 }
                 targetHost = String(decoding: domainBytes, as: UTF8.self)
                 let port = buffer.readInteger(as: UInt16.self) ?? 0
                 targetPort = Int(port)
 
-            case 0x04: // IPv6
+            case 0x04:  // IPv6
                 guard buffer.readableBytes >= 22 else { return }
                 buffer.moveReaderIndex(forwardBy: 4)
                 guard let ipv6Bytes = buffer.readBytes(length: 16) else {
-                    state = .failed
-                    _ = context.close()
+                    failAndClose(context: context)
                     return
                 }
                 targetHost = Self.formatIPv6(bytes: ipv6Bytes)
@@ -227,11 +224,9 @@ final class SOCKS5ServerHandler: ChannelInboundHandler, @unchecked Sendable {
                 targetPort = Int(port)
 
             default:
-                var reply = context.channel.allocator.buffer(capacity: 10)
-                reply.writeBytes([0x05, 0x08, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
-                context.writeAndFlush(self.wrapOutboundOut(reply), promise: nil)
-                state = .failed
-                _ = context.close()
+                failAndClose(
+                    context: context,
+                    replyBytes: [0x05, 0x08, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
                 return
             }
 
@@ -252,7 +247,8 @@ final class SOCKS5ServerHandler: ChannelInboundHandler, @unchecked Sendable {
                     )
                     openedSSHChannel = sshChannel
 
-                    let sshBridge = SOCKS5BridgeSSHHandler(clientChannel: clientChannel, counter: counter)
+                    let sshBridge = SOCKS5BridgeSSHHandler(
+                        clientChannel: clientChannel, counter: counter)
                     _ = try await sshChannel.pipeline.addHandler(sshBridge).get()
 
                     guard let handler = self else {
@@ -264,7 +260,9 @@ final class SOCKS5ServerHandler: ChannelInboundHandler, @unchecked Sendable {
                         handler.state = .bridged
 
                         var reply = clientChannel.allocator.buffer(capacity: 10)
-                        reply.writeBytes([0x05, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+                        reply.writeBytes([
+                            0x05, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                        ])
                         clientChannel.writeAndFlush(reply, promise: nil)
 
                         if let pending = handler.cumulationBuffer, pending.readableBytes > 0 {
@@ -279,7 +277,9 @@ final class SOCKS5ServerHandler: ChannelInboundHandler, @unchecked Sendable {
                     if let handler = self {
                         _ = try? await clientChannel.eventLoop.submit { [handler] in
                             var reply = clientChannel.allocator.buffer(capacity: 10)
-                            reply.writeBytes([0x05, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+                            reply.writeBytes([
+                                0x05, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+                            ])
                             clientChannel.writeAndFlush(reply, promise: nil)
                             _ = clientChannel.close()
                             handler.state = .failed

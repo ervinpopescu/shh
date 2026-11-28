@@ -7,92 +7,78 @@ import NIOCore
 import NIOPosix
 
 final class LiveSSHTransportErrorMappingTests: XCTestCase {
+    private func assertMapped(
+        _ error: Error,
+        to expected: TransportError,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        XCTAssertEqual(LiveSSHTransport.mapError(error), expected, file: file, line: line)
+    }
+
+    private func connectExpectingError(
+        host: String,
+        port: Int,
+        expected: TransportError,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+        defer { try? group.syncShutdownGracefully() }
+
+        do {
+            _ = try ClientBootstrap(group: group).connect(host: host, port: port).wait()
+            XCTFail("Expected connection to fail", file: file, line: line)
+        } catch {
+            XCTAssertTrue(error is NIOConnectionError, file: file, line: line)
+            assertMapped(error, to: expected, file: file, line: line)
+        }
+    }
+
     func testTypedNIOSocketErrorsMapToTransportErrors() {
-        XCTAssertEqual(
-            LiveSSHTransport.mapError(IOError(errnoCode: POSIXErrorCode.ECONNREFUSED.rawValue, reason: "connect failed")),
-            .connectionRefused
+        assertMapped(
+            IOError(errnoCode: POSIXErrorCode.ECONNREFUSED.rawValue, reason: "connect failed"),
+            to: .connectionRefused
         )
-        XCTAssertEqual(
-            LiveSSHTransport.mapError(IOError(errnoCode: POSIXErrorCode.ETIMEDOUT.rawValue, reason: "connect timed out")),
-            .timeout
+        assertMapped(
+            IOError(errnoCode: POSIXErrorCode.ETIMEDOUT.rawValue, reason: "connect timed out"),
+            to: .timeout
         )
-        XCTAssertEqual(
-            LiveSSHTransport.mapError(IOError(errnoCode: POSIXErrorCode.ENETUNREACH.rawValue, reason: "network unavailable")),
-            .networkUnavailable
+        assertMapped(
+            IOError(errnoCode: POSIXErrorCode.ENETUNREACH.rawValue, reason: "network unavailable"),
+            to: .networkUnavailable
         )
-        XCTAssertEqual(
-            LiveSSHTransport.mapError(IOError(errnoCode: POSIXErrorCode.EHOSTUNREACH.rawValue, reason: "host unreachable")),
-            .networkUnavailable
+        assertMapped(
+            IOError(errnoCode: POSIXErrorCode.EHOSTUNREACH.rawValue, reason: "host unreachable"),
+            to: .networkUnavailable
         )
-        XCTAssertEqual(
-            LiveSSHTransport.mapError(IOError(errnoCode: POSIXErrorCode.ENETDOWN.rawValue, reason: "network down")),
-            .networkUnavailable
+        assertMapped(
+            IOError(errnoCode: POSIXErrorCode.ENETDOWN.rawValue, reason: "network down"),
+            to: .networkUnavailable
         )
     }
 
     func testDirectTransportErrorsAndCancellationMapDirectly() {
-        XCTAssertEqual(
-            LiveSSHTransport.mapError(TransportError.authenticationRequired),
-            .authenticationRequired
-        )
-        XCTAssertEqual(
-            LiveSSHTransport.mapError(TransportError.connectionRefused),
-            .connectionRefused
-        )
-        XCTAssertEqual(
-            LiveSSHTransport.mapError(TransportError.timeout),
-            .timeout
-        )
-        XCTAssertEqual(
-            LiveSSHTransport.mapError(TransportError.networkUnavailable),
-            .networkUnavailable
-        )
-        XCTAssertEqual(
-            LiveSSHTransport.mapError(TransportError.dnsFailure("unresolvable")),
-            .dnsFailure("unresolvable")
-        )
-        XCTAssertEqual(
-            LiveSSHTransport.mapError(CancellationError()),
-            .cancelled
-        )
+        assertMapped(TransportError.authenticationRequired, to: .authenticationRequired)
+        assertMapped(TransportError.connectionRefused, to: .connectionRefused)
+        assertMapped(TransportError.timeout, to: .timeout)
+        assertMapped(TransportError.networkUnavailable, to: .networkUnavailable)
+        assertMapped(TransportError.dnsFailure("unresolvable"), to: .dnsFailure("unresolvable"))
+        assertMapped(CancellationError(), to: .cancelled)
     }
 
     func testChannelErrorMapping() {
-        XCTAssertEqual(
-            LiveSSHTransport.mapError(ChannelError.connectTimeout(.seconds(5))),
-            .timeout
-        )
-        XCTAssertEqual(
-            LiveSSHTransport.mapError(ChannelError.alreadyClosed),
-            .remoteFailure("SSH connection failed.")
-        )
+        assertMapped(ChannelError.connectTimeout(.seconds(5)), to: .timeout)
+        assertMapped(ChannelError.alreadyClosed, to: .remoteFailure("SSH connection failed."))
     }
 
     func testPOSIXSocketErrorsMapToTransportErrors() {
-        XCTAssertEqual(
-            LiveSSHTransport.mapError(POSIXError(.ECONNREFUSED)),
-            .connectionRefused
-        )
-        XCTAssertEqual(
-            LiveSSHTransport.mapError(POSIXError(.ETIMEDOUT)),
-            .timeout
-        )
-        XCTAssertEqual(
-            LiveSSHTransport.mapError(POSIXError(.ENETUNREACH)),
-            .networkUnavailable
-        )
-        XCTAssertEqual(
-            LiveSSHTransport.mapError(POSIXError(.EHOSTUNREACH)),
-            .networkUnavailable
-        )
-        XCTAssertEqual(
-            LiveSSHTransport.mapError(POSIXError(.ENETDOWN)),
-            .networkUnavailable
-        )
-        XCTAssertEqual(
-            LiveSSHTransport.mapError(POSIXError(.EINVAL)),
-            .remoteFailure("SSH connection failed.")
-        )
+        assertMapped(POSIXError(.ECONNREFUSED), to: .connectionRefused)
+        assertMapped(POSIXError(.ETIMEDOUT), to: .timeout)
+        assertMapped(POSIXError(.ENETUNREACH), to: .networkUnavailable)
+        assertMapped(POSIXError(.EHOSTUNREACH), to: .networkUnavailable)
+        assertMapped(POSIXError(.ENETDOWN), to: .networkUnavailable)
+        assertMapped(POSIXError(.EINVAL), to: .remoteFailure("SSH connection failed."))
     }
 
     func testFallbackErrorDescriptionMatching() {
@@ -101,111 +87,54 @@ final class LiveSSHTransportErrorMappingTests: XCTestCase {
             var description: String { errorDescription ?? "" }
         }
 
-        XCTAssertEqual(
-            LiveSSHTransport.mapError(MockDescribedError(errorDescription: "operation timed out")),
-            .timeout
-        )
-        XCTAssertEqual(
-            LiveSSHTransport.mapError(MockDescribedError(errorDescription: "request timeout occurred")),
-            .timeout
-        )
-        XCTAssertEqual(
-            LiveSSHTransport.mapError(MockDescribedError(errorDescription: "connection refused by target")),
-            .connectionRefused
-        )
-        XCTAssertEqual(
-            LiveSSHTransport.mapError(MockDescribedError(errorDescription: "nodename nor servname provided, or not known")),
-            .dnsFailure("DNS resolution failed for hostname")
-        )
-        XCTAssertEqual(
-            LiveSSHTransport.mapError(MockDescribedError(errorDescription: "unknownhost error")),
-            .dnsFailure("DNS resolution failed for hostname")
-        )
-        XCTAssertEqual(
-            LiveSSHTransport.mapError(MockDescribedError(errorDescription: "hostname could not be resolved")),
-            .dnsFailure("DNS resolution failed for hostname")
-        )
-        XCTAssertEqual(
-            LiveSSHTransport.mapError(MockDescribedError(errorDescription: "name resolution failed")),
-            .dnsFailure("DNS resolution failed for hostname")
-        )
-        XCTAssertEqual(
-            LiveSSHTransport.mapError(MockDescribedError(errorDescription: "eai_again")),
-            .dnsFailure("DNS resolution failed for hostname")
-        )
-        XCTAssertEqual(
-            LiveSSHTransport.mapError(MockDescribedError(errorDescription: "no address associated with nodename")),
-            .dnsFailure("DNS resolution failed for hostname")
-        )
-        XCTAssertEqual(
-            LiveSSHTransport.mapError(MockDescribedError(errorDescription: "network is down")),
-            .networkUnavailable
-        )
-        XCTAssertEqual(
-            LiveSSHTransport.mapError(MockDescribedError(errorDescription: "network unreachable")),
-            .networkUnavailable
-        )
-        XCTAssertEqual(
-            LiveSSHTransport.mapError(MockDescribedError(errorDescription: "host unreachable")),
-            .networkUnavailable
-        )
-        XCTAssertEqual(
-            LiveSSHTransport.mapError(MockDescribedError(errorDescription: "permission denied (publickey)")),
-            .authenticationRequired
-        )
-        XCTAssertEqual(
-            LiveSSHTransport.mapError(MockDescribedError(errorDescription: "auth failed")),
-            .authenticationRequired
-        )
-        XCTAssertEqual(
-            LiveSSHTransport.mapError(MockDescribedError(errorDescription: "authentication rejected")),
-            .authenticationRequired
-        )
-        XCTAssertEqual(
-            LiveSSHTransport.mapError(MockDescribedError(errorDescription: "something completely generic")),
-            .remoteFailure("SSH connection failed.")
-        )
+        let cases: [(String, TransportError)] = [
+            ("operation timed out", .timeout),
+            ("request timeout occurred", .timeout),
+            ("connection refused by target", .connectionRefused),
+            (
+                "nodename nor servname provided, or not known",
+                .dnsFailure("DNS resolution failed for hostname")
+            ),
+            ("unknownhost error", .dnsFailure("DNS resolution failed for hostname")),
+            ("hostname could not be resolved", .dnsFailure("DNS resolution failed for hostname")),
+            ("name resolution failed", .dnsFailure("DNS resolution failed for hostname")),
+            ("eai_again", .dnsFailure("DNS resolution failed for hostname")),
+            (
+                "no address associated with nodename",
+                .dnsFailure("DNS resolution failed for hostname")
+            ),
+            ("network is down", .networkUnavailable),
+            ("network unreachable", .networkUnavailable),
+            ("host unreachable", .networkUnavailable),
+            ("permission denied (publickey)", .authenticationRequired),
+            ("auth failed", .authenticationRequired),
+            ("authentication rejected", .authenticationRequired),
+            ("something completely generic", .remoteFailure("SSH connection failed.")),
+        ]
+        for (description, expected) in cases {
+            assertMapped(MockDescribedError(errorDescription: description), to: expected)
+        }
     }
 
     func testConnectionFailureMappingDoesNotExposeRawErrorDetails() {
-        let mapped = LiveSSHTransport.mapError(
-            IOError(errnoCode: POSIXErrorCode.EIO.rawValue, reason: "secret-password should not be surfaced")
+        assertMapped(
+            IOError(
+                errnoCode: POSIXErrorCode.EIO.rawValue,
+                reason: "secret-password should not be surfaced"),
+            to: .remoteFailure("SSH connection failed.")
         )
-
-        XCTAssertEqual(mapped, .remoteFailure("SSH connection failed."))
     }
 
     func testNIOConnectionErrorSingleStackIPv4DoesNotMaskConnectionRefusedAsDNSFailure() {
-        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
-        defer { try? group.syncShutdownGracefully() }
-
-        let bootstrap = ClientBootstrap(group: group)
-
-        do {
-            _ = try bootstrap.connect(host: "127.0.0.1", port: 1).wait()
-            XCTFail("Expected connection to fail")
-        } catch {
-            XCTAssertTrue(error is NIOConnectionError)
-            XCTAssertEqual(LiveSSHTransport.mapError(error), .connectionRefused)
-        }
+        connectExpectingError(host: "127.0.0.1", port: 1, expected: .connectionRefused)
     }
 
     func testNIOConnectionErrorPureDNSFailureMapsToDNSFailure() {
-        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
-        defer { try? group.syncShutdownGracefully() }
-
-        let bootstrap = ClientBootstrap(group: group)
-
-        do {
-            _ = try bootstrap.connect(host: "nonexistent.test.invalid", port: 22).wait()
-            XCTFail("Expected connection to fail")
-        } catch {
-            XCTAssertTrue(error is NIOConnectionError)
-            XCTAssertEqual(
-                LiveSSHTransport.mapError(error),
-                .dnsFailure("DNS resolution failed for hostname")
-            )
-        }
+        connectExpectingError(
+            host: "nonexistent.test.invalid",
+            port: 22,
+            expected: .dnsFailure("DNS resolution failed for hostname")
+        )
     }
 
     func testMissingCredentialThrowsMissingCredentialError() async throws {

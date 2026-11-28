@@ -26,19 +26,30 @@ final class LiveSSHChildChannelHandler: ChannelDuplexHandler, @unchecked Sendabl
     }
 
     deinit {
+        drainPendingPromises(failingWith: TransportError.cancelled)
+    }
+
+    func addPendingReplyPromise(_ promise: EventLoopPromise<Void>) {
+        lock.withLock {
+            pendingSuccessPromises.append(promise)
+        }
+    }
+
+    private func popPendingPromise() -> EventLoopPromise<Void>? {
+        lock.withLock {
+            guard !pendingSuccessPromises.isEmpty else { return nil }
+            return pendingSuccessPromises.removeFirst()
+        }
+    }
+
+    private func drainPendingPromises(failingWith error: Error) {
         let promises: [EventLoopPromise<Void>] = lock.withLock {
             let list = pendingSuccessPromises
             pendingSuccessPromises.removeAll()
             return list
         }
         for promise in promises {
-            promise.fail(TransportError.cancelled)
-        }
-    }
-
-    func addPendingReplyPromise(_ promise: EventLoopPromise<Void>) {
-        lock.withLock {
-            pendingSuccessPromises.append(promise)
+            promise.fail(error)
         }
     }
 
@@ -53,44 +64,22 @@ final class LiveSSHChildChannelHandler: ChannelDuplexHandler, @unchecked Sendabl
     func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
         switch event {
         case is ChannelSuccessEvent:
-            let promise: EventLoopPromise<Void>? = lock.withLock {
-                guard !pendingSuccessPromises.isEmpty else { return nil }
-                return pendingSuccessPromises.removeFirst()
-            }
-            promise?.succeed(())
+            popPendingPromise()?.succeed(())
         case is ChannelFailureEvent:
-            let promise: EventLoopPromise<Void>? = lock.withLock {
-                guard !pendingSuccessPromises.isEmpty else { return nil }
-                return pendingSuccessPromises.removeFirst()
-            }
-            promise?.fail(TransportError.remoteFailure("SSH channel request failed"))
+            popPendingPromise()?.fail(TransportError.remoteFailure("SSH channel request failed"))
         default:
             context.fireUserInboundEventTriggered(event)
         }
     }
 
     func channelInactive(context: ChannelHandlerContext) {
-        let promises: [EventLoopPromise<Void>] = lock.withLock {
-            let list = pendingSuccessPromises
-            pendingSuccessPromises.removeAll()
-            return list
-        }
-        for promise in promises {
-            promise.fail(TransportError.remoteFailure("SSH child channel closed"))
-        }
+        drainPendingPromises(failingWith: TransportError.remoteFailure("SSH child channel closed"))
         onClosed()
         context.fireChannelInactive()
     }
 
     func errorCaught(context: ChannelHandlerContext, error: Error) {
-        let promises: [EventLoopPromise<Void>] = lock.withLock {
-            let list = pendingSuccessPromises
-            pendingSuccessPromises.removeAll()
-            return list
-        }
-        for promise in promises {
-            promise.fail(error)
-        }
+        drainPendingPromises(failingWith: error)
         onError(error)
         context.close(promise: nil)
     }

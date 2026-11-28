@@ -1,10 +1,11 @@
-@preconcurrency import NIOSSH
-import Foundation
-import Crypto
 import Citadel
+import Crypto
+import Foundation
 import NIOCore
 import NIOPosix
+@preconcurrency import NIOSSH
 import ShhCore
+
 @testable import ShhSSH
 
 private final class UncheckedSendableBox<Value>: @unchecked Sendable {
@@ -30,7 +31,9 @@ extension NIOSSHPublicKey {
 }
 
 final class TestServerAuthDelegate: NIOSSHServerUserAuthenticationDelegate, @unchecked Sendable {
-    var supportedAuthenticationMethods: NIOSSHAvailableUserAuthenticationMethods = [.password, .publicKey]
+    var supportedAuthenticationMethods: NIOSSHAvailableUserAuthenticationMethods = [
+        .password, .publicKey,
+    ]
     var expectedPassword = "testpassword"
     var expectedUsername = "testuser"
     var expectedClientPublicKey: NIOSSHPublicKey?
@@ -112,57 +115,13 @@ struct SSHCommandTestResponse: Sendable {
     }
 }
 
-final class TestServerSessionChannelHandler: ChannelDuplexHandler, @unchecked Sendable {
-    typealias InboundIn = SSHChannelData
-    typealias InboundOut = SSHChannelData
-    typealias OutboundIn = SSHChannelData
-    typealias OutboundOut = SSHChannelData
-
+final class TestServerSessionChannelHandler: @unchecked Sendable {
     var onPTY: (@Sendable (Int, Int) -> Void)?
     var onShell: (@Sendable () -> Void)?
     var onResize: (@Sendable (Int, Int) -> Void)?
     var onData: (@Sendable (Data) -> Void)?
     var suppressPTYReply = false
     var suppressShellReply = false
-
-    func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
-        switch event {
-        case let pty as SSHChannelRequestEvent.PseudoTerminalRequest:
-            onPTY?(pty.terminalCharacterWidth, pty.terminalRowHeight)
-            if pty.wantReply && !suppressPTYReply {
-                context.channel.triggerUserOutboundEvent(ChannelSuccessEvent(), promise: nil)
-            }
-        case let shell as SSHChannelRequestEvent.ShellRequest:
-            onShell?()
-            if shell.wantReply && !suppressShellReply {
-                context.channel.triggerUserOutboundEvent(ChannelSuccessEvent(), promise: nil)
-            }
-            var buffer = context.channel.allocator.buffer(capacity: 32)
-            buffer.writeString("Welcome to test shell\r\n$ ")
-            let banner = SSHChannelData(type: .channel, data: .byteBuffer(buffer))
-            context.channel.writeAndFlush(banner, promise: nil)
-        case let resize as SSHChannelRequestEvent.WindowChangeRequest:
-            onResize?(resize.terminalCharacterWidth, resize.terminalRowHeight)
-            var buffer = context.channel.allocator.buffer(capacity: 32)
-            buffer.writeString("[resize:\(resize.terminalCharacterWidth)x\(resize.terminalRowHeight)]")
-            let resizeEcho = SSHChannelData(type: .channel, data: .byteBuffer(buffer))
-            context.channel.writeAndFlush(resizeEcho, promise: nil)
-        default:
-            context.fireUserInboundEventTriggered(event)
-        }
-    }
-
-    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
-        let channelData = self.unwrapInboundIn(data)
-        guard case .byteBuffer(var buffer) = channelData.data else { return }
-        let bytes = buffer.readBytes(length: buffer.readableBytes) ?? []
-        onData?(Data(bytes))
-
-        var echoBuffer = context.channel.allocator.buffer(capacity: bytes.count)
-        echoBuffer.writeBytes(bytes)
-        let echo = SSHChannelData(type: .channel, data: .byteBuffer(echoBuffer))
-        context.channel.writeAndFlush(echo, promise: nil)
-    }
 }
 
 final class TestServerChildHandler: ChannelDuplexHandler, @unchecked Sendable {
@@ -203,7 +162,8 @@ final class TestServerChildHandler: ChannelDuplexHandler, @unchecked Sendable {
         case let resize as SSHChannelRequestEvent.WindowChangeRequest:
             server.sessionHandler.onResize?(resize.terminalCharacterWidth, resize.terminalRowHeight)
             var buffer = context.channel.allocator.buffer(capacity: 32)
-            buffer.writeString("[resize:\(resize.terminalCharacterWidth)x\(resize.terminalRowHeight)]")
+            buffer.writeString(
+                "[resize:\(resize.terminalCharacterWidth)x\(resize.terminalRowHeight)]")
             let resizeEcho = SSHChannelData(type: .channel, data: .byteBuffer(buffer))
             context.channel.writeAndFlush(resizeEcho, promise: nil)
 
@@ -265,22 +225,29 @@ final class TestServerGlobalRequestDelegate: GlobalRequestDelegate, @unchecked S
         case .listen(let host, let port):
             let handlerBox = UncheckedSendableBox(handler)
             let bootstrap = ServerBootstrap(group: group)
-                .serverChannelOption(ChannelOptions.socket(SocketOptionLevel(SOL_SOCKET), SO_REUSEADDR), value: 1)
+                .serverChannelOption(
+                    ChannelOptions.socket(SocketOptionLevel(SOL_SOCKET), SO_REUSEADDR), value: 1
+                )
                 .childChannelOption(ChannelOptions.allowRemoteHalfClosure, value: true)
                 .childChannelInitializer { inboundSocketChannel in
                     let childPromise = inboundSocketChannel.eventLoop.makePromise(of: Channel.self)
-                    let boundPort = port == 0 ? (inboundSocketChannel.localAddress?.port ?? 0) : port
+                    let boundPort =
+                        port == 0 ? (inboundSocketChannel.localAddress?.port ?? 0) : port
                     let forwarded = SSHChannelType.ForwardedTCPIP(
                         listeningHost: host,
                         listeningPort: boundPort,
                         originatorAddress: inboundSocketChannel.remoteAddress!
                     )
-                    handlerBox.value.createChannel(childPromise, channelType: .forwardedTCPIP(forwarded)) { sshChildChannel, _ in
-                        _ = sshChildChannel.setOption(ChannelOptions.allowRemoteHalfClosure, value: true)
+                    handlerBox.value.createChannel(
+                        childPromise, channelType: .forwardedTCPIP(forwarded)
+                    ) { sshChildChannel, _ in
+                        _ = sshChildChannel.setOption(
+                            ChannelOptions.allowRemoteHalfClosure, value: true)
                         let (ours, theirs) = GlueHandler.matchedPair()
-                        return sshChildChannel.pipeline.addHandlers([DataToBufferCodec(), theirs]).flatMap {
-                            inboundSocketChannel.pipeline.addHandler(ours)
-                        }
+                        return sshChildChannel.pipeline.addHandlers([DataToBufferCodec(), theirs])
+                            .flatMap {
+                                inboundSocketChannel.pipeline.addHandler(ours)
+                            }
                     }
                     return childPromise.futureResult.map { _ in () }
                 }
@@ -292,7 +259,8 @@ final class TestServerGlobalRequestDelegate: GlobalRequestDelegate, @unchecked S
                     self.lock.withLock {
                         self.listeners[boundPort] = boundChannel
                     }
-                    promise.succeed(GlobalRequest.TCPForwardingResponse(boundPort: port == 0 ? boundPort : nil))
+                    promise.succeed(
+                        GlobalRequest.TCPForwardingResponse(boundPort: port == 0 ? boundPort : nil))
                 case .failure(let error):
                     promise.fail(error)
                 }
@@ -351,28 +319,28 @@ final class SSHTestServer: @unchecked Sendable {
             label: "worker-idle",
             agentState: .idle,
             currentCommand: nil,
-            lastActivity: Date(timeIntervalSince1970: 1700000000)
+            lastActivity: Date(timeIntervalSince1970: 1_700_000_000)
         )
         let paneWorking = HerdrPane(
             id: "pane-working",
             label: "builder",
             agentState: .working,
             currentCommand: "swift build",
-            lastActivity: Date(timeIntervalSince1970: 1700000100)
+            lastActivity: Date(timeIntervalSince1970: 1_700_000_100)
         )
         let paneBlocked = HerdrPane(
             id: "pane-blocked",
             label: "deployer",
             agentState: .blocked(reason: "Awaiting approval for deployment"),
             currentCommand: "deploy",
-            lastActivity: Date(timeIntervalSince1970: 1700000200)
+            lastActivity: Date(timeIntervalSince1970: 1_700_000_200)
         )
         let paneCompleted = HerdrPane(
             id: "pane-completed",
             label: "tester",
             agentState: .completed(summary: "Integration tests passed"),
             currentCommand: "swift test",
-            lastActivity: Date(timeIntervalSince1970: 1700000300)
+            lastActivity: Date(timeIntervalSince1970: 1_700_000_300)
         )
         let workspace = HerdrWorkspace(
             id: "ws-test",
@@ -388,7 +356,7 @@ final class SSHTestServer: @unchecked Sendable {
             "pane-idle": "Agent idle. Waiting for task.\n$ \n",
             "pane-working": "Running build pipeline...\nCompiling Sources/ShhCore/Herdr.swift\n",
             "pane-blocked": "Deploy target: production.\nApproval required to proceed: [y/N] ",
-            "pane-completed": "All 42 integration tests passed in 1.84s.\n"
+            "pane-completed": "All 42 integration tests passed in 1.84s.\n",
         ]
     }
 
@@ -399,7 +367,9 @@ final class SSHTestServer: @unchecked Sendable {
         }
     }
 
-    func transitionHerdrPane(paneID: String, to state: HerdrAgentState, currentCommand: String? = nil) {
+    func transitionHerdrPane(
+        paneID: String, to state: HerdrAgentState, currentCommand: String? = nil
+    ) {
         lock.withLock {
             for wIndex in 0..<herdrWorkspaces.count {
                 for pIndex in 0..<herdrWorkspaces[wIndex].panes.count {
@@ -429,7 +399,8 @@ final class SSHTestServer: @unchecked Sendable {
         _ = hostPublicKey.write(to: &buffer)
         let bytes = buffer.readBytes(length: buffer.readableBytes) ?? []
         let digest = SHA256.hash(data: bytes)
-        let base64 = Data(digest).base64EncodedString().trimmingCharacters(in: CharacterSet(charactersIn: "="))
+        let base64 = Data(digest).base64EncodedString().trimmingCharacters(
+            in: CharacterSet(charactersIn: "="))
         return "SHA256:\(base64)"
     }
 
@@ -448,28 +419,35 @@ final class SSHTestServer: @unchecked Sendable {
         )
 
         let bootstrap = ServerBootstrap(group: group)
-            .serverChannelOption(ChannelOptions.socket(SocketOptionLevel(SOL_SOCKET), SO_REUSEADDR), value: 1)
-            .childChannelOption(ChannelOptions.socket(SocketOptionLevel(IPPROTO_TCP), TCP_NODELAY), value: 1)
+            .serverChannelOption(
+                ChannelOptions.socket(SocketOptionLevel(SOL_SOCKET), SO_REUSEADDR), value: 1
+            )
+            .childChannelOption(
+                ChannelOptions.socket(SocketOptionLevel(IPPROTO_TCP), TCP_NODELAY), value: 1
+            )
             .childChannelInitializer { [weak self] channel in
                 self?.lock.withLock { self?.childChannels.append(channel) }
-                let sshHandlerBox = UncheckedSendableBox(NIOSSHHandler(
-                    role: .server(serverConfig),
-                    allocator: channel.allocator,
-                    inboundChildChannelInitializer: { [weak self] childChannel, channelType in
-                        guard let self = self else { return childChannel.close() }
-                        switch channelType {
-                        case .session:
-                            self.lock.withLock { self.childChannels.append(childChannel) }
-                            _ = childChannel.setOption(ChannelOptions.allowRemoteHalfClosure, value: true)
-                            let handler = TestServerChildHandler(server: self)
-                            return childChannel.pipeline.addHandler(handler)
-                        case .directTCPIP(let direct):
-                            return self.handleDirectTCPIP(childChannel: childChannel, settings: direct)
-                        default:
-                            return childChannel.close()
+                let sshHandlerBox = UncheckedSendableBox(
+                    NIOSSHHandler(
+                        role: .server(serverConfig),
+                        allocator: channel.allocator,
+                        inboundChildChannelInitializer: { [weak self] childChannel, channelType in
+                            guard let self = self else { return childChannel.close() }
+                            switch channelType {
+                            case .session:
+                                self.lock.withLock { self.childChannels.append(childChannel) }
+                                _ = childChannel.setOption(
+                                    ChannelOptions.allowRemoteHalfClosure, value: true)
+                                let handler = TestServerChildHandler(server: self)
+                                return childChannel.pipeline.addHandler(handler)
+                            case .directTCPIP(let direct):
+                                return self.handleDirectTCPIP(
+                                    childChannel: childChannel, settings: direct)
+                            default:
+                                return childChannel.close()
+                            }
                         }
-                    }
-                ))
+                    ))
                 do {
                     try channel.pipeline.syncOperations.addHandler(sshHandlerBox.value)
                     return channel.eventLoop.makeSucceededFuture(())
@@ -484,7 +462,9 @@ final class SSHTestServer: @unchecked Sendable {
         return self.port
     }
 
-    private func handleDirectTCPIP(childChannel: Channel, settings: SSHChannelType.DirectTCPIP) -> EventLoopFuture<Void> {
+    private func handleDirectTCPIP(childChannel: Channel, settings: SSHChannelType.DirectTCPIP)
+        -> EventLoopFuture<Void>
+    {
         self.lock.withLock { self.childChannels.append(childChannel) }
         _ = childChannel.setOption(ChannelOptions.allowRemoteHalfClosure, value: true)
 
@@ -539,7 +519,8 @@ final class SSHTestServer: @unchecked Sendable {
 
         let effectiveDelay = response.delay ?? self.execDelay
         if let delay = effectiveDelay, delay > 0 {
-            _ = channel.eventLoop.scheduleTask(in: .milliseconds(Int64(delay * 1000))) { [weak self] in
+            _ = channel.eventLoop.scheduleTask(in: .milliseconds(Int64(delay * 1000))) {
+                [weak self] in
                 guard channel.isActive else { return }
                 self?.sendExecResponse(response, on: channel)
             }
@@ -548,28 +529,34 @@ final class SSHTestServer: @unchecked Sendable {
         }
     }
 
-    func sendExecResponse(_ response: SSHCommandTestResponse, on channel: Channel) {
-        if !response.stdout.isEmpty {
-            let chunkSize = 16384
-            let utf8 = Array(response.stdout.utf8)
-            for start in stride(from: 0, to: utf8.count, by: chunkSize) {
-                let end = min(start + chunkSize, utf8.count)
-                var buffer = channel.allocator.buffer(capacity: end - start)
-                buffer.writeBytes(utf8[start..<end])
-                channel.write(SSHChannelData(type: .channel, data: .byteBuffer(buffer)), promise: nil)
-            }
+    private func writeChunked(
+        _ text: String,
+        type: SSHChannelData.DataType,
+        on channel: Channel
+    ) {
+        guard !text.isEmpty else { return }
+        let chunkSize = 16384
+        let utf8 = Array(text.utf8)
+        for start in stride(from: 0, to: utf8.count, by: chunkSize) {
+            let end = min(start + chunkSize, utf8.count)
+            var buffer = channel.allocator.buffer(capacity: end - start)
+            buffer.writeBytes(utf8[start..<end])
+            channel.write(SSHChannelData(type: type, data: .byteBuffer(buffer)), promise: nil)
         }
+    }
 
-        if !response.stderr.isEmpty {
-            let chunkSize = 16384
-            let utf8 = Array(response.stderr.utf8)
-            for start in stride(from: 0, to: utf8.count, by: chunkSize) {
-                let end = min(start + chunkSize, utf8.count)
-                var buffer = channel.allocator.buffer(capacity: end - start)
-                buffer.writeBytes(utf8[start..<end])
-                channel.write(SSHChannelData(type: .stdErr, data: .byteBuffer(buffer)), promise: nil)
-            }
-        }
+    private func jsonResponse<T: Encodable>(_ value: T) -> SSHCommandTestResponse {
+        let data = (try? JSONEncoder().encode(value)) ?? Data()
+        return SSHCommandTestResponse(
+            exitCode: 0,
+            stdout: String(decoding: data, as: UTF8.self) + "\n",
+            stderr: ""
+        )
+    }
+
+    func sendExecResponse(_ response: SSHCommandTestResponse, on channel: Channel) {
+        writeChunked(response.stdout, type: .channel, on: channel)
+        writeChunked(response.stderr, type: .stdErr, on: channel)
 
         channel.flush()
 
@@ -710,16 +697,19 @@ final class SSHTestServer: @unchecked Sendable {
         }
 
         if self.execMode == .loginPathOnly,
-           trimmed == TmuxExecutableDiscovery.loginPathCommand {
+            trimmed == TmuxExecutableDiscovery.loginPathCommand
+        {
             return SSHCommandTestResponse(
                 exitCode: 0,
-                stdout: "\(TmuxExecutableDiscovery.beginSentinel)\n/home/testuser/.local/bin/tmux\n\(TmuxExecutableDiscovery.endSentinel)\n",
+                stdout:
+                    "\(TmuxExecutableDiscovery.beginSentinel)\n/home/testuser/.local/bin/tmux\n\(TmuxExecutableDiscovery.endSentinel)\n",
                 stderr: ""
             )
         }
 
         if self.execMode == .loginPathOnly,
-           trimmed == TmuxCommand.probe(executable: "/home/testuser/.local/bin/tmux") {
+            trimmed == TmuxCommand.probe(executable: "/home/testuser/.local/bin/tmux")
+        {
             return SSHCommandTestResponse(
                 exitCode: 0,
                 stdout: "tmux 3.4\n",
@@ -727,14 +717,15 @@ final class SSHTestServer: @unchecked Sendable {
             )
         }
 
-        if trimmed == HerdrCommand.probe || trimmed == "herdr --version" || trimmed == "herdr -v" || trimmed == "herdr version" {
+        if trimmed == HerdrCommand.probe || trimmed == "herdr --version" || trimmed == "herdr -v"
+            || trimmed == "herdr version"
+        {
             return SSHCommandTestResponse(exitCode: 0, stdout: "herdr 0.1.0\n", stderr: "")
         }
 
         if trimmed.contains("herdr workspace list") || trimmed.contains("herdr status") {
             let workspaces = lock.withLock { self.herdrWorkspaces }
-            let data = (try? JSONEncoder().encode(workspaces)) ?? Data()
-            return SSHCommandTestResponse(exitCode: 0, stdout: String(data: data, encoding: .utf8)! + "\n", stderr: "")
+            return jsonResponse(workspaces)
         }
 
         if trimmed.contains("herdr workspace create") {
@@ -742,14 +733,15 @@ final class SSHTestServer: @unchecked Sendable {
             let label: String
             if let labelRange = trimmed.range(of: "--label ") {
                 let rest = trimmed[labelRange.upperBound...].trimmingCharacters(in: .whitespaces)
-                label = rest.components(separatedBy: .whitespaces).first?.replacingOccurrences(of: "'", with: "") ?? "new-workspace"
+                label =
+                    rest.components(separatedBy: .whitespaces).first?.replacingOccurrences(
+                        of: "'", with: "") ?? "new-workspace"
             } else {
                 label = "new-workspace"
             }
             let newWS = HerdrWorkspace(id: newID, label: label, cwd: "/tmp/\(label)", panes: [])
             lock.withLock { self.herdrWorkspaces.append(newWS) }
-            let data = (try? JSONEncoder().encode(newWS)) ?? Data()
-            return SSHCommandTestResponse(exitCode: 0, stdout: String(data: data, encoding: .utf8)! + "\n", stderr: "")
+            return jsonResponse(newWS)
         }
 
         if trimmed.contains("herdr tab create") {
@@ -758,7 +750,9 @@ final class SSHTestServer: @unchecked Sendable {
 
         if trimmed.contains("herdr pane split") {
             let newPaneID = "pane-\(UUID().uuidString.prefix(6).lowercased())"
-            let newPane = HerdrPane(id: newPaneID, label: "split-pane", agentState: .idle, currentCommand: nil, lastActivity: Date())
+            let newPane = HerdrPane(
+                id: newPaneID, label: "split-pane", agentState: .idle, currentCommand: nil,
+                lastActivity: Date())
             lock.withLock {
                 if !self.herdrWorkspaces.isEmpty {
                     self.herdrWorkspaces[0] = HerdrWorkspace(
@@ -769,14 +763,12 @@ final class SSHTestServer: @unchecked Sendable {
                     )
                 }
             }
-            let data = (try? JSONEncoder().encode(newPane)) ?? Data()
-            return SSHCommandTestResponse(exitCode: 0, stdout: String(data: data, encoding: .utf8)! + "\n", stderr: "")
+            return jsonResponse(newPane)
         }
 
         if trimmed.contains("herdr pane list") {
             let allPanes = lock.withLock { self.herdrWorkspaces.flatMap(\.panes) }
-            let data = (try? JSONEncoder().encode(allPanes)) ?? Data()
-            return SSHCommandTestResponse(exitCode: 0, stdout: String(data: data, encoding: .utf8)! + "\n", stderr: "")
+            return jsonResponse(allPanes)
         }
 
         if trimmed.contains("herdr pane read") {
@@ -797,25 +789,34 @@ final class SSHTestServer: @unchecked Sendable {
         }
 
         if trimmed.contains("herdr wait agent-status") {
-            let targetPane = ["pane-idle", "pane-working", "pane-blocked", "pane-completed"].first(where: { trimmed.contains($0) }) ?? "pane-working"
+            let targetPane =
+                ["pane-idle", "pane-working", "pane-blocked", "pane-completed"].first(where: {
+                    trimmed.contains($0)
+                }) ?? "pane-working"
             if trimmed.contains("done") || trimmed.contains("completed") {
-                transitionHerdrPane(paneID: targetPane, to: .completed(summary: "Finished execution successfully"))
-                let state = HerdrAgentState.completed(summary: "Finished execution successfully")
-                let data = (try? JSONEncoder().encode(state)) ?? Data()
-                return SSHCommandTestResponse(exitCode: 0, stdout: String(data: data, encoding: .utf8)! + "\n", stderr: "")
+                transitionHerdrPane(
+                    paneID: targetPane, to: .completed(summary: "Finished execution successfully"))
+                return jsonResponse(
+                    HerdrAgentState.completed(summary: "Finished execution successfully"))
             } else {
-                let pane = lock.withLock { self.herdrWorkspaces.flatMap(\.panes).first(where: { $0.id == targetPane }) }
-                let state = pane?.agentState ?? .idle
-                let data = (try? JSONEncoder().encode(state)) ?? Data()
-                return SSHCommandTestResponse(exitCode: 0, stdout: String(data: data, encoding: .utf8)! + "\n", stderr: "")
+                let pane = lock.withLock {
+                    self.herdrWorkspaces.flatMap(\.panes).first(where: { $0.id == targetPane })
+                }
+                return jsonResponse(pane?.agentState ?? .idle)
             }
         }
 
         if trimmed.contains("herdr pane run") {
-            let targetPane = ["pane-idle", "pane-working", "pane-blocked", "pane-completed"].first(where: { trimmed.contains($0) }) ?? "pane-idle"
+            let targetPane =
+                ["pane-idle", "pane-working", "pane-blocked", "pane-completed"].first(where: {
+                    trimmed.contains($0)
+                }) ?? "pane-idle"
             transitionHerdrPane(paneID: targetPane, to: .working, currentCommand: "herdr-task")
-            lock.withLock { self.herdrPaneOutputs[targetPane] = "Running task in \(targetPane)...\n" }
-            return SSHCommandTestResponse(exitCode: 0, stdout: "Command started in \(targetPane)\n", stderr: "")
+            lock.withLock {
+                self.herdrPaneOutputs[targetPane] = "Running task in \(targetPane)...\n"
+            }
+            return SSHCommandTestResponse(
+                exitCode: 0, stdout: "Command started in \(targetPane)\n", stderr: "")
         }
 
         if trimmed == TmuxCommand.listSessions || trimmed.contains("list-sessions") {
@@ -826,7 +827,8 @@ final class SSHTestServer: @unchecked Sendable {
                     stderr: "no server running on /private/tmp/tmux-501/default\n"
                 )
             }
-            let listOutput = "$0\tmain\t2\t1700000000\t1700000100\t1\n$1\tdev\t1\t1700000200\t1700000300\t0\n"
+            let listOutput =
+                "$0\tmain\t2\t1700000000\t1700000100\t1\n$1\tdev\t1\t1700000200\t1700000300\t0\n"
             return SSHCommandTestResponse(
                 exitCode: 0,
                 stdout: listOutput,
@@ -835,7 +837,9 @@ final class SSHTestServer: @unchecked Sendable {
         }
 
         if trimmed.contains("has-session") {
-            if trimmed.contains("$0") || trimmed.contains("$1") || trimmed.contains("main") || trimmed.contains("dev") {
+            if trimmed.contains("$0") || trimmed.contains("$1") || trimmed.contains("main")
+                || trimmed.contains("dev")
+            {
                 return SSHCommandTestResponse(
                     exitCode: 0,
                     stdout: "",
@@ -867,7 +871,9 @@ final class HangingTCPServer: @unchecked Sendable {
 
     func start() async throws -> UInt16 {
         let bootstrap = ServerBootstrap(group: group)
-            .serverChannelOption(ChannelOptions.socket(SocketOptionLevel(SOL_SOCKET), SO_REUSEADDR), value: 1)
+            .serverChannelOption(
+                ChannelOptions.socket(SocketOptionLevel(SOL_SOCKET), SO_REUSEADDR), value: 1
+            )
             .childChannelInitializer { [weak self] channel in
                 self?.lock.withLock { self?.childChannels.append(channel) }
                 return channel.eventLoop.makeSucceededFuture(())

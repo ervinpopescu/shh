@@ -1,9 +1,10 @@
-import XCTest
 import Crypto
 import NIOCore
 @preconcurrency import NIOSSH
-@testable import ShhSSH
+import XCTest
+
 @testable import ShhCore
+@testable import ShhSSH
 
 final class AtomicBox<T>: @unchecked Sendable {
     private let lock = NSLock()
@@ -11,6 +12,23 @@ final class AtomicBox<T>: @unchecked Sendable {
     init(_ value: T) { self.value = value }
     func get() -> T { lock.withLock { value } }
     func set(_ value: T) { lock.withLock { self.value = value } }
+    func mutate(_ transform: (inout T) -> Void) { lock.withLock { transform(&value) } }
+}
+
+struct MockCommandExecutor: SSHCommandExecuting, Sendable {
+    let handler: @Sendable (String) throws -> SSHCommandResult
+
+    func executeCommand(_ command: String) async throws -> SSHCommandResult {
+        try handler(command)
+    }
+
+    func executeCommand(
+        _ command: String,
+        timeout: TimeInterval?,
+        maxOutputBytes: Int?
+    ) async throws -> SSHCommandResult {
+        try handler(command)
+    }
 }
 
 final class CountingCredentialStore: CredentialStore, @unchecked Sendable {
@@ -34,6 +52,88 @@ final class CountingCredentialStore: CredentialStore, @unchecked Sendable {
 
 final class ShhSSHTests: XCTestCase {
 
+    private struct TrustedServerContext {
+        let server: SSHTestServer
+        let transport: LiveSSHTransport
+        let host: ShhCore.Host
+        let identity: IdentityDescriptor
+        let trustStore: InMemoryTrustStore
+    }
+
+    private func startTrustedServerAndHost(
+        name: String = "Host",
+        configureServer: (SSHTestServer) -> Void = { _ in }
+    ) async throws -> TrustedServerContext {
+        let server = SSHTestServer()
+        configureServer(server)
+        let port = try await server.start()
+        addTeardownBlock { try await server.stop() }
+
+        let credStore = InMemoryCredentialStore()
+        try await credStore.save(Data("testpassword".utf8), reference: "ref-pass")
+        let identity = try IdentityDescriptor(
+            name: "Pass",
+            kind: .password,
+            keychainReference: "ref-pass"
+        )
+
+        let trustStore = InMemoryTrustStore()
+        await trustStore.save(
+            HostKeyChallenge(
+                hostname: "127.0.0.1",
+                port: port,
+                algorithm: "ssh-ed25519",
+                fingerprint: server.fingerprint
+            ))
+
+        let transport = LiveSSHTransport(credentialStore: credStore)
+        let host = try ShhCore.Host(
+            name: name,
+            hostname: "127.0.0.1",
+            port: port,
+            username: "testuser",
+            identityID: identity.id,
+            connection: .ssh(SSHOptions(connectTimeoutSeconds: 5))
+        )
+        return TrustedServerContext(
+            server: server,
+            transport: transport,
+            host: host,
+            identity: identity,
+            trustStore: trustStore
+        )
+    }
+
+    private func assertConnectCancellation(
+        name: String,
+        configureServer: (SSHTestServer) -> Void,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws {
+        let ctx = try await startTrustedServerAndHost(
+            name: name,
+            configureServer: configureServer
+        )
+
+        let connectTask = Task {
+            try await ctx.transport.connect(
+                host: ctx.host,
+                identity: ctx.identity,
+                trustEvaluator: ctx.trustStore
+            )
+        }
+
+        try await Task.sleep(nanoseconds: 100_000_000)
+        connectTask.cancel()
+
+        do {
+            _ = try await connectTask.value
+            XCTFail("Cancelled connect should throw", file: file, line: line)
+        } catch TransportError.cancelled {
+            // Expected
+        }
+    }
+
     func testTOFUChallengeReceivedBeforeCredentialsTransmitted() async throws {
         let server = SSHTestServer()
         let port = try await server.start()
@@ -41,7 +141,8 @@ final class ShhSSHTests: XCTestCase {
 
         let credStore = InMemoryCredentialStore()
         try await credStore.save(Data("testpassword".utf8), reference: "ref-pass")
-        let identity = try IdentityDescriptor(name: "Test Pass", kind: .password, keychainReference: "ref-pass")
+        let identity = try IdentityDescriptor(
+            name: "Test Pass", kind: .password, keychainReference: "ref-pass")
 
         let trustStore = InMemoryTrustStore()
         let transport = LiveSSHTransport(credentialStore: credStore)
@@ -57,21 +158,28 @@ final class ShhSSHTests: XCTestCase {
 
         // Attempt 1: Unknown host key, unapproved evaluator
         do {
-            _ = try await transport.connect(host: host, identity: identity, trustEvaluator: trustStore)
+            _ = try await transport.connect(
+                host: host, identity: identity, trustEvaluator: trustStore)
             XCTFail("Should have thrown hostKeyApprovalRequired")
         } catch let TransportError.hostKeyApprovalRequired(challenge) {
             XCTAssertEqual(challenge.port, port)
             XCTAssertEqual(challenge.fingerprint, server.fingerprint)
             // Crucial verification: server received 0 authentication requests before host key validation failed!
-            XCTAssertEqual(server.authDelegate.authAttemptsCount, 0, "No credentials should have been sent!")
+            XCTAssertEqual(
+                server.authDelegate.authAttemptsCount, 0, "No credentials should have been sent!")
         }
 
         // Now approve the host key and verify connection succeeds and auth happens
-        let challenge = HostKeyChallenge(hostname: "127.0.0.1", port: port, algorithm: "ssh-ed25519", fingerprint: server.fingerprint)
+        let challenge = HostKeyChallenge(
+            hostname: "127.0.0.1", port: port, algorithm: "ssh-ed25519",
+            fingerprint: server.fingerprint)
         await trustStore.save(challenge)
 
-        let connection = try await transport.connect(host: host, identity: identity, trustEvaluator: trustStore)
-        XCTAssertGreaterThan(server.authDelegate.authAttemptsCount, 0, "Credentials sent only after host key approved")
+        let connection = try await transport.connect(
+            host: host, identity: identity, trustEvaluator: trustStore)
+        XCTAssertGreaterThan(
+            server.authDelegate.authAttemptsCount, 0,
+            "Credentials sent only after host key approved")
         await connection.close()
     }
 
@@ -82,11 +190,14 @@ final class ShhSSHTests: XCTestCase {
 
         let credStore = InMemoryCredentialStore()
         try await credStore.save(Data("testpassword".utf8), reference: "ref-pass")
-        let identity = try IdentityDescriptor(name: "Test Pass", kind: .password, keychainReference: "ref-pass")
+        let identity = try IdentityDescriptor(
+            name: "Test Pass", kind: .password, keychainReference: "ref-pass")
 
         let trustStore = InMemoryTrustStore()
         // Save an old, mismatched fingerprint
-        let fakeOldChallenge = HostKeyChallenge(hostname: "127.0.0.1", port: port, algorithm: "ssh-ed25519", fingerprint: "SHA256:mismatchedOldFingerprint1234567890abc")
+        let fakeOldChallenge = HostKeyChallenge(
+            hostname: "127.0.0.1", port: port, algorithm: "ssh-ed25519",
+            fingerprint: "SHA256:mismatchedOldFingerprint1234567890abc")
         await trustStore.save(fakeOldChallenge)
 
         let transport = LiveSSHTransport(credentialStore: credStore)
@@ -100,12 +211,15 @@ final class ShhSSHTests: XCTestCase {
         )
 
         do {
-            _ = try await transport.connect(host: host, identity: identity, trustEvaluator: trustStore)
+            _ = try await transport.connect(
+                host: host, identity: identity, trustEvaluator: trustStore)
             XCTFail("Should have thrown hostKeyChanged")
         } catch let TransportError.hostKeyChanged(old, new) {
             XCTAssertEqual(old, fakeOldChallenge.fingerprint)
             XCTAssertEqual(new, server.fingerprint)
-            XCTAssertEqual(server.authDelegate.authAttemptsCount, 0, "No credentials transmitted when host key changed!")
+            XCTAssertEqual(
+                server.authDelegate.authAttemptsCount, 0,
+                "No credentials transmitted when host key changed!")
         }
     }
 
@@ -120,11 +234,16 @@ final class ShhSSHTests: XCTestCase {
         try await credStore.save(Data("correctpassword".utf8), reference: "ref-good-pass")
         try await credStore.save(Data("wrongpassword".utf8), reference: "ref-bad-pass")
 
-        let goodIdentity = try IdentityDescriptor(name: "Good", kind: .password, keychainReference: "ref-good-pass")
-        let badIdentity = try IdentityDescriptor(name: "Bad", kind: .password, keychainReference: "ref-bad-pass")
+        let goodIdentity = try IdentityDescriptor(
+            name: "Good", kind: .password, keychainReference: "ref-good-pass")
+        let badIdentity = try IdentityDescriptor(
+            name: "Bad", kind: .password, keychainReference: "ref-bad-pass")
 
         let trustStore = InMemoryTrustStore()
-        await trustStore.save(HostKeyChallenge(hostname: "127.0.0.1", port: port, algorithm: "ssh-ed25519", fingerprint: server.fingerprint))
+        await trustStore.save(
+            HostKeyChallenge(
+                hostname: "127.0.0.1", port: port, algorithm: "ssh-ed25519",
+                fingerprint: server.fingerprint))
 
         let transport = LiveSSHTransport(credentialStore: credStore)
 
@@ -138,7 +257,8 @@ final class ShhSSHTests: XCTestCase {
             connection: .ssh(SSHOptions(connectTimeoutSeconds: 5))
         )
         do {
-            _ = try await transport.connect(host: badHost, identity: badIdentity, trustEvaluator: trustStore)
+            _ = try await transport.connect(
+                host: badHost, identity: badIdentity, trustEvaluator: trustStore)
             XCTFail("Bad password should fail")
         } catch TransportError.authenticationRequired {
             // Expected
@@ -153,7 +273,8 @@ final class ShhSSHTests: XCTestCase {
             identityID: goodIdentity.id,
             connection: .ssh(SSHOptions(connectTimeoutSeconds: 5))
         )
-        let connection = try await transport.connect(host: goodHost, identity: goodIdentity, trustEvaluator: trustStore)
+        let connection = try await transport.connect(
+            host: goodHost, identity: goodIdentity, trustEvaluator: trustStore)
         await connection.close()
     }
 
@@ -176,55 +297,54 @@ final class ShhSSHTests: XCTestCase {
         let rawRepresentation = clientKey.rawRepresentation
         try await credStore.save(rawRepresentation, reference: "ref-ed25519-raw")
 
-        let openSSHIdentity = try IdentityDescriptor(name: "Key PEM", kind: .privateKey, keychainReference: "ref-ed25519-openssh")
-        let rawIdentity = try IdentityDescriptor(name: "Key Raw", kind: .privateKey, keychainReference: "ref-ed25519-raw")
+        let openSSHIdentity = try IdentityDescriptor(
+            name: "Key PEM", kind: .privateKey, keychainReference: "ref-ed25519-openssh")
+        let rawIdentity = try IdentityDescriptor(
+            name: "Key Raw", kind: .privateKey, keychainReference: "ref-ed25519-raw")
 
         let trustStore = InMemoryTrustStore()
-        await trustStore.save(HostKeyChallenge(hostname: "127.0.0.1", port: port, algorithm: "ssh-ed25519", fingerprint: server.fingerprint))
+        await trustStore.save(
+            HostKeyChallenge(
+                hostname: "127.0.0.1", port: port, algorithm: "ssh-ed25519",
+                fingerprint: server.fingerprint))
 
         let transport = LiveSSHTransport(credentialStore: credStore)
 
         // 1. Connect with OpenSSH PEM format
-        let host1 = try ShhCore.Host(name: "H1", hostname: "127.0.0.1", port: port, username: "testuser", identityID: openSSHIdentity.id)
-        let conn1 = try await transport.connect(host: host1, identity: openSSHIdentity, trustEvaluator: trustStore)
+        let host1 = try ShhCore.Host(
+            name: "H1", hostname: "127.0.0.1", port: port, username: "testuser",
+            identityID: openSSHIdentity.id)
+        let conn1 = try await transport.connect(
+            host: host1, identity: openSSHIdentity, trustEvaluator: trustStore)
         await conn1.close()
 
         // 2. Connect with raw 32-byte representation
-        let host2 = try ShhCore.Host(name: "H2", hostname: "127.0.0.1", port: port, username: "testuser", identityID: rawIdentity.id)
-        let conn2 = try await transport.connect(host: host2, identity: rawIdentity, trustEvaluator: trustStore)
+        let host2 = try ShhCore.Host(
+            name: "H2", hostname: "127.0.0.1", port: port, username: "testuser",
+            identityID: rawIdentity.id)
+        let conn2 = try await transport.connect(
+            host: host2, identity: rawIdentity, trustEvaluator: trustStore)
         await conn2.close()
     }
 
     func testInteractivePTYEchoAndResize() async throws {
-        let server = SSHTestServer()
         let ptyBox = AtomicBox<(Int, Int)>((0, 0))
         let resizeBox = AtomicBox<(Int, Int)>((0, 0))
 
-        server.sessionHandler.onPTY = { cols, rows in
-            ptyBox.set((cols, rows))
+        let ctx = try await startTrustedServerAndHost { server in
+            server.sessionHandler.onPTY = { cols, rows in
+                ptyBox.set((cols, rows))
+            }
+            server.sessionHandler.onResize = { cols, rows in
+                resizeBox.set((cols, rows))
+            }
         }
-        server.sessionHandler.onResize = { cols, rows in
-            resizeBox.set((cols, rows))
-        }
-
-        let port = try await server.start()
-        addTeardownBlock { try await server.stop() }
-
-        let credStore = InMemoryCredentialStore()
-        try await credStore.save(Data("testpassword".utf8), reference: "ref-pass")
-        let identity = try IdentityDescriptor(name: "Pass", kind: .password, keychainReference: "ref-pass")
-
-        let trustStore = InMemoryTrustStore()
-        await trustStore.save(HostKeyChallenge(hostname: "127.0.0.1", port: port, algorithm: "ssh-ed25519", fingerprint: server.fingerprint))
-
-        let transport = LiveSSHTransport(credentialStore: credStore)
-        let host = try ShhCore.Host(name: "Host", hostname: "127.0.0.1", port: port, username: "testuser", identityID: identity.id)
 
         let initialSize = TerminalSize(columns: 100, rows: 35)
-        let connection = try await transport.connect(
-            host: host,
-            identity: identity,
-            trustEvaluator: trustStore,
+        let connection = try await ctx.transport.connect(
+            host: ctx.host,
+            identity: ctx.identity,
+            trustEvaluator: ctx.trustStore,
             initialSize: initialSize
         )
 
@@ -267,21 +387,13 @@ final class ShhSSHTests: XCTestCase {
     }
 
     func testDisconnectAndResourceTeardown() async throws {
-        let server = SSHTestServer()
-        let port = try await server.start()
-        addTeardownBlock { try await server.stop() }
+        let ctx = try await startTrustedServerAndHost()
 
-        let credStore = InMemoryCredentialStore()
-        try await credStore.save(Data("testpassword".utf8), reference: "ref-pass")
-        let identity = try IdentityDescriptor(name: "Pass", kind: .password, keychainReference: "ref-pass")
-
-        let trustStore = InMemoryTrustStore()
-        await trustStore.save(HostKeyChallenge(hostname: "127.0.0.1", port: port, algorithm: "ssh-ed25519", fingerprint: server.fingerprint))
-
-        let transport = LiveSSHTransport(credentialStore: credStore)
-        let host = try ShhCore.Host(name: "Host", hostname: "127.0.0.1", port: port, username: "testuser", identityID: identity.id)
-
-        let connection = try await transport.connect(host: host, identity: identity, trustEvaluator: trustStore)
+        let connection = try await ctx.transport.connect(
+            host: ctx.host,
+            identity: ctx.identity,
+            trustEvaluator: ctx.trustStore
+        )
         let events = await connection.events()
 
         let closedExpectation = expectation(description: "Stream received closed")
@@ -341,7 +453,8 @@ final class ShhSSHTests: XCTestCase {
 
         let credStore = InMemoryCredentialStore()
         try await credStore.save(Data("testpassword".utf8), reference: "ref-pass")
-        let identity = try IdentityDescriptor(name: "Pass", kind: .password, keychainReference: "ref-pass")
+        let identity = try IdentityDescriptor(
+            name: "Pass", kind: .password, keychainReference: "ref-pass")
         let trustStore = InMemoryTrustStore()
 
         let transport = LiveSSHTransport(credentialStore: credStore)
@@ -356,7 +469,8 @@ final class ShhSSHTests: XCTestCase {
 
         let start = Date()
         do {
-            _ = try await transport.connect(host: host, identity: identity, trustEvaluator: trustStore)
+            _ = try await transport.connect(
+                host: host, identity: identity, trustEvaluator: trustStore)
             XCTFail("Connection to hanging server should time out")
         } catch TransportError.timeout {
             let elapsed = Date().timeIntervalSince(start)
@@ -373,7 +487,8 @@ final class ShhSSHTests: XCTestCase {
 
         let credStore = CountingCredentialStore()
         try await credStore.save(Data("testpassword".utf8), reference: "ref-pass")
-        let identity = try IdentityDescriptor(name: "Test Pass", kind: .password, keychainReference: "ref-pass")
+        let identity = try IdentityDescriptor(
+            name: "Test Pass", kind: .password, keychainReference: "ref-pass")
 
         let trustStore = InMemoryTrustStore()
         let transport = LiveSSHTransport(credentialStore: credStore)
@@ -389,30 +504,42 @@ final class ShhSSHTests: XCTestCase {
 
         // 1. Unknown host key: must NOT load credential from store
         do {
-            _ = try await transport.connect(host: host, identity: identity, trustEvaluator: trustStore)
+            _ = try await transport.connect(
+                host: host, identity: identity, trustEvaluator: trustStore)
             XCTFail("Should have thrown hostKeyApprovalRequired")
         } catch TransportError.hostKeyApprovalRequired {
-            XCTAssertEqual(credStore.loadCallCount, 0, "Credentials must not be loaded when host key is unknown")
+            XCTAssertEqual(
+                credStore.loadCallCount, 0,
+                "Credentials must not be loaded when host key is unknown")
         }
 
         // 2. Changed host key: must NOT load credential from store
         let changedTrustStore = InMemoryTrustStore()
-        let mismatchedChallenge = HostKeyChallenge(hostname: "127.0.0.1", port: port, algorithm: "ssh-ed25519", fingerprint: "SHA256:differentOldFingerprint")
+        let mismatchedChallenge = HostKeyChallenge(
+            hostname: "127.0.0.1", port: port, algorithm: "ssh-ed25519",
+            fingerprint: "SHA256:differentOldFingerprint")
         await changedTrustStore.save(mismatchedChallenge)
 
         do {
-            _ = try await transport.connect(host: host, identity: identity, trustEvaluator: changedTrustStore)
+            _ = try await transport.connect(
+                host: host, identity: identity, trustEvaluator: changedTrustStore)
             XCTFail("Should have thrown hostKeyChanged")
         } catch TransportError.hostKeyChanged {
-            XCTAssertEqual(credStore.loadCallCount, 0, "Credentials must not be loaded when host key has changed")
+            XCTAssertEqual(
+                credStore.loadCallCount, 0,
+                "Credentials must not be loaded when host key has changed")
         }
 
         // 3. Accepted host key: credential IS loaded from store
-        let challenge = HostKeyChallenge(hostname: "127.0.0.1", port: port, algorithm: "ssh-ed25519", fingerprint: server.fingerprint)
+        let challenge = HostKeyChallenge(
+            hostname: "127.0.0.1", port: port, algorithm: "ssh-ed25519",
+            fingerprint: server.fingerprint)
         await trustStore.save(challenge)
 
-        let connection = try await transport.connect(host: host, identity: identity, trustEvaluator: trustStore)
-        XCTAssertGreaterThan(credStore.loadCallCount, 0, "Credentials should be loaded after host key accepted")
+        let connection = try await transport.connect(
+            host: host, identity: identity, trustEvaluator: trustStore)
+        XCTAssertGreaterThan(
+            credStore.loadCallCount, 0, "Credentials should be loaded after host key accepted")
         await connection.close()
     }
 
@@ -423,7 +550,10 @@ final class ShhSSHTests: XCTestCase {
         addTeardownBlock { try await server.stop() }
 
         let trustStore = InMemoryTrustStore()
-        await trustStore.save(HostKeyChallenge(hostname: "127.0.0.1", port: port, algorithm: "ssh-ed25519", fingerprint: server.fingerprint))
+        await trustStore.save(
+            HostKeyChallenge(
+                hostname: "127.0.0.1", port: port, algorithm: "ssh-ed25519",
+                fingerprint: server.fingerprint))
 
         let transport = LiveSSHTransport(credentialStore: InMemoryCredentialStore())
         let host = try ShhCore.Host(
@@ -442,82 +572,20 @@ final class ShhSSHTests: XCTestCase {
             // Expected
         }
 
-        XCTAssertEqual(server.authDelegate.authAttemptsCount, 0, "No password offer must be transmitted when identity is nil")
+        XCTAssertEqual(
+            server.authDelegate.authAttemptsCount, 0,
+            "No password offer must be transmitted when identity is nil")
     }
 
     func testPTYCancellationClosesChannel() async throws {
-        let server = SSHTestServer()
-        server.sessionHandler.suppressPTYReply = true
-        let port = try await server.start()
-        addTeardownBlock { try await server.stop() }
-
-        let credStore = InMemoryCredentialStore()
-        try await credStore.save(Data("testpassword".utf8), reference: "ref-pass")
-        let identity = try IdentityDescriptor(name: "Pass", kind: .password, keychainReference: "ref-pass")
-
-        let trustStore = InMemoryTrustStore()
-        await trustStore.save(HostKeyChallenge(hostname: "127.0.0.1", port: port, algorithm: "ssh-ed25519", fingerprint: server.fingerprint))
-
-        let transport = LiveSSHTransport(credentialStore: credStore)
-        let host = try ShhCore.Host(
-            name: "PTY Suppressed Host",
-            hostname: "127.0.0.1",
-            port: port,
-            username: "testuser",
-            identityID: identity.id,
-            connection: .ssh(SSHOptions(connectTimeoutSeconds: 5))
-        )
-
-        let connectTask = Task {
-            try await transport.connect(host: host, identity: identity, trustEvaluator: trustStore)
-        }
-
-        try await Task.sleep(nanoseconds: 100_000_000)
-        connectTask.cancel()
-
-        do {
-            _ = try await connectTask.value
-            XCTFail("Cancelled connect should throw")
-        } catch TransportError.cancelled {
-            // Expected
+        try await assertConnectCancellation(name: "PTY Suppressed Host") { server in
+            server.sessionHandler.suppressPTYReply = true
         }
     }
 
     func testShellCancellationClosesChannel() async throws {
-        let server = SSHTestServer()
-        server.sessionHandler.suppressShellReply = true
-        let port = try await server.start()
-        addTeardownBlock { try await server.stop() }
-
-        let credStore = InMemoryCredentialStore()
-        try await credStore.save(Data("testpassword".utf8), reference: "ref-pass")
-        let identity = try IdentityDescriptor(name: "Pass", kind: .password, keychainReference: "ref-pass")
-
-        let trustStore = InMemoryTrustStore()
-        await trustStore.save(HostKeyChallenge(hostname: "127.0.0.1", port: port, algorithm: "ssh-ed25519", fingerprint: server.fingerprint))
-
-        let transport = LiveSSHTransport(credentialStore: credStore)
-        let host = try ShhCore.Host(
-            name: "Shell Suppressed Host",
-            hostname: "127.0.0.1",
-            port: port,
-            username: "testuser",
-            identityID: identity.id,
-            connection: .ssh(SSHOptions(connectTimeoutSeconds: 5))
-        )
-
-        let connectTask = Task {
-            try await transport.connect(host: host, identity: identity, trustEvaluator: trustStore)
-        }
-
-        try await Task.sleep(nanoseconds: 100_000_000)
-        connectTask.cancel()
-
-        do {
-            _ = try await connectTask.value
-            XCTFail("Cancelled connect should throw")
-        } catch TransportError.cancelled {
-            // Expected
+        try await assertConnectCancellation(name: "Shell Suppressed Host") { server in
+            server.sessionHandler.suppressShellReply = true
         }
     }
 }

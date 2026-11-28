@@ -1,8 +1,9 @@
-import XCTest
 import NIOCore
 import NIOPosix
-@testable import ShhSSH
+import XCTest
+
 @testable import ShhCore
+@testable import ShhSSH
 
 final class LiveSSHTransportTests: XCTestCase {
 
@@ -112,58 +113,52 @@ final class LiveSSHTransportTests: XCTestCase {
     }
 
     func testLiveSSHHandshakeHandlerDeinitFailsPromiseIfUnfulfilled() async throws {
-        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
-        defer {
-            Task {
-                try? await group.shutdownGracefully()
-            }
-        }
-
-        let promise = group.next().makePromise(of: Void.self)
-
-        // Allocate and immediately drop handler without calling succeed or fail
-        do {
-            _ = LiveSSHHandshakeHandler(promise: promise)
-        }
-
-        // The promise should be failed by deinit instead of leaking and asserting
-        do {
-            try await promise.futureResult.get()
-            XCTFail("Unfulfilled promise should have been failed on handler deinit")
-        } catch let error as TransportError {
-            XCTAssertEqual(error, .cancelled)
-        } catch {
-            XCTFail("Expected TransportError.cancelled, got \(error)")
+        try await assertHandlerDeinitCancels { promise in
+            LiveSSHHandshakeHandler(promise: promise)
         }
     }
 
     func testLiveSSHExecChannelHandlerDeinitFailsPromiseIfUnfulfilled() async throws {
-        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
-        defer {
-            Task {
-                try? await group.shutdownGracefully()
-            }
-        }
-
-        let promise = group.next().makePromise(of: SSHCommandResult.self)
-
-        // Allocate and immediately drop handler without completing
-        do {
-            _ = LiveSSHExecChannelHandler(
+        try await assertHandlerDeinitCancels { promise in
+            LiveSSHExecChannelHandler(
                 allocator: ByteBufferAllocator(),
                 promise: promise,
                 maxOutputBytes: 1024
             )
         }
+    }
+
+    private func assertHandlerDeinitCancels<Result: Sendable>(
+        makeHandler: (EventLoopPromise<Result>) -> AnyObject,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws {
+        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+        defer {
+            Task {
+                try? await group.shutdownGracefully()
+            }
+        }
+
+        let promise = group.next().makePromise(of: Result.self)
+
+        // Allocate and immediately drop handler without completing
+        do {
+            _ = makeHandler(promise)
+        }
 
         // The promise should be failed by deinit instead of leaking and asserting
         do {
             _ = try await promise.futureResult.get()
-            XCTFail("Unfulfilled exec promise should have been failed on handler deinit")
+            XCTFail(
+                "Unfulfilled promise should have been failed on handler deinit",
+                file: file,
+                line: line
+            )
         } catch let error as TransportError {
-            XCTAssertEqual(error, .cancelled)
+            XCTAssertEqual(error, .cancelled, file: file, line: line)
         } catch {
-            XCTFail("Expected TransportError.cancelled, got \(error)")
+            XCTFail("Expected TransportError.cancelled, got \(error)", file: file, line: line)
         }
     }
 }

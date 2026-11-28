@@ -7,24 +7,32 @@ import ShhCore
 public actor PortForwardingManager: PortForwardingManaging, ForwardingService {
     private let connection: LiveSSHConnection
     private let group: EventLoopGroup
-    private let ownsGroup: Bool
     private var sessions: [UUID: ForwardingSessionState] = [:]
     private var trafficCounters: [UUID: ForwardingTrafficCounter] = [:]
     private var listenerChannels: [UUID: Channel] = [:]
     private var activeBridgedChannels: [UUID: [Channel]] = [:]
     private var remoteRulesByListeningPort: [Int: PortForwardingRule] = [:]
-    private var streamContinuations: [UUID: AsyncStream<[ForwardingSessionState]>.Continuation] = [:]
+    private var streamContinuations: [UUID: AsyncStream<[ForwardingSessionState]>.Continuation] =
+        [:]
     private var isRemoteHandlerRegistered = false
 
     public init(connection: LiveSSHConnection, group: EventLoopGroup? = nil) {
         self.connection = connection
-        if let group {
-            self.group = group
-            self.ownsGroup = false
-        } else {
-            self.group = connection.group
-            self.ownsGroup = false
-        }
+        self.group = group ?? connection.group
+    }
+
+    private func bindLocalListener(
+        for rule: PortForwardingRule,
+        childInitializer: @escaping @Sendable (Channel) -> EventLoopFuture<Void>
+    ) async throws -> UInt16 {
+        let bootstrap = ServerBootstrap(group: group)
+            .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
+            .childChannelInitializer(childInitializer)
+
+        let boundChannel = try await bootstrap.bind(host: rule.localHost, port: Int(rule.localPort))
+            .get()
+        listenerChannels[rule.id] = boundChannel
+        return UInt16(boundChannel.localAddress?.port ?? Int(rule.localPort))
     }
 
     public func startForwarding(rule: PortForwardingRule) async throws -> ForwardingSessionState {
@@ -49,81 +57,69 @@ public actor PortForwardingManager: PortForwardingManaging, ForwardingService {
         broadcast()
 
         do {
+            let boundPort: UInt16
             switch rule.type {
             case .local:
                 guard let remoteHost = rule.remoteHost, !remoteHost.isEmpty,
-                      let remotePort = rule.remotePort, remotePort > 0 else {
+                    let remotePort = rule.remotePort, remotePort > 0
+                else {
                     throw ShhValidationError.invalidDestination
                 }
 
-                let bootstrap = ServerBootstrap(group: group)
-                    .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
-                    .childChannelInitializer { [weak self, connection, counter, rule] clientChannel in
-                        let promise = clientChannel.eventLoop.makePromise(of: Void.self)
-                        Task { [weak self] in
-                            var openedSSHChannel: Channel? = nil
-                            do {
-                                let sshChannel = try await connection.createDirectTCPIPChannel(
-                                    targetHost: remoteHost,
-                                    targetPort: Int(remotePort),
-                                    originatorAddress: clientChannel.remoteAddress
-                                )
-                                openedSSHChannel = sshChannel
-                                await self?.registerBridgedChannel(ruleID: rule.id, channel: clientChannel)
-                                await self?.registerBridgedChannel(ruleID: rule.id, channel: sshChannel)
+                boundPort = try await bindLocalListener(for: rule) {
+                    [weak self, connection, counter, rule] clientChannel in
+                    let promise = clientChannel.eventLoop.makePromise(of: Void.self)
+                    Task { [weak self] in
+                        var openedSSHChannel: Channel? = nil
+                        do {
+                            let sshChannel = try await connection.createDirectTCPIPChannel(
+                                targetHost: remoteHost,
+                                targetPort: Int(remotePort),
+                                originatorAddress: clientChannel.remoteAddress
+                            )
+                            openedSSHChannel = sshChannel
+                            await self?.registerBridgedChannel(
+                                ruleID: rule.id, channel: clientChannel)
+                            await self?.registerBridgedChannel(ruleID: rule.id, channel: sshChannel)
 
-                                let (glueClient, glueSSH) = GlueHandler.matchedPair()
-                                let clientTraffic = TrafficCounterHandler(counter: counter, isClientSide: true)
-                                let sshTraffic = TrafficCounterHandler(counter: counter, isClientSide: false)
+                            let (glueClient, glueSSH) = GlueHandler.matchedPair()
+                            let clientTraffic = TrafficCounterHandler(
+                                counter: counter, isClientSide: true)
+                            let sshTraffic = TrafficCounterHandler(
+                                counter: counter, isClientSide: false)
 
-                                _ = try await clientChannel.pipeline.addHandlers([clientTraffic, glueClient]).get()
-                                _ = try await sshChannel.pipeline.addHandlers([sshTraffic, glueSSH]).get()
-                                promise.succeed(())
-                            } catch {
-                                _ = try? await openedSSHChannel?.close()
-                                _ = try? await clientChannel.close()
-                                promise.succeed(())
-                            }
+                            _ = try await clientChannel.pipeline.addHandlers([
+                                clientTraffic, glueClient,
+                            ]).get()
+                            _ = try await sshChannel.pipeline.addHandlers([sshTraffic, glueSSH])
+                                .get()
+                            promise.succeed(())
+                        } catch {
+                            _ = try? await openedSSHChannel?.close()
+                            _ = try? await clientChannel.close()
+                            promise.succeed(())
                         }
-                        return promise.futureResult
                     }
-
-                let boundChannel = try await bootstrap.bind(host: rule.localHost, port: Int(rule.localPort)).get()
-                listenerChannels[rule.id] = boundChannel
-
-                let boundPort = UInt16(boundChannel.localAddress?.port ?? Int(rule.localPort))
-                sessionState.status = .active
-                sessionState.boundPort = boundPort
-                sessions[rule.id] = sessionState
-                broadcast()
-                return sessionState
+                    return promise.futureResult
+                }
 
             case .dynamic:
-                let bootstrap = ServerBootstrap(group: group)
-                    .serverChannelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
-                    .childChannelInitializer { [weak self, connection, counter, rule] clientChannel in
-                        let handler = SOCKS5ServerHandler(
-                            connection: connection,
-                            counter: counter,
-                            onChannelOpened: { [weak self] sshChannel in
-                                Task { [weak self] in
-                                    await self?.registerBridgedChannel(ruleID: rule.id, channel: clientChannel)
-                                    await self?.registerBridgedChannel(ruleID: rule.id, channel: sshChannel)
-                                }
+                boundPort = try await bindLocalListener(for: rule) {
+                    [weak self, connection, counter, rule] clientChannel in
+                    let handler = SOCKS5ServerHandler(
+                        connection: connection,
+                        counter: counter,
+                        onChannelOpened: { [weak self] sshChannel in
+                            Task { [weak self] in
+                                await self?.registerBridgedChannel(
+                                    ruleID: rule.id, channel: clientChannel)
+                                await self?.registerBridgedChannel(
+                                    ruleID: rule.id, channel: sshChannel)
                             }
-                        )
-                        return clientChannel.pipeline.addHandler(handler)
-                    }
-
-                let boundChannel = try await bootstrap.bind(host: rule.localHost, port: Int(rule.localPort)).get()
-                listenerChannels[rule.id] = boundChannel
-
-                let boundPort = UInt16(boundChannel.localAddress?.port ?? Int(rule.localPort))
-                sessionState.status = .active
-                sessionState.boundPort = boundPort
-                sessions[rule.id] = sessionState
-                broadcast()
-                return sessionState
+                        }
+                    )
+                    return clientChannel.pipeline.addHandler(handler)
+                }
 
             case .remote:
                 let listenHost = rule.remoteHost ?? "127.0.0.1"
@@ -133,12 +129,13 @@ public actor PortForwardingManager: PortForwardingManaging, ForwardingService {
                     bindHost: listenHost,
                     bindPort: listenPort
                 )
-                let effectivePort = boundPortInt != nil ? UInt16(boundPortInt!) : (rule.remotePort ?? 0)
+                let effectivePort = boundPortInt.map(UInt16.init) ?? rule.remotePort ?? 0
                 remoteRulesByListeningPort[Int(effectivePort)] = rule
 
                 if !isRemoteHandlerRegistered {
                     isRemoteHandlerRegistered = true
-                    connection.registerForwardedTCPIPHandler { [weak self] forwardedChannel, forwarded in
+                    connection.registerForwardedTCPIPHandler {
+                        [weak self] forwardedChannel, forwarded in
                         guard let self else { return forwardedChannel.close() }
                         return forwardedChannel.eventLoop.flatSubmit {
                             let promise = forwardedChannel.eventLoop.makePromise(of: Void.self)
@@ -154,12 +151,14 @@ public actor PortForwardingManager: PortForwardingManaging, ForwardingService {
                     }
                 }
 
-                sessionState.status = .active
-                sessionState.boundPort = effectivePort
-                sessions[rule.id] = sessionState
-                broadcast()
-                return sessionState
+                boundPort = effectivePort
             }
+
+            sessionState.status = .active
+            sessionState.boundPort = boundPort
+            sessions[rule.id] = sessionState
+            broadcast()
+            return sessionState
         } catch {
             sessionState.status = .failed(reason: error.localizedDescription)
             sessionState.errorDescription = error.localizedDescription
@@ -259,7 +258,8 @@ public actor PortForwardingManager: PortForwardingManaging, ForwardingService {
         promise: EventLoopPromise<Void>
     ) async {
         guard let rule = remoteRulesByListeningPort[forwarded.listeningPort],
-              let counter = trafficCounters[rule.id] else {
+            let counter = trafficCounters[rule.id]
+        else {
             _ = try? await channel.close()
             promise.succeed(())
             return
@@ -268,7 +268,9 @@ public actor PortForwardingManager: PortForwardingManaging, ForwardingService {
         var connectedLocalChannel: Channel? = nil
         do {
             let bootstrap = ClientBootstrap(group: group)
-            let localChannel = try await bootstrap.connect(host: rule.localHost, port: Int(rule.localPort)).get()
+            let localChannel = try await bootstrap.connect(
+                host: rule.localHost, port: Int(rule.localPort)
+            ).get()
             connectedLocalChannel = localChannel
 
             registerBridgedChannel(ruleID: rule.id, channel: localChannel)
@@ -279,7 +281,8 @@ public actor PortForwardingManager: PortForwardingManaging, ForwardingService {
             let sshTraffic = TrafficCounterHandler(counter: counter, isClientSide: false)
 
             _ = try await localChannel.pipeline.addHandlers([localTraffic, glueLocal]).get()
-            _ = try await channel.pipeline.addHandlers([DataToBufferCodec(), sshTraffic, glueSSH]).get()
+            _ = try await channel.pipeline.addHandlers([DataToBufferCodec(), sshTraffic, glueSSH])
+                .get()
             promise.succeed(())
         } catch {
             _ = try? await connectedLocalChannel?.close()

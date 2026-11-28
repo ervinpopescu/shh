@@ -1,4 +1,5 @@
 import Foundation
+
 #if canImport(Network)
 import Network
 #endif
@@ -30,17 +31,12 @@ public struct DiscoveredSSHService: Identifiable, Hashable, Sendable, Codable {
         let domainTrimmed = normalizedDomain.trimmingCharacters(in: CharacterSet(charactersIn: "."))
         let effectiveDomain = domainTrimmed.isEmpty ? "local" : domainTrimmed
 
-        let resolvedHostname: String
-        if let hostname {
-            let normalizedHostname = Self.normalizedHostname(hostname)
-            if !normalizedHostname.isEmpty {
-                resolvedHostname = normalizedHostname
-            } else {
-                resolvedHostname = Self.fallbackHostname(name: name, domain: effectiveDomain)
-            }
-        } else {
-            resolvedHostname = Self.fallbackHostname(name: name, domain: effectiveDomain)
-        }
+        let normalizedHostname =
+            hostname
+            .map(Self.normalizedHostname)
+            .flatMap { $0.isEmpty ? nil : $0 }
+        let resolvedHostname =
+            normalizedHostname ?? Self.fallbackHostname(name: name, domain: effectiveDomain)
 
         self.name = name
         self.hostname = resolvedHostname
@@ -59,12 +55,14 @@ public struct DiscoveredSSHService: Identifiable, Hashable, Sendable, Codable {
 
     private static func fallbackHostname(name: String, domain: String) -> String {
         let normalizedName = normalizedHostname(name)
-        if normalizedName.lowercased().hasSuffix(".\(domain.lowercased())") ||
-            normalizedName.lowercased().hasSuffix(".local") {
+        if normalizedName.lowercased().hasSuffix(".\(domain.lowercased())")
+            || normalizedName.lowercased().hasSuffix(".local")
+        {
             return normalizedName
         }
 
-        let sanitized = normalizedName
+        let sanitized =
+            normalizedName
             .components(separatedBy: .whitespaces)
             .filter { !$0.isEmpty }
             .joined(separator: "-")
@@ -74,7 +72,7 @@ public struct DiscoveredSSHService: Identifiable, Hashable, Sendable, Codable {
     #if canImport(Network)
     public init?(endpoint: NWEndpoint) {
         switch endpoint {
-        case let .service(name, _, domain, _):
+        case .service(let name, _, let domain, _):
             let domainStr = domain.isEmpty ? "local." : domain
             self.init(
                 id: endpoint.debugDescription,
@@ -82,14 +80,14 @@ public struct DiscoveredSSHService: Identifiable, Hashable, Sendable, Codable {
                 port: 22,
                 domain: domainStr
             )
-        case let .hostPort(host, port):
+        case .hostPort(let host, let port):
             let hostStr: String
             switch host {
-            case let .name(name, _):
+            case .name(let name, _):
                 hostStr = name
-            case let .ipv4(addr):
+            case .ipv4(let addr):
                 hostStr = "\(addr)"
-            case let .ipv6(addr):
+            case .ipv6(let addr):
                 hostStr = "\(addr)"
             @unknown default:
                 hostStr = "\(host)"
@@ -114,7 +112,8 @@ extension DiscoveredSSHService {
         var result: [DiscoveredSSHService] = []
 
         for service in services {
-            let key = "\(service.name.lowercased())@\(service.hostname.lowercased()):\(service.port)"
+            let key =
+                "\(service.name.lowercased())@\(service.hostname.lowercased()):\(service.port)"
             if seenKeys.insert(key).inserted {
                 result.append(service)
             }
@@ -149,7 +148,9 @@ public protocol BonjourServiceResolving: AnyObject, Sendable {
 }
 
 /// Resolves a Bonjour `_ssh._tcp` service via `NetService` on the main RunLoop to determine its advertised mDNS hostname.
-private final class NetServiceBonjourResolver: NSObject, BonjourServiceResolving, NetServiceDelegate, @unchecked Sendable {
+private final class NetServiceBonjourResolver: NSObject, BonjourServiceResolving,
+    NetServiceDelegate, @unchecked Sendable
+{
     private let service: NetService
     private let timeout: TimeInterval
     private let lock = NSLock()
@@ -169,9 +170,12 @@ private final class NetServiceBonjourResolver: NSObject, BonjourServiceResolving
 
     func resolve() async -> BonjourServiceResolution? {
         await withTaskCancellationHandler {
-            await withCheckedContinuation { (continuation: CheckedContinuation<BonjourServiceResolution?, Never>) in
+            await withCheckedContinuation {
+                (continuation: CheckedContinuation<BonjourServiceResolution?, Never>) in
                 let shouldStart = lock.withLock {
-                    guard !self.isCancelled && !Task.isCancelled && self.continuation == nil else { return false }
+                    guard !self.isCancelled && !Task.isCancelled && self.continuation == nil else {
+                        return false
+                    }
                     self.continuation = continuation
                     return true
                 }
@@ -198,7 +202,8 @@ private final class NetServiceBonjourResolver: NSObject, BonjourServiceResolving
     }
 
     func cancel() {
-        let continuation = lock.withLock { () -> CheckedContinuation<BonjourServiceResolution?, Never>? in
+        let continuation = lock.withLock {
+            () -> CheckedContinuation<BonjourServiceResolution?, Never>? in
             isCancelled = true
             defer { self.continuation = nil }
             return self.continuation
@@ -213,7 +218,8 @@ private final class NetServiceBonjourResolver: NSObject, BonjourServiceResolving
     func netServiceDidResolveAddress(_ sender: NetService) {
         sender.stop()
         let hostname = sender.hostName.flatMap(DiscoveredSSHService.normalizedHostname)
-        finish(BonjourServiceResolution(hostname: hostname, port: sender.port > 0 ? sender.port : nil))
+        finish(
+            BonjourServiceResolution(hostname: hostname, port: sender.port > 0 ? sender.port : nil))
     }
 
     func netService(_ sender: NetService, didNotResolve errorDict: [String: NSNumber]) {
@@ -222,7 +228,8 @@ private final class NetServiceBonjourResolver: NSObject, BonjourServiceResolving
     }
 
     private func finish(_ result: BonjourServiceResolution?) {
-        let continuation = lock.withLock { () -> CheckedContinuation<BonjourServiceResolution?, Never>? in
+        let continuation = lock.withLock {
+            () -> CheckedContinuation<BonjourServiceResolution?, Never>? in
             defer { self.continuation = nil }
             return self.continuation
         }
@@ -326,12 +333,14 @@ public final class BonjourSSHDiscovery: ObservableObject {
     public init(
         browserFactory: (@Sendable () -> any BonjourServiceBrowsing)? = nil,
         resolverFactory: (@Sendable (String, String, String) -> any BonjourServiceResolving)? = nil,
-        queue: DispatchQueue = DispatchQueue(label: "com.ervinpopescu.shh.bonjour-discovery", qos: .utility)
+        queue: DispatchQueue = DispatchQueue(
+            label: "com.ervinpopescu.shh.bonjour-discovery", qos: .utility)
     ) {
         self.browserFactory = browserFactory ?? { LiveBonjourServiceBrowser() }
-        self.resolverFactory = resolverFactory ?? { name, type, domain in
-            NetServiceBonjourResolver(name: name, type: type, domain: domain)
-        }
+        self.resolverFactory =
+            resolverFactory ?? { name, type, domain in
+                NetServiceBonjourResolver(name: name, type: type, domain: domain)
+            }
         self.queue = queue
     }
 
@@ -403,12 +412,12 @@ public final class BonjourSSHDiscovery: ObservableObject {
         case .ready:
             isSearching = true
             state = .searching
-        case let .waiting(error):
+        case .waiting(let error):
             // Waiting is recoverable. Keep the browser alive so Network.framework
             // can recover when Wi-Fi or local-network authorization returns.
             isSearching = true
             state = .waiting(message: message(for: error, waiting: true))
-        case let .failed(error):
+        case .failed(let error):
             isSearching = false
             state = .failed(message: message(for: error, waiting: false))
             cancelResolutions()
@@ -416,11 +425,14 @@ public final class BonjourSSHDiscovery: ObservableObject {
             // Explicit cancellation already transitions to idle and increments
             // the generation. This branch handles an unexpected cancellation.
             isSearching = false
-            state = .failed(message: "Local Network discovery stopped unexpectedly. Tap Retry to search again.")
+            state = .failed(
+                message: "Local Network discovery stopped unexpectedly. Tap Retry to search again.")
             cancelResolutions()
         @unknown default:
             isSearching = false
-            state = .failed(message: "Local Network discovery entered an unknown state. Tap Retry to search again.")
+            state = .failed(
+                message:
+                    "Local Network discovery entered an unknown state. Tap Retry to search again.")
             cancelResolutions()
         }
     }
@@ -428,12 +440,15 @@ public final class BonjourSSHDiscovery: ObservableObject {
     private func message(for error: NWError, waiting: Bool) -> String {
         let description = error.localizedDescription
         let lowercased = description.lowercased()
-        if lowercased.contains("denied") || lowercased.contains("not permitted") ||
-            lowercased.contains("permission") || lowercased.contains("operation not permitted") {
-            return "Local Network access is denied. Enable Shh in Settings > Privacy & Security > Local Network, then tap Retry."
+        if lowercased.contains("denied") || lowercased.contains("not permitted")
+            || lowercased.contains("permission") || lowercased.contains("operation not permitted")
+        {
+            return
+                "Local Network access is denied. Enable Shh in Settings > Privacy & Security > Local Network, then tap Retry."
         }
         if waiting {
-            return "The local network is unavailable. Connect to Wi-Fi or enable Local Network access; Shh will keep waiting, or tap Retry."
+            return
+                "The local network is unavailable. Connect to Wi-Fi or enable Local Network access; Shh will keep waiting, or tap Retry."
         }
         return "Bonjour discovery failed: \(description). Check the network and tap Retry."
     }
@@ -451,7 +466,7 @@ public final class BonjourSSHDiscovery: ObservableObject {
 
         for endpoint in endpoints {
             switch endpoint {
-            case let .service(name, type, domain, _):
+            case .service(let name, let type, let domain, _):
                 let targetType = Self.normalizedServiceType(type)
                 let targetDomain = Self.normalizedDomain(domain)
                 let key = Self.targetKey(name: name, type: targetType, domain: targetDomain)
@@ -460,17 +475,15 @@ public final class BonjourSSHDiscovery: ObservableObject {
                 }
 
                 if let resolution = resolutions[key] {
-                    let resolvedHostname = resolution.hostname
-                        .map(DiscoveredSSHService.normalizedHostname)
-                        .flatMap { $0.isEmpty ? nil : $0 }
-                    let resolvedPort = resolution.port.flatMap { $0 > 0 ? $0 : nil } ?? 22
-                    services.append(DiscoveredSSHService(
-                        id: endpoint.debugDescription,
-                        name: name,
-                        hostname: resolvedHostname,
-                        port: resolvedPort,
-                        domain: targetDomain
-                    ))
+                    let target = Self.normalizedTarget(from: resolution)
+                    services.append(
+                        DiscoveredSSHService(
+                            id: endpoint.debugDescription,
+                            name: name,
+                            hostname: target.hostname,
+                            port: target.port ?? 22,
+                            domain: targetDomain
+                        ))
                 } else if let service = DiscoveredSSHService(endpoint: endpoint) {
                     services.append(service)
                 }
@@ -492,14 +505,16 @@ public final class BonjourSSHDiscovery: ObservableObject {
         }
         resolutions = resolutions.filter { activeKeys.contains($0.key) }
 
-        for target in targets where resolutionTasks[target.key] == nil && resolutions[target.key] == nil {
+        for target in targets
+        where resolutionTasks[target.key] == nil && resolutions[target.key] == nil {
             let resolver = resolverFactory(target.name, target.type, target.domain)
             resolvers[target.key] = resolver
             let task = Task { @MainActor [weak self] in
                 let resolution = await resolver.resolve()
                 guard !Task.isCancelled, let self else { return }
                 if self.isSearching, let resolution {
-                    self.apply(resolution, for: target.key, name: target.name, domain: target.domain)
+                    self.apply(
+                        resolution, for: target.key, name: target.name, domain: target.domain)
                 } else {
                     self.resolutionTasks[target.key] = nil
                     self.resolvers[target.key] = nil
@@ -535,6 +550,16 @@ public final class BonjourSSHDiscovery: ObservableObject {
         "\(name.lowercased())|\(type.lowercased())|\(domain.lowercased())"
     }
 
+    private static func normalizedTarget(from resolution: BonjourServiceResolution) -> (
+        hostname: String?, port: Int?
+    ) {
+        let hostname = resolution.hostname
+            .map(DiscoveredSSHService.normalizedHostname)
+            .flatMap { $0.isEmpty ? nil : $0 }
+        let port = resolution.port.flatMap { $0 > 0 ? $0 : nil }
+        return (hostname, port)
+    }
+
     private func apply(
         _ resolution: BonjourServiceResolution,
         for targetKey: String,
@@ -547,18 +572,15 @@ public final class BonjourSSHDiscovery: ObservableObject {
         }
         resolutions[targetKey] = resolution
 
-        let resolvedHostname = resolution.hostname
-            .map(DiscoveredSSHService.normalizedHostname)
-            .flatMap { $0.isEmpty ? nil : $0 }
-        let resolvedPort = resolution.port.flatMap { $0 > 0 ? $0 : nil }
+        let target = Self.normalizedTarget(from: resolution)
 
         let updated = discoveredServices.map { current -> DiscoveredSSHService in
             guard current.name == name && current.domain == domain else { return current }
             return DiscoveredSSHService(
                 id: current.id,
                 name: current.name,
-                hostname: resolvedHostname ?? current.hostname,
-                port: resolvedPort ?? current.port,
+                hostname: target.hostname ?? current.hostname,
+                port: target.port ?? current.port,
                 domain: current.domain
             )
         }
