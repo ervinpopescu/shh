@@ -312,19 +312,40 @@ public class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension 
                     return
                 }
 
-                // Handle rename / reparent if destination differs from source.
-                if destinationPath != sourcePath {
-                    try await repositoryProvider.withRepository(hostID: hostID, timeoutSeconds: 30.0) { repo in
-                        try await repo.rename(from: sourcePath, to: destinationPath)
+                let currentContract = try await repositoryProvider.withRepository(
+                    hostID: hostID,
+                    timeoutSeconds: 15.0
+                ) { repo in
+                    let remoteFile = try await repo.fetchAttributes(at: sourcePath)
+                    return FileProviderItemContract(remoteFile: remoteFile, hostID: self.hostID)
+                }
+                let currentItem = FileProviderItem(contract: currentContract)
+                let currentVersion = currentItem.itemVersion
+                guard version.contentVersion == currentVersion.contentVersion,
+                    version.metadataVersion == currentVersion.metadataVersion
+                else {
+                    safeCompletion((nil, [], false, NSError(
+                        domain: NSFileProviderErrorDomain,
+                        code: -2015,
+                        userInfo: [NSLocalizedDescriptionKey: "The remote item changed before this edit was applied."]
+                    )))
+                    return
+                }
+
+                // Stage content before changing the source path. Live SFTP uploads
+                // publish through a temporary path and a final rename.
+                if let newContents {
+                    try await repositoryProvider.withRepository(hostID: hostID, timeoutSeconds: 60.0) { repo in
+                        try await repo.upload(from: newContents, to: sourcePath) { transferProgress in
+                            progress.completedUnitCount = Int64(transferProgress.fractionCompleted * 100.0)
+                        }
                     }
                 }
 
-                // Handle new content upload if provided
-                if let newContents {
-                    try await repositoryProvider.withRepository(hostID: hostID, timeoutSeconds: 60.0) { repo in
-                        try await repo.upload(from: newContents, to: destinationPath) { transferProgress in
-                            progress.completedUnitCount = Int64(transferProgress.fractionCompleted * 100.0)
-                        }
+                // Handle rename / reparent after content is safely staged.
+                if destinationPath != sourcePath {
+                    try await repositoryProvider.withRepository(hostID: hostID, timeoutSeconds: 30.0) { repo in
+                        try await repo.rename(from: sourcePath, to: destinationPath)
                     }
                 }
 

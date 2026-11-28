@@ -59,9 +59,8 @@ public final class LiveFileProviderRepositoryProvider: FileProviderRepositoryPro
         let trustRecords = loadSharedTrustRecords()
         let trustEvaluator = InMemoryTrustStore(records: trustRecords)
 
-        var sshOptions = SSHOptions()
-        if case .ssh(let opts) = host.connection {
-            sshOptions = opts
+        guard case .ssh(let sshOptions) = host.connection else {
+            throw TransportError.unsupported
         }
 
         // Connect with bounded operation timeout
