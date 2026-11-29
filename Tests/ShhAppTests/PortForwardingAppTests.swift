@@ -348,13 +348,13 @@ final class PortForwardingAppTests: XCTestCase {
         // Emit closed event from underlying connection
         mock.emit(.closed)
         let closedDeadline = DispatchTime.now().uptimeNanoseconds + 1_000_000_000
-        while container.activeSession?.state != .disconnected
+        while container.activeSession?.state != .connecting
             && DispatchTime.now().uptimeNanoseconds < closedDeadline {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
 
-        // Session must be disconnected and forwarders stopped/cleared
-        XCTAssertEqual(container.activeSession?.state, .disconnected)
+        // Recovery is underway, but forwarding resources are already torn down.
+        XCTAssertEqual(container.activeSession?.state, .connecting)
         XCTAssertEqual(container.forwardingSessions.count, 0)
         XCTAssertEqual(container.activeForwardersCount, 0)
     }

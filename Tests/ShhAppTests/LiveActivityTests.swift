@@ -731,8 +731,12 @@ final class LiveActivityTests: XCTestCase {
   @MainActor
   func testForegroundProbeStopsClaimingConnectedUntilTransportConfirms() async throws {
     let connection = MockSSHConnection()
+    let probeGate = ProbeGate()
+    let probeStarted = expectation(description: "Foreground responsiveness probe started")
     connection.onTestResponsiveness = { _ in
-      try? await Task.sleep(nanoseconds: 200_000_000)
+      await probeGate.markStarted()
+      probeStarted.fulfill()
+      await probeGate.waitUntilOpen()
       return true
     }
     let transport = ControllableTransport()
@@ -748,13 +752,15 @@ final class LiveActivityTests: XCTestCase {
     let sessionID = try XCTUnwrap(container.activeSession?.id)
     try await waitForLiveActivityState(sessionID: sessionID, status: .connected)
 
+    defer { Task { await probeGate.open() } }
     container.handleScenePhaseChange(.background)
     container.handleScenePhaseChange(.active)
+    await fulfillment(of: [probeStarted], timeout: 5)
 
-    try await waitForLiveActivityState(sessionID: sessionID, status: .disconnected)
+    try await waitForLiveActivityState(sessionID: sessionID, status: .reconnecting)
     XCTAssertEqual(container.activeSession?.state, .connecting)
 
-    try await Task.sleep(nanoseconds: 250_000_000)
+    await probeGate.open()
     try await waitForLiveActivityState(sessionID: sessionID, status: .connected)
     XCTAssertEqual(container.activeSession?.state, .connected)
     await container.disconnect()
