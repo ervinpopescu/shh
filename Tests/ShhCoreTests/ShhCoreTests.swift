@@ -261,6 +261,22 @@ final class ShhCoreTests: XCTestCase {
         await connection.close()
     }
 
+    func testDemoSSHTransportStrictSSHRejectsUnknownHost() async throws {
+        let strictHost = try Host(
+            name: "Demo Strict SSH",
+            hostname: "strict.example",
+            username: "dev",
+            connection: .ssh(SSHOptions(strictHostKeyChecking: .trustedOnly))
+        )
+        do {
+            _ = try await DemoSSHTransport().connect(
+                host: strictHost, identity: nil, trustEvaluator: InMemoryTrustStore())
+            XCTFail("Expected strict unknown host rejection")
+        } catch let error as TransportError {
+            XCTAssertEqual(error, .remoteFailure("Host key is not trusted"))
+        }
+    }
+
     private struct FixedTrustEvaluator: HostTrustEvaluator {
         let status: TrustStatus
         let decision: TrustDecision

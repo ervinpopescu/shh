@@ -395,4 +395,63 @@ final class TranscriberAndRegistryTests: XCTestCase {
             XCTAssertTrue(desc.isLocalOnly, "All providers must be strictly local-only")
         }
     }
+
+    func testWhisperKitTranscriberMissingAudioAndValidatorErrorMapping() async throws {
+        final class DownloadThenThrowValidator: WhisperModelValidating, @unchecked Sendable {
+            var shouldThrow = false
+            func validateModel(at url: URL, tier: WhisperModelTier) throws -> Bool {
+                if shouldThrow {
+                    throw NSError(
+                        domain: "Validator", code: 10,
+                        userInfo: [NSLocalizedDescriptionKey: "io error"])
+                }
+                return true
+            }
+        }
+
+        let validator = DownloadThenThrowValidator()
+        let manager = WhisperModelManager(
+            modelsDirectory: tempModelsDir,
+            validator: validator,
+            downloader: SimpleDownloader()
+        )
+        let engine = MockWhisperKitEngine()
+        let transcriber = WhisperKitTranscriber(
+            modelManager: manager,
+            modelID: "openai_whisper-tiny",
+            engine: engine
+        )
+
+        let missingHandle = AudioRecordingHandle(
+            url: tempModelsDir.appendingPathComponent("missing.wav"))
+        await assertTranscriptionError(
+            operation: {
+                try await transcriber.transcribe(recording: missingHandle)
+            },
+            verify: { err in
+                if case .audioFileUnreadable = err {
+                } else {
+                    XCTFail("Expected audioFileUnreadable, got \(err)")
+                }
+            }
+        )
+
+        _ = try await manager.downloadModel(.tiny)
+        validator.shouldThrow = true
+        let validHandle = try makeTempWavHandle()
+        defer { validHandle.cleanup() }
+
+        await assertTranscriptionError(
+            operation: {
+                try await transcriber.transcribe(recording: validHandle)
+            },
+            verify: { err in
+                if case .transcriptionFailed(let reason) = err {
+                    XCTAssertTrue(reason.contains("Failed to locate local model assets"))
+                } else {
+                    XCTFail("Expected transcriptionFailed, got \(err)")
+                }
+            }
+        )
+    }
 }

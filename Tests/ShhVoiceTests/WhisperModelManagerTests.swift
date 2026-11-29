@@ -28,13 +28,24 @@ final class WhisperModelManagerTests: XCTestCase {
     struct MockDeviceChecker: DeviceResourceChecking {
         var freeDiskBytes: Int64 = 10_000_000_000  // 10 GB
         var memoryBytes: UInt64 = 8_000_000_000  // 8 GB
+        var diskSpaceError: Error? = nil
 
         func availableDiskSpace(at url: URL) throws -> Int64 {
-            freeDiskBytes
+            if let diskSpaceError {
+                throw diskSpaceError
+            }
+            return freeDiskBytes
         }
 
         var physicalMemoryBytes: UInt64 {
             memoryBytes
+        }
+    }
+
+    final class MutableModelValidator: WhisperModelValidating, @unchecked Sendable {
+        var result: Bool = true
+        func validateModel(at url: URL, tier: WhisperModelTier) throws -> Bool {
+            result
         }
     }
 
@@ -362,5 +373,59 @@ final class WhisperModelManagerTests: XCTestCase {
 
         let localURL = try await manager.localModelURL(for: .small)
         XCTAssertEqual(localURL.path, hfPath.path)
+    }
+
+    func testDiskSpaceQueryFailureThrowsTranscriptionFailed() async {
+        let checker = MockDeviceChecker(
+            diskSpaceError: NSError(
+                domain: "DiskCheck", code: 42,
+                userInfo: [NSLocalizedDescriptionKey: "statfs failed"]
+            ))
+        let manager = WhisperModelManager(
+            modelsDirectory: tempModelsDir,
+            deviceChecker: checker,
+            downloader: MockModelDownloader()
+        )
+
+        await assertTranscriptionError(
+            operation: {
+                try await manager.downloadModel(.tiny)
+            },
+            verify: { err in
+                if case .transcriptionFailed(let reason) = err {
+                    XCTAssertTrue(reason.contains("Failed to query available disk space"))
+                } else {
+                    XCTFail("Expected transcriptionFailed, got \(err)")
+                }
+            }
+        )
+    }
+
+    func testLocalModelURLRejectsCorruptInstalledModel() async throws {
+        let validator = MutableModelValidator()
+        let manager = WhisperModelManager(
+            modelsDirectory: tempModelsDir,
+            deviceChecker: MockDeviceChecker(),
+            validator: validator,
+            downloader: MockModelDownloader()
+        )
+
+        _ = try await manager.downloadModel(.tiny)
+        validator.result = false
+
+        await assertTranscriptionError(
+            operation: {
+                try await manager.localModelURL(for: .tiny)
+            },
+            verify: { err in
+                if case .transcriptionFailed(let reason) = err {
+                    XCTAssertTrue(reason.contains("incomplete or corrupt"))
+                } else {
+                    XCTFail("Expected transcriptionFailed, got \(err)")
+                }
+            }
+        )
+        let postState = await manager.state(for: .tiny)
+        XCTAssertEqual(postState, .notInstalled)
     }
 }

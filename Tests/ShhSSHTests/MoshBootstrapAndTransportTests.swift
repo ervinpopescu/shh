@@ -267,6 +267,28 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
         }
     }
 
+    func testBootstrapNonEmptyStdoutWithNonZeroExitThrowsExecutionError() async {
+        let executor = MockCommandExecutor { _ in
+            SSHCommandResult(
+                exitCode: 127,
+                stdout: "Welcome banner\n",
+                stderr: "bash: mosh-server: command not found\n"
+            )
+        }
+
+        let bootstrapper = MoshBootstrapper()
+        do {
+            _ = try await bootstrapper.bootstrap(executor: executor, options: MoshOptions())
+            XCTFail("Expected serverCommandNotFound")
+        } catch {
+            guard case MoshBootstrapError.serverCommandNotFound(let cmd) = error else {
+                XCTFail("Expected serverCommandNotFound, got \(error)")
+                return
+            }
+            XCTAssertEqual(cmd, "mosh-server")
+        }
+    }
+
     // MARK: - MoshDatagram Framing Tests
 
     func testMoshDatagramEncodeDecode() {
@@ -380,6 +402,13 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
     func testLiveMoshDatagramChannelSkipsSameEndpointUpdate() async throws {
         let channel = LiveMoshDatagramChannel(remoteHost: "127.0.0.1", remotePort: 60_001)
         try await channel.updateEndpoint(host: "127.0.0.1", port: 60_001)
+        await channel.close()
+    }
+
+    func testLiveMoshDatagramChannelEndpointUpdate() async throws {
+        let channel = LiveMoshDatagramChannel(remoteHost: "127.0.0.1", remotePort: 60_001)
+        try await channel.start()
+        try await channel.updateEndpoint(host: "127.0.0.1", port: 60_002)
         await channel.close()
     }
 

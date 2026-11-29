@@ -519,6 +519,21 @@ final class SFTPModelTests: XCTestCase {
         await assertThrowsUnsupported { _ = try await unavail.fetchAttributes(at: path) }
     }
 
+    func testDemoSFTPRepositoryMinimalHierarchyAndDanglingSymlink() async throws {
+        let repo = DemoSFTPRepository(seedDemoData: false)
+        let rootEntries = try await repo.listDirectory(at: .root)
+        XCTAssertTrue(rootEntries.isEmpty)
+
+        let dangling = RemotePath("/dangling")
+        await repo.addSymlink(at: dangling, target: "/missing")
+        let attrs = try await repo.fetchAttributes(at: dangling)
+        XCTAssertEqual(attrs.entryType, .symlink)
+
+        await assertThrowsSFTPError(.notFound(path: "/missing")) {
+            _ = try await repo.listDirectory(at: dangling)
+        }
+    }
+
     private func assertThrowsUnsupported(
         file: StaticString = #filePath,
         line: UInt = #line,

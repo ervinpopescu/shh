@@ -161,4 +161,103 @@ final class LiveSSHTransportTests: XCTestCase {
             XCTFail("Expected TransportError.cancelled, got \(error)", file: file, line: line)
         }
     }
+
+    func testConnectTargetBranchesViaInProcessServer() async throws {
+        let server = SSHTestServer()
+        server.authDelegate.expectedUsername = "testuser"
+        server.authDelegate.expectedPassword = "testpassword"
+        let port = try await server.start()
+        addTeardownBlock { try await server.stop() }
+
+        let credStore = InMemoryCredentialStore()
+        try await credStore.save(Data("testpassword".utf8), reference: "pass-ref")
+        try await credStore.save(Data("cf-secret-token".utf8), reference: "cf-secret-ref")
+
+        let identity = try IdentityDescriptor(
+            name: "Password",
+            kind: .password,
+            publicFingerprint: "fp",
+            keychainReference: "pass-ref"
+        )
+
+        let trustStore = InMemoryTrustStore()
+        await trustStore.save(
+            HostKeyChallenge(
+                hostname: "127.0.0.1",
+                port: port,
+                algorithm: "ssh-ed25519",
+                fingerprint: server.fingerprint
+            ))
+
+        let transport = LiveSSHTransport(credentialStore: credStore)
+
+        let cfHost = try ShhCore.Host(
+            name: "CF",
+            hostname: "placeholder.example",
+            port: port,
+            username: "testuser",
+            identityID: identity.id,
+            connection: .cloudflareAccess(
+                CloudflareAccessOptions(
+                    clientID: "cid",
+                    clientSecretKeychainRef: "cf-secret-ref",
+                    tunnelDomain: "127.0.0.1"
+                ))
+        )
+        let cfConn = try await transport.connect(
+            host: cfHost,
+            identity: identity,
+            trustEvaluator: trustStore
+        )
+        let exec = try XCTUnwrap(cfConn as? any SSHCommandExecuting)
+        let result = try await exec.executeCommand("echo cf-ok")
+        XCTAssertEqual(result.exitCode, 0)
+        await cfConn.close()
+
+        let tsHost = try ShhCore.Host(
+            name: "TS",
+            hostname: "placeholder.example",
+            port: port,
+            username: "testuser",
+            identityID: identity.id,
+            connection: .tailscale(
+                TailscaleOptions(tailscaleHostname: "127.0.0.1", checkHostKey: true))
+        )
+        let tsConn = try await transport.connect(
+            host: tsHost,
+            identity: identity,
+            trustEvaluator: trustStore
+        )
+        await tsConn.close()
+
+        let emptyJumpHost = try ShhCore.Host(
+            name: "EmptyJump",
+            hostname: "127.0.0.1",
+            port: port,
+            username: "testuser",
+            identityID: identity.id,
+            connection: .proxyJump(
+                ProxyJumpOptions(
+                    hopHostIDs: [],
+                    sshOptions: SSHOptions(
+                        connectTimeoutSeconds: 0, strictHostKeyChecking: .trustedOnly)
+                ))
+        )
+        let emptyJumpConn = try await transport.connect(
+            host: emptyJumpHost,
+            identity: identity,
+            trustEvaluator: trustStore
+        )
+        await emptyJumpConn.close()
+
+        for target in [emptyJumpHost, tsHost, cfHost] {
+            let conn = try await transport.connectProxyJump(
+                hops: [],
+                target: target,
+                targetIdentity: identity,
+                trustEvaluator: trustStore
+            )
+            await conn.close()
+        }
+    }
 }

@@ -122,7 +122,7 @@ final class ServerTelemetryTests: XCTestCase {
 
     func testParseLinuxProcLoadAvg() {
         let loadavgSample = "0.08 0.03 0.01 1/245 12345"
-        let telemetry = parser.parse(loadavgSample)
+        let telemetry = parser.parseLinux(loadavg: loadavgSample)
 
         XCTAssertNotNil(telemetry.loadAverage)
         XCTAssertEqual(telemetry.loadAverage?.0 ?? 0, 0.08, accuracy: 0.001)
