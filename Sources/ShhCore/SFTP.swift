@@ -440,3 +440,7 @@ public protocol SFTPRepository: Sendable {
     func rename(from oldPath: RemotePath, to newPath: RemotePath) async throws
     func fetchAttributes(at path: RemotePath) async throws -> RemoteFile
 }
+
+public protocol ClosableSFTPRepository: SFTPRepository {
+    func close() async
+}

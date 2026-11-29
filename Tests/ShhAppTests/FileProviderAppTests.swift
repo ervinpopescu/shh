@@ -467,6 +467,9 @@ final class FileProviderAppTests: XCTestCase {
         let initialPath = RemotePath("/home/dev/projects/original.txt")
         try await demoRepo.writeFile(data: Data("original content".utf8), at: initialPath, progress: nil)
 
+        let initialFile = try await demoRepo.fetchAttributes(at: initialPath)
+        let originalItem = FileProviderItem(contract: FileProviderItemContract(remoteFile: initialFile, hostID: hostID))
+
         let itemID = FileProviderItemIdentifier(hostID: hostID, remotePath: initialPath)
         let renamedItem = FileProviderItem(contract: FileProviderItemContract(
             identifier: itemID,
@@ -481,7 +484,7 @@ final class FileProviderAppTests: XCTestCase {
         var completionCount = 0
         _ = extensionInstance.modifyItem(
             renamedItem,
-            baseVersion: renamedItem.itemVersion,
+            baseVersion: originalItem.itemVersion,
             changedFields: [.filename],
             contents: nil,
             request: NSFileProviderRequest()
@@ -514,6 +517,9 @@ final class FileProviderAppTests: XCTestCase {
         let initialPath = RemotePath("/home/dev/projects/stay_safe.txt")
         try await demoRepo.writeFile(data: Data("safe content".utf8), at: initialPath, progress: nil)
 
+        let initialFile = try await demoRepo.fetchAttributes(at: initialPath)
+        let originalItem = FileProviderItem(contract: FileProviderItemContract(remoteFile: initialFile, hostID: hostID))
+
         let itemID = FileProviderItemIdentifier(hostID: hostID, remotePath: initialPath)
         let maliciousRenamedItem = FileProviderItem(contract: FileProviderItemContract(
             identifier: itemID,
@@ -528,7 +534,7 @@ final class FileProviderAppTests: XCTestCase {
         var completionCount = 0
         _ = extensionInstance.modifyItem(
             maliciousRenamedItem,
-            baseVersion: maliciousRenamedItem.itemVersion,
+            baseVersion: originalItem.itemVersion,
             changedFields: [.filename],
             contents: nil,
             request: NSFileProviderRequest()
@@ -586,6 +592,122 @@ final class FileProviderAppTests: XCTestCase {
         XCTAssertNotNil(observer.error)
         let nsError = observer.error as? NSError
         XCTAssertEqual(nsError?.code, NSFileProviderError.syncAnchorExpired.rawValue)
+
+        // Test anchor older than 1000-change retained boundary
+        for _ in 0..<1001 {
+            _ = await cache.recordChange(
+                itemIdentifier: FileProviderItemIdentifier(hostID: hostID, remotePath: RemotePath("/item")),
+                type: .updated,
+                item: nil
+            )
+        }
+        let expiredOldAnchor = FileProviderChangeAnchor(generation: 1)
+        let oldSyncAnchor = NSFileProviderSyncAnchor(expiredOldAnchor.encodedData())
+        let observer2 = ChangeObserver()
+        enumerator.enumerateChanges(for: observer2, from: oldSyncAnchor)
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertTrue(observer2.finished)
+        let nsError2 = observer2.error as? NSError
+        XCTAssertEqual(nsError2?.code, NSFileProviderError.syncAnchorExpired.rawValue)
+        #endif
+    }
+
+    func testFileProviderModifyItemRejectsStaleBaseVersionWithConflict() async throws {
+        #if canImport(FileProvider)
+        let demoRepo = DemoSFTPRepository(seedDemoData: true)
+        let provider = DemoFileProviderRepositoryProvider(repository: demoRepo)
+        let hostID = UUID()
+        let domain = NSFileProviderDomain(identifier: NSFileProviderDomainIdentifier(hostID.uuidString), displayName: "Test Domain")
+        let extensionInstance = FileProviderExtension(domain: domain, repositoryProvider: provider)
+
+        let initialPath = RemotePath("/home/dev/projects/stale.txt")
+        try await demoRepo.writeFile(data: Data("original content".utf8), at: initialPath, progress: nil)
+
+        let initialContract = try await demoRepo.fetchAttributes(at: initialPath)
+        let staleItem = FileProviderItem(contract: FileProviderItemContract(remoteFile: initialContract, hostID: hostID))
+        let staleVersion = staleItem.itemVersion
+
+        // Simulate remote update modifying version
+        try await demoRepo.writeFile(data: Data("concurrent update from remote".utf8), at: initialPath, progress: nil)
+
+        let itemID = FileProviderItemIdentifier(hostID: hostID, remotePath: initialPath)
+        let modifiedItem = FileProviderItem(contract: FileProviderItemContract(
+            identifier: itemID,
+            parentIdentifier: itemID.parentIdentifier,
+            filename: "stale.txt",
+            isDirectory: false,
+            size: 20,
+            contentTypeIdentifier: "public.plain-text"
+        ))
+
+        let expectation = expectation(description: "Modify stale version rejected with conflict")
+        _ = extensionInstance.modifyItem(
+            modifiedItem,
+            baseVersion: staleVersion,
+            changedFields: [.contents],
+            contents: nil,
+            request: NSFileProviderRequest()
+        ) { modifiedItem, fields, shouldFetch, error in
+            XCTAssertNil(modifiedItem)
+            let nsError = error as? NSError
+            XCTAssertEqual(nsError?.domain, NSFileProviderErrorDomain)
+            XCTAssertEqual(nsError?.code, -2015)
+            expectation.fulfill()
+        }
+
+        await fulfillment(of: [expectation], timeout: 5.0)
+        #endif
+    }
+
+    func testFileProviderModifyItemRenameAndContentCombined() async throws {
+        #if canImport(FileProvider)
+        let demoRepo = DemoSFTPRepository(seedDemoData: true)
+        let provider = DemoFileProviderRepositoryProvider(repository: demoRepo)
+        let hostID = UUID()
+        let domain = NSFileProviderDomain(identifier: NSFileProviderDomainIdentifier(hostID.uuidString), displayName: "Test Domain")
+        let extensionInstance = FileProviderExtension(domain: domain, repositoryProvider: provider)
+
+        let sourcePath = RemotePath("/home/dev/projects/before_both.txt")
+        try await demoRepo.writeFile(data: Data("initial".utf8), at: sourcePath, progress: nil)
+
+        let initialContract = try await demoRepo.fetchAttributes(at: sourcePath)
+        let currentItem = FileProviderItem(contract: FileProviderItemContract(remoteFile: initialContract, hostID: hostID))
+
+        let itemID = FileProviderItemIdentifier(hostID: hostID, remotePath: sourcePath)
+        let targetParentID = itemID.parentIdentifier
+        let combinedItem = FileProviderItem(contract: FileProviderItemContract(
+            identifier: itemID,
+            parentIdentifier: targetParentID,
+            filename: "after_both.txt",
+            isDirectory: false,
+            size: 11,
+            contentTypeIdentifier: "public.plain-text"
+        ))
+
+        let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("combined_\(UUID().uuidString).txt")
+        try "new content".write(to: tempURL, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: tempURL) }
+
+        let expectation = expectation(description: "Modify combined rename and contents")
+        _ = extensionInstance.modifyItem(
+            combinedItem,
+            baseVersion: currentItem.itemVersion,
+            changedFields: [.filename, .contents],
+            contents: tempURL,
+            request: NSFileProviderRequest()
+        ) { modifiedItem, fields, shouldFetch, error in
+            XCTAssertNil(error)
+            XCTAssertEqual(modifiedItem?.filename, "after_both.txt")
+            expectation.fulfill()
+        }
+
+        await fulfillment(of: [expectation], timeout: 5.0)
+
+        // Verify source is gone and destination has new content
+        let oldFile = try? await demoRepo.fetchAttributes(at: sourcePath)
+        XCTAssertNil(oldFile)
+        let newContent = try await demoRepo.readFile(at: RemotePath("/home/dev/projects/after_both.txt"))
+        XCTAssertEqual(String(data: newContent, encoding: .utf8), "new content")
         #endif
     }
 

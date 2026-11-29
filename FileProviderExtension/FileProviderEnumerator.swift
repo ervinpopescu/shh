@@ -243,8 +243,10 @@ public final class FileProviderEnumerator: NSObject, NSFileProviderEnumerator {
             let changeAnchor = FileProviderChangeAnchor.decode(from: anchor.rawValue) ?? FileProviderChangeAnchor(generation: 0)
             let currentAnchor = await cache.currentAnchor()
 
-            // If anchor generation is in the future, signal expired sync anchor
-            if changeAnchor.generation > currentAnchor.generation {
+            // Anchors outside either side of the retained change window cannot
+            // produce a complete change set.
+            let isExpired = await cache.isAnchorExpired(changeAnchor)
+            if changeAnchor.generation > currentAnchor.generation || isExpired {
                 safeObserver.finishEnumeratingWithError(NSFileProviderError(.syncAnchorExpired))
                 return
             }

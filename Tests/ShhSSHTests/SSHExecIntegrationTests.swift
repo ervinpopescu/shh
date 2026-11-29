@@ -600,28 +600,34 @@ final class SSHExecIntegrationTests: XCTestCase {
 
         let (_, connection) = try await makeConnectedClient(
             server: server,
-            keepaliveInterval: 0.01,
+            // Keep the first probe after the event stream subscription. The
+            // keepalive task starts during connect, so a shorter interval can
+            // close the connection before the listener is registered.
+            keepaliveInterval: 0.5,
             keepaliveTimeout: 0.1
         )
         addTeardownBlock { await connection.close() }
         let events = await connection.events()
         let observedError = AtomicBox<TransportError?>(nil)
+        let errorExpectation = expectation(description: "Keepalive timeout is published")
         let eventTask = Task {
             do {
                 for try await event in events {
                     if case .error(let error) = event {
                         observedError.set(error)
+                        errorExpectation.fulfill()
                         return
                     }
                 }
             } catch {
                 if let transportError = error as? TransportError {
                     observedError.set(transportError)
+                    errorExpectation.fulfill()
                 }
             }
         }
 
-        try await Task.sleep(nanoseconds: 300_000_000)
+        await fulfillment(of: [errorExpectation], timeout: 2.0)
         await connection.close()
         _ = await eventTask.result
 
