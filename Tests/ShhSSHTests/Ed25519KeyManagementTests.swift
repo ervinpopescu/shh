@@ -155,6 +155,15 @@ final class Ed25519KeyManagementTests: XCTestCase {
         assertInvalidPrivateKey("", detail: expectedDetail)
     }
 
+    func testImportMalformedPKCS8KeyThrows() {
+        let pem = "-----BEGIN PRIVATE KEY-----\nAQIDBA==\n-----END PRIVATE KEY-----"
+        assertInvalidPrivateKey(
+            pem,
+            detail:
+                "Could not parse Ed25519 private key. Ensure the entire key block is included."
+        )
+    }
+
     func testImportRSAPrivateKeyThrowsInformativeError() {
         let expectedDetail =
             "RSA private keys are not currently supported. Please use an Ed25519 key or password."

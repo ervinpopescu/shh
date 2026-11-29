@@ -294,6 +294,21 @@ final class SFTPModelTests: XCTestCase {
         XCTAssertEqual(symlink?.symlinkTarget, "/home/dev/projects/shh")
     }
 
+    func testDemoSFTPRepositorySymlinkTraversalStopsAtDepthBound() async throws {
+        let repo = DemoSFTPRepository(seedDemoData: false)
+        let terminal = RemotePath("/terminal")
+        await repo.addDirectory(at: terminal)
+        for depth in 0..<11 {
+            let path = RemotePath("/link\(depth)")
+            let target = depth == 10 ? "/terminal" : "/link\(depth + 1)"
+            await repo.addSymlink(at: path, target: target)
+        }
+
+        let resolved = try await repo.fetchAttributes(at: RemotePath("/link0"))
+        XCTAssertEqual(resolved.path, RemotePath("/link10"))
+        XCTAssertEqual(resolved.entryType, .symlink)
+    }
+
     // MARK: - 6. DemoSFTPRepository Byte Fidelity (Read / Write)
 
     func testDemoSFTPRepositoryReadFileAndWriteFileByteFidelity() async throws {
