@@ -200,7 +200,9 @@ final class AppContainer: ObservableObject {
 
     // MARK: - SFTP & File Management
     public let customSFTPRepository: (any SFTPRepository)?
+    private let sftpConnector: (@Sendable (Host, IdentityDescriptor?, any HostTrustEvaluator, any CredentialStore, SSHOptions) async throws -> any SFTPRepository)?
     @Published public var sftpRepository: (any SFTPRepository)?
+    private(set) var sftpHostID: UUID?
     @Published public var currentPath: RemotePath = RemotePath("/home/dev")
     @Published public var currentDirectoryFiles: [RemoteFile] = []
     @Published public var isLoadingDirectory: Bool = false
@@ -395,6 +397,7 @@ final class AppContainer: ObservableObject {
         reachabilityMonitor: (any ReachabilityMonitoring)? = nil,
         reconnectCoordinator: ReconnectCoordinator? = nil,
         sftpRepository: (any SFTPRepository)? = nil,
+        sftpConnector: (@Sendable (Host, IdentityDescriptor?, any HostTrustEvaluator, any CredentialStore, SSHOptions) async throws -> any SFTPRepository)? = nil,
         portForwardingManager: (any PortForwardingManaging)? = nil,
         hostResolver: LiveSSHTransport.HostResolver? = nil,
         fileProviderHelper: FileProviderManagerHelper = .shared,
@@ -542,6 +545,7 @@ final class AppContainer: ObservableObject {
         self.bonjourDiscovery = resolvedBonjour
 
         self.customSFTPRepository = sftpRepository
+        self.sftpConnector = sftpConnector
         if let sftpRepository {
             self.sftpRepository = sftpRepository
         } else if self.transport is DemoSSHTransport {
@@ -1917,12 +1921,18 @@ final class AppContainer: ObservableObject {
         drainPendingConflicts()
 
         if customSFTPRepository == nil {
-            if let live = sftpRepository as? LiveSFTPRepository {
-                await live.close()
-            }
+            let repoToClose = sftpRepository
             if !isDemo {
                 sftpRepository = nil
             }
+            sftpHostID = nil
+            if let closable = repoToClose as? any ClosableSFTPRepository {
+                await closable.close()
+            } else if let live = repoToClose as? LiveSFTPRepository {
+                await live.close()
+            }
+        } else {
+            sftpHostID = nil
         }
         directoryCache.removeAll()
         cleanTemporaryTransfersDirectory(removeAll: true)
@@ -3567,7 +3577,7 @@ final class AppContainer: ObservableObject {
 
     public func openSecondarySFTP(for host: Host) {
         secondaryPaneMode = .sftp(host)
-        if sftpRepository == nil || activeHost?.id != host.id {
+        if sftpHostID != host.id || sftpRepository == nil {
             Task {
                 await setupSFTPForHost(host)
             }
@@ -3586,47 +3596,89 @@ final class AppContainer: ObservableObject {
 
     func setupSFTPForHost(_ host: Host) async {
         guard customSFTPRepository == nil else {
+            self.sftpHostID = host.id
             await loadDirectory(at: currentPath)
-            return
-        }
-        if case .mosh = host.connection {
-            // Mosh connections operate over UDP and do not establish an SFTP subsystem channel
-            self.sftpRepository = nil
-            self.sftpErrorMessage = nil
-            self.lastSFTPFailure = nil
             return
         }
 
         sftpSetupGeneration += 1
         let currentGen = sftpSetupGeneration
 
+        if let closable = sftpRepository as? any ClosableSFTPRepository {
+            self.sftpRepository = nil
+            self.sftpHostID = nil
+            await closable.close()
+            guard sftpSetupGeneration == currentGen else { return }
+        } else if let liveRepository = sftpRepository as? LiveSFTPRepository {
+            self.sftpRepository = nil
+            self.sftpHostID = nil
+            await liveRepository.close()
+            guard sftpSetupGeneration == currentGen else { return }
+        } else if !isDemo {
+            self.sftpRepository = nil
+            self.sftpHostID = nil
+        } else {
+            self.sftpHostID = nil
+        }
+
+        if case .mosh = host.connection {
+            // Mosh connections operate over UDP and do not establish an SFTP subsystem channel
+            self.sftpRepository = nil
+            self.sftpHostID = nil
+            self.sftpErrorMessage = nil
+            self.lastSFTPFailure = nil
+            return
+        }
+
         if isDemo {
             if sftpRepository == nil {
                 sftpRepository = DemoSFTPRepository(seedDemoData: true)
             }
             guard sftpSetupGeneration == currentGen else { return }
+            self.sftpHostID = host.id
             self.sftpErrorMessage = nil
             self.lastSFTPFailure = nil
             await loadDirectory(at: currentPath)
         } else {
             do {
-                let repo = try await LiveSFTPRepository.connect(
-                    host: host,
-                    identity: try await resolveIdentity(for: host),
-                    trustEvaluator: trustStore,
-                    credentialStore: credentialStore
-                )
+                guard case .ssh(let options) = host.connection else {
+                    throw TransportError.unsupported
+                }
+                let repo: any SFTPRepository
+                if let sftpConnector {
+                    repo = try await sftpConnector(
+                        host,
+                        try await resolveIdentity(for: host),
+                        trustStore,
+                        credentialStore,
+                        options
+                    )
+                } else {
+                    repo = try await LiveSFTPRepository.connect(
+                        host: host,
+                        identity: try await resolveIdentity(for: host),
+                        trustEvaluator: trustStore,
+                        credentialStore: credentialStore,
+                        options: options
+                    )
+                }
                 guard sftpSetupGeneration == currentGen else {
-                    Task { await repo.close() }
+                    if let closable = repo as? any ClosableSFTPRepository {
+                        Task { await closable.close() }
+                    } else if let live = repo as? LiveSFTPRepository {
+                        Task { await live.close() }
+                    }
                     return
                 }
                 self.sftpRepository = repo
+                self.sftpHostID = host.id
                 self.sftpErrorMessage = nil
                 self.lastSFTPFailure = nil
                 await loadDirectory(at: currentPath)
             } catch {
                 guard sftpSetupGeneration == currentGen else { return }
                 self.sftpRepository = nil
+                self.sftpHostID = nil
                 let failure = ConnectionFailure.from(error: error, host: host)
                 self.lastSFTPFailure = failure
                 self.sftpErrorMessage = failure.reason
@@ -4149,7 +4201,7 @@ final class AppContainer: ObservableObject {
         var existsRemote = false
         if currentPath == dir && currentDirectoryFiles.contains(where: { $0.name == fileName }) {
             existsRemote = true
-        } else if let _ = try? await repo.fetchAttributes(at: remotePath) {
+        } else if (try? await repo.fetchAttributes(at: remotePath)) != nil {
             existsRemote = true
         }
 
@@ -4921,6 +4973,9 @@ final class AppContainer: ObservableObject {
             setTerminalTheme(preferences.terminalTheme)
             if let fontSize = preferences.defaultTerminalFontSize {
                 terminalController.setTerminalFontSize(fontSize)
+            }
+            if let voiceProvider = preferences.voiceProvider {
+                selectVoiceProvider(id: voiceProvider)
             }
         }
     }

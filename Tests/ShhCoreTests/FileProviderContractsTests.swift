@@ -99,6 +99,22 @@ final class FileProviderContractsTests: XCTestCase {
         XCTAssertEqual(decoded?.generation, anchor2.generation)
     }
 
+    func testOldAnchorsExpireAtTheRetainedChangeBoundary() async {
+        let cache = FileProviderMetadataCache()
+        let itemID = FileProviderItemIdentifier(hostID: UUID(), remotePath: RemotePath("/item"))
+
+        for _ in 0..<1001 {
+            _ = await cache.recordChange(itemIdentifier: itemID, type: .updated, item: nil)
+        }
+
+        let expired = await cache.isAnchorExpired(FileProviderChangeAnchor(generation: 1))
+        let retained = await cache.isAnchorExpired(FileProviderChangeAnchor(generation: 2))
+        let changes = await cache.changesSince(anchor: FileProviderChangeAnchor(generation: 2))
+        XCTAssertTrue(expired)
+        XCTAssertFalse(retained)
+        XCTAssertEqual(changes.count, 1000)
+    }
+
     func testOfflineOperationOrderingAndStatusTransitions() async {
         let cache = FileProviderMetadataCache()
         let hostID = UUID()

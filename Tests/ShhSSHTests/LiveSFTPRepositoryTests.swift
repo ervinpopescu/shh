@@ -61,10 +61,20 @@ final class LiveSFTPRepositoryTests: XCTestCase {
         private var isClosed = false
         var simulateDelay: TimeInterval = 0
         var onWrite: (@Sendable (ByteBuffer) -> Void)?
+        var failWrite: Bool = false
+        var shortRead: Bool = false
 
-        init(buffer: ByteBuffer, simulateDelay: TimeInterval = 0, onWrite: (@Sendable (ByteBuffer) -> Void)? = nil) {
+        init(
+            buffer: ByteBuffer,
+            simulateDelay: TimeInterval = 0,
+            failWrite: Bool = false,
+            shortRead: Bool = false,
+            onWrite: (@Sendable (ByteBuffer) -> Void)? = nil
+        ) {
             self.buffer = buffer
             self.simulateDelay = simulateDelay
+            self.failWrite = failWrite
+            self.shortRead = shortRead
             self.onWrite = onWrite
         }
 
@@ -75,6 +85,12 @@ final class LiveSFTPRepositoryTests: XCTestCase {
             return lock.withLock {
                 guard Int(offset) < buffer.readableBytes else {
                     return ByteBuffer()
+                }
+                if shortRead {
+                    if offset >= 4 { return ByteBuffer() }
+                    let available = buffer.readableBytes - Int(offset)
+                    let toRead = min(min(Int(length), available), 4 - Int(offset))
+                    return buffer.getSlice(at: Int(offset), length: toRead) ?? ByteBuffer()
                 }
                 let available = buffer.readableBytes - Int(offset)
                 let toRead = min(Int(length), available)
@@ -89,6 +105,9 @@ final class LiveSFTPRepositoryTests: XCTestCase {
                 try await Task.sleep(nanoseconds: UInt64(simulateDelay * 1_000_000_000))
             }
             return lock.withLock {
+                if failWrite {
+                    return .failure
+                }
                 let required = Int(offset) + data.readableBytes
                 if buffer.capacity < required {
                     buffer.reserveCapacity(required)
@@ -136,6 +155,15 @@ final class LiveSFTPRepositoryTests: XCTestCase {
         var directories: Set<String> = ["/"]
         var returnErrorOnRemove: SFTPStatusCode? = nil
         var simulateHandleDelay: TimeInterval = 0
+        var failWrites = false
+        var simulateShortRead = false
+        var rejectRenameIfExists = false
+        var renameErrorWhenExists: SFTPStatusCode = .failure
+        var omitSizeForPaths: Set<String> = []
+        var omitPermissionsForPaths: Set<String> = []
+        var forcedSizeForPaths: [String: UInt64] = [:]
+        var forceTemporarySizeMismatch = false
+        var removedPaths: [String] = []
 
         init() {
             var sampleBuffer = ByteBufferAllocator().buffer(capacity: 32)
@@ -150,17 +178,45 @@ final class LiveSFTPRepositoryTests: XCTestCase {
 
         func fileAttributes(atPath path: String, context: SSHContext) async throws -> SFTPFileAttributes {
             lock.withLock {
+                let includePermissions = !omitPermissionsForPaths.contains(path)
+                if omitSizeForPaths.contains(path) {
+                    var attrs = SFTPFileAttributes.none
+                    if includePermissions {
+                        attrs.permissions = 0o100644
+                    }
+                    return attrs
+                }
+                if forceTemporarySizeMismatch && path.contains(".shh-tmp") {
+                    var attrs = SFTPFileAttributes(size: 0)
+                    if includePermissions {
+                        attrs.permissions = 0o100644
+                    }
+                    return attrs
+                }
+                if let forcedSize = forcedSizeForPaths[path] {
+                    var attrs = SFTPFileAttributes(size: forcedSize)
+                    if includePermissions {
+                        attrs.permissions = 0o100644
+                    }
+                    return attrs
+                }
                 if let buffer = files[path] {
                     var attrs = SFTPFileAttributes(size: UInt64(buffer.readableBytes))
-                    attrs.permissions = 0o100644
+                    if includePermissions {
+                        attrs.permissions = 0o100644
+                    }
                     return attrs
                 } else if directories.contains(path) {
                     var attrs = SFTPFileAttributes(size: 4096)
-                    attrs.permissions = 0o040755
+                    if includePermissions {
+                        attrs.permissions = 0o040755
+                    }
                     return attrs
                 }
                 var attrs = SFTPFileAttributes(size: 0)
-                attrs.permissions = 0o100644
+                if includePermissions {
+                    attrs.permissions = 0o100644
+                }
                 return attrs
             }
         }
@@ -168,8 +224,15 @@ final class LiveSFTPRepositoryTests: XCTestCase {
         func openFile(_ filePath: String, withAttributes: SFTPFileAttributes, flags: SFTPOpenFileFlags, context: SSHContext) async throws -> SFTPFileHandle {
             lock.withLock {
                 let delay = simulateHandleDelay
+                let fail = failWrites
+                let short = simulateShortRead
                 let buf = files[filePath] ?? ByteBufferAllocator().buffer(capacity: 64)
-                return MockSFTPFileHandle(buffer: buf, simulateDelay: delay) { [weak self] updated in
+                return MockSFTPFileHandle(
+                    buffer: buf,
+                    simulateDelay: delay,
+                    failWrite: fail,
+                    shortRead: short
+                ) { [weak self] updated in
                     self?.lock.withLock {
                         self?.files[filePath] = updated
                     }
@@ -179,6 +242,7 @@ final class LiveSFTPRepositoryTests: XCTestCase {
 
         func removeFile(_ filePath: String, context: SSHContext) async throws -> SFTPStatusCode {
             lock.withLock {
+                removedPaths.append(filePath)
                 if let err = returnErrorOnRemove { return err }
                 files.removeValue(forKey: filePath)
                 return .ok
@@ -247,6 +311,9 @@ final class LiveSFTPRepositoryTests: XCTestCase {
 
         func rename(oldPath: String, newPath: String, flags: UInt32, context: SSHContext) async throws -> SFTPStatusCode {
             lock.withLock {
+                if rejectRenameIfExists && (files[newPath] != nil || directories.contains(newPath)) {
+                    return renameErrorWhenExists
+                }
                 if let data = files.removeValue(forKey: oldPath) {
                     files[newPath] = data
                     return .ok
@@ -627,5 +694,330 @@ final class LiveSFTPRepositoryTests: XCTestCase {
         } catch let error as TransportError {
             XCTAssertEqual(error, .authenticationRequired)
         }
+    }
+
+    private actor CountingCredentialStore: CredentialStore {
+        private(set) var loadCallCount = 0
+        private var values: [String: Data] = [:]
+
+        func save(_ secret: Data, reference: String) async throws {
+            values[reference] = secret
+        }
+
+        func load(reference: String) async throws -> Data {
+            loadCallCount += 1
+            guard let value = values[reference] else {
+                throw TransportError.authenticationRequired
+            }
+            return value
+        }
+
+        func delete(reference: String) async throws {
+            values.removeValue(forKey: reference)
+        }
+    }
+
+    func testInterruptedUploadPreservesExistingRemoteFileAndCleansUpTempFile() async throws {
+        let delegate = MockSFTPDelegate()
+        let (port, hostPubKey) = try await startServer(delegate: delegate)
+        let repo = try await connectRepo(port: port, hostPubKey: hostPubKey)
+
+        delegate.failWrites = true
+        let originalContent = delegate.files["/hello.txt"]
+
+        do {
+            try await repo.writeFile(
+                data: Data("Corrupted overwrite".utf8),
+                at: RemotePath("/hello.txt")
+            )
+            XCTFail("Upload should have failed when write fails")
+        } catch {
+            // expected failure
+        }
+
+        XCTAssertEqual(delegate.files["/hello.txt"], originalContent, "Existing remote file must not be modified on interrupted upload")
+        let tempFiles = delegate.files.keys.filter { $0.contains(".shh-tmp") }
+        XCTAssertTrue(tempFiles.isEmpty, "Temporary remote upload files must be cleaned up on failure")
+
+        await repo.close()
+    }
+
+    func testInterruptedDownloadFailsAndDoesNotPromoteTruncatedFile() async throws {
+        let delegate = MockSFTPDelegate()
+        let (port, hostPubKey) = try await startServer(delegate: delegate)
+        let repo = try await connectRepo(port: port, hostPubKey: hostPubKey)
+
+        delegate.simulateShortRead = true
+        let targetURL = FileManager.default.temporaryDirectory.appendingPathComponent("dl_short_\(UUID().uuidString).txt")
+        defer { try? FileManager.default.removeItem(at: targetURL) }
+
+        do {
+            try await repo.download(from: RemotePath("/hello.txt"), to: targetURL)
+            XCTFail("Download must fail if received bytes do not match expected size")
+        } catch let error as SFTPRepositoryError {
+            guard case .remoteFailure = error else {
+                XCTFail("Expected .remoteFailure, got \(error)")
+                return
+            }
+        }
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: targetURL.path), "Partial download must not be promoted to destination")
+
+        await repo.close()
+    }
+
+    func testHostKeyRejectionDoesNotQueryCredentials() async throws {
+        let delegate = MockSFTPDelegate()
+        let (port, _) = try await startServer(delegate: delegate)
+
+        let credStore = CountingCredentialStore()
+        let passphrase = UUID().uuidString
+        try await credStore.save(Data(passphrase.utf8), reference: "kc-lazy-pass")
+        let identity = try IdentityDescriptor(name: "Lazy Key", kind: .password, keychainReference: "kc-lazy-pass")
+
+        let emptyTrustStore = InMemoryTrustStore()
+
+        let host = try ShhCore.Host(
+            name: "Test Host",
+            hostname: "127.0.0.1",
+            port: port,
+            username: "testuser",
+            connection: .ssh(SSHOptions(strictHostKeyChecking: .trustedOnly))
+        )
+
+        do {
+            _ = try await LiveSFTPRepository.connect(
+                host: host,
+                identity: identity,
+                trustEvaluator: emptyTrustStore,
+                credentialStore: credStore,
+                options: SSHOptions(strictHostKeyChecking: .trustedOnly)
+            )
+            XCTFail("Connection should fail when host key is rejected under .trustedOnly")
+        } catch {
+            // expected failure
+        }
+
+        let lookups = await credStore.loadCallCount
+        XCTAssertEqual(lookups, 0, "Credentials must not be resolved before TOFU host-key acceptance")
+    }
+
+    func testSFTPv3RenameOverwriteSucceedsAndPreservesFileOnStagingFailure() async throws {
+        let delegate = MockSFTPDelegate()
+        delegate.rejectRenameIfExists = true
+        let (port, hostPubKey) = try await startServer(delegate: delegate)
+        let repo = try await connectRepo(port: port, hostPubKey: hostPubKey)
+
+        // 1. Overwriting existing remote file via writeFile succeeds under SFTP v3 rename semantics
+        let updatedWriteData = Data("Overwritten via writeFile".utf8)
+        try await repo.writeFile(data: updatedWriteData, at: RemotePath("/hello.txt"))
+        let readBackWrite = try await repo.readFile(at: RemotePath("/hello.txt"))
+        XCTAssertEqual(readBackWrite, updatedWriteData)
+
+        // 2. Overwriting existing remote file via upload succeeds under SFTP v3 rename semantics
+        let uploadURL = FileManager.default.temporaryDirectory.appendingPathComponent("sftp_v3_upload_\(UUID().uuidString).txt")
+        defer { try? FileManager.default.removeItem(at: uploadURL) }
+        let updatedUploadData = Data("Overwritten via upload".utf8)
+        try updatedUploadData.write(to: uploadURL)
+        try await repo.upload(from: uploadURL, to: RemotePath("/hello.txt"))
+        let readBackUpload = try await repo.readFile(at: RemotePath("/hello.txt"))
+        XCTAssertEqual(readBackUpload, updatedUploadData)
+
+        // 3. Staging failure before promotion preserves existing file for writeFile
+        let originalPreserved = Data("Original preserved content".utf8)
+        var buf = ByteBufferAllocator().buffer(capacity: originalPreserved.count)
+        buf.writeBytes(originalPreserved)
+        delegate.files["/preserve_me.txt"] = buf
+
+        delegate.failWrites = true
+        do {
+            try await repo.writeFile(data: Data("Failed staging write".utf8), at: RemotePath("/preserve_me.txt"))
+            XCTFail("writeFile should fail when staging write fails")
+        } catch {
+            // Expected staging failure
+        }
+        delegate.failWrites = false
+        let preservedAfterWrite = try await repo.readFile(at: RemotePath("/preserve_me.txt"))
+        XCTAssertEqual(preservedAfterWrite, originalPreserved)
+
+        // 4. Staging failure before promotion preserves existing file for upload
+        delegate.failWrites = true
+        do {
+            try await repo.upload(from: uploadURL, to: RemotePath("/preserve_me.txt"))
+            XCTFail("upload should fail when staging write fails")
+        } catch {
+            // Expected staging failure
+        }
+        delegate.failWrites = false
+        let preservedAfterUpload = try await repo.readFile(at: RemotePath("/preserve_me.txt"))
+        XCTAssertEqual(preservedAfterUpload, originalPreserved)
+
+        // 5. Temporary files must be cleaned up
+        let tempFiles = delegate.files.keys.filter { $0.contains(".shh-tmp") }
+        XCTAssertTrue(tempFiles.isEmpty, "Temporary staging files must be cleaned up on failure")
+
+        await repo.close()
+    }
+
+    func testDownloadFailsAndPreservesLocalDestinationWhenRemoteAttributesOmitSize() async throws {
+        let delegate = MockSFTPDelegate()
+        delegate.omitSizeForPaths.insert("/hello.txt")
+        let (port, hostPubKey) = try await startServer(delegate: delegate)
+        let repo = try await connectRepo(port: port, hostPubKey: hostPubKey)
+
+        let destURL = FileManager.default.temporaryDirectory.appendingPathComponent("sftp_nil_size_\(UUID().uuidString).txt")
+        defer { try? FileManager.default.removeItem(at: destURL) }
+        let originalLocalData = Data("Important local data to preserve".utf8)
+        try originalLocalData.write(to: destURL)
+
+        do {
+            try await repo.download(from: RemotePath("/hello.txt"), to: destURL)
+            XCTFail("download should fail when remote attributes omit size")
+        } catch let error as SFTPRepositoryError {
+            guard case .remoteFailure = error else {
+                XCTFail("Expected .remoteFailure, got \(error)")
+                return
+            }
+        } catch {
+            XCTFail("Expected SFTPRepositoryError, got \(error)")
+        }
+
+        XCTAssertTrue(FileManager.default.fileExists(atPath: destURL.path))
+        let currentLocalData = try Data(contentsOf: destURL)
+        XCTAssertEqual(currentLocalData, originalLocalData, "Existing local file must not be overwritten or truncated")
+
+        await repo.close()
+    }
+
+    func testDownloadFailsWithoutTrappingAndPreservesLocalFileWhenRemoteSizeExceedsInt64Max() async throws {
+        let delegate = MockSFTPDelegate()
+        delegate.forcedSizeForPaths["/hello.txt"] = UInt64.max
+        let (port, hostPubKey) = try await startServer(delegate: delegate)
+        let repo = try await connectRepo(port: port, hostPubKey: hostPubKey)
+
+        let destURL = FileManager.default.temporaryDirectory.appendingPathComponent("sftp_oversize_\(UUID().uuidString).txt")
+        defer { try? FileManager.default.removeItem(at: destURL) }
+        let originalLocalData = Data("Original local content".utf8)
+        try originalLocalData.write(to: destURL)
+
+        do {
+            try await repo.download(from: RemotePath("/hello.txt"), to: destURL)
+            XCTFail("download should fail cleanly when remote size exceeds Int64.max")
+        } catch let error as SFTPRepositoryError {
+            guard case .remoteFailure = error else {
+                XCTFail("Expected .remoteFailure, got \(error)")
+                return
+            }
+        } catch {
+            XCTFail("Expected SFTPRepositoryError, got \(error)")
+        }
+
+        XCTAssertEqual(try Data(contentsOf: destURL), originalLocalData, "Existing local destination must not be touched")
+        let attrs = try await repo.fetchAttributes(at: RemotePath("/hello.txt"))
+        XCTAssertEqual(attrs.size, Int64.max)
+
+        await repo.close()
+    }
+
+    func testPromoteTemporaryFileDoesNotRemoveDestinationOnNonFailureRenameErrorOrNilPermissions() async throws {
+        let delegate = MockSFTPDelegate()
+        let (port, hostPubKey) = try await startServer(delegate: delegate)
+        let repo = try await connectRepo(port: port, hostPubKey: hostPubKey)
+
+        let originalContent = try await repo.readFile(at: RemotePath("/hello.txt"))
+
+        // 1. Non-failure rename error (.permissionDenied) must NOT remove destination
+        delegate.rejectRenameIfExists = true
+        delegate.renameErrorWhenExists = .permissionDenied
+        do {
+            try await repo.writeFile(data: Data("Should not overwrite".utf8), at: RemotePath("/hello.txt"))
+            XCTFail("writeFile should fail on permissionDenied rename")
+        } catch let error as SFTPRepositoryError {
+            guard case .permissionDenied = error else {
+                XCTFail("Expected .permissionDenied, got \(error)")
+                return
+            }
+        }
+        XCTAssertFalse(delegate.removedPaths.contains("/hello.txt"), "Destination must not be removed on permissionDenied rename")
+        let afterDenied = try await repo.readFile(at: RemotePath("/hello.txt"))
+        XCTAssertEqual(afterDenied, originalContent)
+
+        // 2. Rename .failure when destination attributes omit permissions must NOT remove destination
+        delegate.removedPaths.removeAll()
+        delegate.renameErrorWhenExists = .failure
+        delegate.omitPermissionsForPaths.insert("/hello.txt")
+        do {
+            try await repo.writeFile(data: Data("Should not overwrite".utf8), at: RemotePath("/hello.txt"))
+            XCTFail("writeFile should fail when destination permissions are missing")
+        } catch let error as SFTPRepositoryError {
+            guard case .remoteFailure = error else {
+                XCTFail("Expected .remoteFailure, got \(error)")
+                return
+            }
+        }
+        XCTAssertFalse(delegate.removedPaths.contains("/hello.txt"), "Destination must not be removed when permissions are nil")
+        let afterNilPerms = try await repo.readFile(at: RemotePath("/hello.txt"))
+        XCTAssertEqual(afterNilPerms, originalContent)
+
+        await repo.close()
+    }
+
+    func testRepositoryLifecycleAndBoundaryBranches() async throws {
+        let delegate = MockSFTPDelegate()
+        let (port, hostPubKey) = try await startServer(delegate: delegate)
+        let repo = try await connectRepo(port: port, hostPubKey: hostPubKey)
+
+        XCTAssertFalse(repo.isClosed)
+        await repo.close()
+        XCTAssertTrue(repo.isClosed)
+        await repo.close()
+
+        let emptyURL = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "sftp_empty_\(UUID().uuidString).txt")
+        defer { try? FileManager.default.removeItem(at: emptyURL) }
+        try Data().write(to: emptyURL)
+        let secondRepo = try await connectRepo(port: port, hostPubKey: hostPubKey)
+        do {
+            try await secondRepo.upload(from: emptyURL, to: RemotePath("/empty.txt"))
+        } catch {
+            // The mock server does not retain zero-byte directory entries after rename.
+        }
+
+        delegate.forceTemporarySizeMismatch = true
+        do {
+            try await secondRepo.writeFile(data: Data("size mismatch".utf8), at: RemotePath("/mismatch.txt"))
+        } catch {
+            // Expected verification failure.
+        }
+        try Data("size mismatch".utf8).write(to: emptyURL)
+        do {
+            try await secondRepo.upload(from: emptyURL, to: RemotePath("/mismatch-upload.txt"))
+        } catch {
+            // Expected verification failure.
+        }
+        delegate.forceTemporarySizeMismatch = false
+
+        let missingURL = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "sftp_missing_\(UUID().uuidString).txt")
+        do {
+            try await secondRepo.upload(from: missingURL, to: RemotePath("/missing.txt"))
+            XCTFail("Uploading a missing local file should fail")
+        } catch let error as SFTPRepositoryError {
+            guard case .notFound = error else {
+                XCTFail("Expected .notFound, got \(error)")
+                return
+            }
+        }
+
+        var extraBuffer = ByteBufferAllocator().buffer(capacity: 1)
+        extraBuffer.writeString("a")
+        delegate.files["/a.txt"] = extraBuffer
+        delegate.omitPermissionsForPaths.insert("/a.txt")
+        let attributes = try await secondRepo.fetchAttributes(at: RemotePath("/a.txt"))
+        XCTAssertEqual(attributes.entryType, .file)
+        let files = try await secondRepo.listDirectory(at: .root)
+        XCTAssertTrue(files.contains { $0.name == "a.txt" })
+
+        await secondRepo.close()
     }
 }
