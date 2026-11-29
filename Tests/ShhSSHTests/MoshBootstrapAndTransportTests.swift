@@ -307,6 +307,32 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
         XCTAssertEqual(decoded?.payload, Data("unaligned test".utf8))
     }
 
+    func testMockMoshDatagramChannelBuffersUntilStreamStartsAndIgnoresSendsAfterClose()
+        async throws
+    {
+        let channel = MockMoshDatagramChannel(remoteHost: "old.example", remotePort: 60_001)
+        let first = Data("first".utf8)
+        let second = Data("second".utf8)
+        channel.simulateInboundDatagram(first)
+        channel.simulateInboundDatagram(second)
+
+        let stream = channel.incomingDatagrams()
+        var iterator = stream.makeAsyncIterator()
+        let receivedFirst = try await iterator.next()
+        let receivedSecond = try await iterator.next()
+        XCTAssertEqual(receivedFirst, first)
+        XCTAssertEqual(receivedSecond, second)
+
+        try await channel.updateEndpoint(host: "new.example", port: 60_002)
+        XCTAssertEqual(channel.currentHost, "new.example")
+        XCTAssertEqual(channel.currentPort, 60_002)
+        await channel.close()
+        await channel.close()
+        try await channel.send(datagram: Data("ignored".utf8))
+        XCTAssertTrue(channel.isClosed)
+        XCTAssertTrue(channel.sentDatagrams.isEmpty)
+    }
+
     func testMoshDatagramDecodeTooShortReturnsNil() {
         let shortData = Data(repeating: 0, count: 16)
         XCTAssertNil(MoshDatagram.decode(from: shortData))
@@ -325,6 +351,11 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
 
     func testLiveMoshDatagramChannelRequiresStartedConnectionToSend() async throws {
         let channel = LiveMoshDatagramChannel(remoteHost: "127.0.0.1", remotePort: 60_001)
+        let incoming = channel.incomingDatagrams()
+        let receiveTask = Task {
+            var iterator = incoming.makeAsyncIterator()
+            _ = try await iterator.next()
+        }
 
         do {
             try await channel.send(datagram: Data("before start".utf8))
@@ -337,6 +368,7 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
         try await channel.send(datagram: Data("after start".utf8))
         await channel.close()
         await channel.close()
+        receiveTask.cancel()
         do {
             try await channel.send(datagram: Data("after close".utf8))
             XCTFail("Sending after close should fail")

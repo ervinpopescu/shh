@@ -275,6 +275,37 @@ final class TranscriberAndRegistryTests: XCTestCase {
         )
     }
 
+    func testAppleSpeechTranscriberMapsEngineErrors() async throws {
+        let engine = MockAppleSpeechEngine()
+        engine.errorToThrow = NSError(
+            domain: "test", code: 1, userInfo: [NSLocalizedDescriptionKey: "recognition timeout"])
+        let transcriber = AppleSpeechTranscriber(engine: engine)
+        let handle = try makeTempWavHandle()
+        defer { handle.cleanup() }
+
+        await assertTranscriptionError(
+            operation: {
+                try await transcriber.transcribe(recording: handle)
+            },
+            verify: { error in
+                XCTAssertEqual(error, .timeout)
+            })
+
+        engine.errorToThrow = NSError(
+            domain: "test", code: 2, userInfo: [NSLocalizedDescriptionKey: "decoder unavailable"])
+        await assertTranscriptionError(
+            operation: {
+                try await transcriber.transcribe(recording: handle)
+            },
+            verify: { error in
+                guard case .transcriptionFailed(let reason) = error else {
+                    XCTFail("Expected transcriptionFailed, got \\(error)")
+                    return
+                }
+                XCTAssertEqual(reason, "decoder unavailable")
+            })
+    }
+
     func testAppleSpeechTranscriberTimeoutThrows() async throws {
         let engine = MockAppleSpeechEngine()
         engine.delayNanos = 200_000_000  // 200ms delay

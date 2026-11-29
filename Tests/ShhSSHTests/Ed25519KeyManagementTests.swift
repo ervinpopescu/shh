@@ -140,6 +140,19 @@ final class Ed25519KeyManagementTests: XCTestCase {
         XCTAssertEqual(parsedKey.rawRepresentation.count, 32)
     }
 
+    func testImportPKCS8PEMPrivateKeyWithNestedOctetString() throws {
+        let originalKey = Curve25519.Signing.PrivateKey()
+        var der = Data(repeating: 0, count: 49)
+        der.append(contentsOf: [0x04, 0x20])
+        der.append(originalKey.rawRepresentation)
+        let pem =
+            "-----BEGIN PRIVATE KEY-----\n\(der.base64EncodedString())\n-----END PRIVATE KEY-----"
+
+        let parsedKey = try Ed25519Parser.parse(from: pem)
+        XCTAssertEqual(parsedKey.rawRepresentation, originalKey.rawRepresentation)
+        XCTAssertEqual(parsedKey.publicKey.rawRepresentation, originalKey.publicKey.rawRepresentation)
+    }
+
     func testImportRawBase64PrivateKey() throws {
         let originalKey = Curve25519.Signing.PrivateKey()
         let base64 = originalKey.rawRepresentation.base64EncodedString()
