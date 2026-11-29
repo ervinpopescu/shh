@@ -312,6 +312,39 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
         XCTAssertNil(MoshDatagram.decode(from: shortData))
     }
 
+    func testMoshDatagramDecodeRejectsUnknownKindAndAcceptsEmptyPayload() {
+        var invalidKind = Data(repeating: 0, count: 17)
+        invalidKind[0] = 0xFF
+        XCTAssertNil(MoshDatagram.decode(from: invalidKind))
+
+        let headerOnly = MoshDatagram(kind: .keepalive, sequenceNumber: 7, timestamp: 9).encode()
+        XCTAssertEqual(
+            MoshDatagram.decode(from: headerOnly),
+            MoshDatagram(kind: .keepalive, sequenceNumber: 7, timestamp: 9))
+    }
+
+    func testLiveMoshDatagramChannelRequiresStartedConnectionToSend() async throws {
+        let channel = LiveMoshDatagramChannel(remoteHost: "127.0.0.1", remotePort: 60_001)
+
+        do {
+            try await channel.send(datagram: Data("before start".utf8))
+            XCTFail("Sending before start should fail")
+        } catch let error as TransportError {
+            XCTAssertEqual(error, .networkUnavailable)
+        }
+
+        try await channel.start()
+        try await channel.send(datagram: Data("after start".utf8))
+        await channel.close()
+        await channel.close()
+        do {
+            try await channel.send(datagram: Data("after close".utf8))
+            XCTFail("Sending after close should fail")
+        } catch let error as TransportError {
+            XCTAssertEqual(error, .networkUnavailable)
+        }
+    }
+
     // MARK: - MoshConnection Lifecycle and State Machine Tests
 
     func testMoshConnectionSendAndReceiveLifecycle() async throws {
