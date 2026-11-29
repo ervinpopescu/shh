@@ -117,6 +117,30 @@ final class Ed25519KeyManagementTests: XCTestCase {
         )
     }
 
+    func testImportTruncatedOpenSSHPrivateKeyHeadersThrows() {
+        let expectedDetail =
+            "Could not parse Ed25519 private key. Ensure the entire key block is included."
+        let labelWords = ["OPENSSH", "PRIVATE", "KEY"]
+        let begin = pemBoundary(labelWords: labelWords, side: "BEGIN")
+        let end = pemBoundary(labelWords: labelWords, side: "END")
+
+        var missingCipher = ByteBuffer()
+        missingCipher.writeString("openssh-key-v1\0")
+        let missingCipherBody = Data(missingCipher.readBytes(length: missingCipher.readableBytes)!)
+            .base64EncodedString()
+        assertInvalidPrivateKey("\(begin)\n\(missingCipherBody)\n\(end)", detail: expectedDetail)
+
+        var truncatedAfterCipher = ByteBuffer()
+        truncatedAfterCipher.writeString("openssh-key-v1\0")
+        truncatedAfterCipher.writeInteger(UInt32(4))
+        truncatedAfterCipher.writeString("none")
+        let truncatedAfterCipherBody = Data(
+            truncatedAfterCipher.readBytes(length: truncatedAfterCipher.readableBytes)!
+        ).base64EncodedString()
+        assertInvalidPrivateKey(
+            "\(begin)\n\(truncatedAfterCipherBody)\n\(end)", detail: expectedDetail)
+    }
+
     func testImportOpenSSHPrivateKeyWithVariousCommentLengths() throws {
         for comment in [
             "", "a", "ab", "abc", "abcd", "abcde", "abcdef", "imported@ipad",

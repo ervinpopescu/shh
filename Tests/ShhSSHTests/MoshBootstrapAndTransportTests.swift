@@ -377,6 +377,12 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
         }
     }
 
+    func testLiveMoshDatagramChannelSkipsSameEndpointUpdate() async throws {
+        let channel = LiveMoshDatagramChannel(remoteHost: "127.0.0.1", remotePort: 60_001)
+        try await channel.updateEndpoint(host: "127.0.0.1", port: 60_001)
+        await channel.close()
+    }
+
     // MARK: - MoshConnection Lifecycle and State Machine Tests
 
     func testMoshConnectionSendAndReceiveLifecycle() async throws {

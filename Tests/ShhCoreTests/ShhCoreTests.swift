@@ -224,6 +224,43 @@ final class ShhCoreTests: XCTestCase {
         }
     }
 
+    func testDemoSSHTransportConnectsMoshWithNonStrictTrust() async throws {
+        let moshHost = try Host(
+            name: "Demo Mosh",
+            hostname: "mosh.example",
+            username: "dev",
+            connection: .mosh(
+                MoshOptions(
+                    portRange: MoshPortRange(port: 60012),
+                    sshOptions: SSHOptions(strictHostKeyChecking: .trustedOnly)
+                )
+            )
+        )
+        let unknownStore = InMemoryTrustStore()
+        do {
+            _ = try await DemoSSHTransport().connect(
+                host: moshHost, identity: nil, trustEvaluator: unknownStore)
+            XCTFail("Expected host key approval required for non-SSH Mosh host")
+        } catch let error as TransportError {
+            guard case .hostKeyApprovalRequired = error else {
+                return XCTFail("Expected hostKeyApprovalRequired, got \(error)")
+            }
+        }
+
+        let trustedStore = InMemoryTrustStore(records: [
+            TrustRecord(
+                hostname: "mosh.example",
+                port: 22,
+                keyAlgorithm: "ssh-ed25519",
+                sha256Fingerprint: "SHA256:demo-fingerprint"
+            )
+        ])
+        let connection = try await DemoSSHTransport().connect(
+            host: moshHost, identity: nil, trustEvaluator: trustedStore)
+        XCTAssertTrue(connection is DemoMoshConnection)
+        await connection.close()
+    }
+
     private struct FixedTrustEvaluator: HostTrustEvaluator {
         let status: TrustStatus
         let decision: TrustDecision
