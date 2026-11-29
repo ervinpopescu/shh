@@ -91,6 +91,9 @@ final class Ed25519KeyManagementTests: XCTestCase {
         XCTAssertEqual(parsedKey.rawRepresentation, originalKey.rawRepresentation)
         XCTAssertEqual(
             parsedKey.publicKey.rawRepresentation, originalKey.publicKey.rawRepresentation)
+        XCTAssertEqual(
+            try Ed25519Parser.parse(from: Data(openSSHRepresentation.utf8)).rawRepresentation,
+            originalKey.rawRepresentation)
     }
 
     func testImportMalformedOpenSSHPrivateKeyThrows() {
@@ -134,6 +137,7 @@ final class Ed25519KeyManagementTests: XCTestCase {
         let parsedKey = try Ed25519Parser.parse(from: pkcs8Pem)
         let fp = Ed25519Parser.fingerprint(from: parsedKey.publicKey)
         XCTAssertTrue(fp.hasPrefix("SHA256:"))
+        XCTAssertEqual(parsedKey.rawRepresentation.count, 32)
     }
 
     func testImportRawBase64PrivateKey() throws {
