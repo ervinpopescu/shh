@@ -2002,6 +2002,9 @@ struct SessionView: View {
             if !open { commandDialNavigation.dismiss() }
         }
         .onChange(of: container.activeSession?.id) { _, _ in
+            container.terminalController.onRiskyPasteRequested = { text in
+                pendingRiskyPaste = text
+            }
             isCommandDialOpen = false
             commandDialNavigation.dismiss()
         }
