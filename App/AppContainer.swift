@@ -467,7 +467,11 @@ final class AppContainer: ObservableObject {
     private var telemetryPollers: [UUID: ServerTelemetryPoller] = [:]
 
     // Directory Cache
-    private var directoryCache: [RemotePath: (files: [RemoteFile], timestamp: Date)] = [:]
+    private struct DirectoryCacheKey: Hashable {
+        let hostID: UUID?
+        let path: RemotePath
+    }
+    private var directoryCache: [DirectoryCacheKey: (files: [RemoteFile], timestamp: Date)] = [:]
     private let directoryCacheTTL: TimeInterval = 60.0
 
     private(set) var activeHost: Host?
@@ -579,6 +583,7 @@ final class AppContainer: ObservableObject {
         let sessionID: UUID?
         let runtimeIdentity: ObjectIdentifier?
         let hostID: UUID?
+        let sftpHostID: UUID?
         let repositoryIdentity: ObjectIdentifier
         let auxiliarySessionID: UUID?
         let auxiliarySetupGeneration: UInt64
@@ -1053,12 +1058,6 @@ final class AppContainer: ObservableObject {
         let isSelectionChange = selectedSessionID != id
         if isSelectionChange {
             selectionGeneration &+= 1
-        }
-        if let previousID = selectedSessionID, previousID != id {
-            rememberCurrentRestorationTarget(for: previousID)
-            if sessionRuntimes[previousID] != nil {
-                tmuxTargetsBySessionID[previousID] = activeTmuxSessionID
-            }
             // Selection changes only the published projections. Runtime-owned
             // forwarding, SFTP, telemetry, and transfer work must continue for
             // the session left in the background.
@@ -1070,9 +1069,15 @@ final class AppContainer: ObservableObject {
             directoryErrorMessage = nil
             sftpErrorMessage = nil
             lastSFTPFailure = nil
-            sftpSetupGeneration += 1
+            sftpSetupGeneration &+= 1
             directoryRequestGenerations.removeAll()
             directoryCache.removeAll()
+        }
+        if let previousID = selectedSessionID, previousID != id {
+            rememberCurrentRestorationTarget(for: previousID)
+            if sessionRuntimes[previousID] != nil {
+                tmuxTargetsBySessionID[previousID] = activeTmuxSessionID
+            }
         }
         if case .sftp(let host) = secondaryPaneMode, host.id != runtime.host.id {
             closeSecondaryPane()
@@ -1089,6 +1094,7 @@ final class AppContainer: ObservableObject {
             portForwardingManager = forwardingManagers[id]
             forwardingManagerOperationGeneration = forwardingManagerOperationGenerations[id]
             sftpRepository = sftpRepositories[id]
+            sftpHostID = sftpRepository == nil ? nil : runtime.host.id
             activeTmuxSessionID = tmuxTargetsBySessionID[id]
             tmuxSessions = []
             isTmuxServerRunning = false
@@ -2151,7 +2157,7 @@ final class AppContainer: ObservableObject {
                 self.startForwardingMonitoring(manager: pfManager, ownerContext: auxiliaryContext)
 
                 if customSFTPRepository is DemoSFTPRepository {
-                    await setupSFTPForHost(host)
+                    await setupSFTPForRuntime(host: host, runtime: runtime)
                 } else {
                     if let custom = customSFTPRepository {
                         sftpRepositories[session.id] = custom
@@ -2159,8 +2165,8 @@ final class AppContainer: ObservableObject {
                             sftpRepository = custom
                         }
                     }
-                    Task { [weak self] in
-                        await self?.setupSFTPForHost(host)
+                    Task { [weak self, runtime] in
+                        await self?.setupSFTPForRuntime(host: host, runtime: runtime)
                     }
                 }
             }
@@ -3968,7 +3974,7 @@ final class AppContainer: ObservableObject {
         connection: any SSHConnection,
         setupGeneration: UInt64
     ) -> Bool {
-        auxiliarySetupGeneration == setupGeneration
+        auxiliarySetupGenerations[sessionID, default: 0] == setupGeneration
             && selectedSessionID == sessionID
             && auxiliarySessionID == sessionID
             && sessionRuntimes[sessionID] === runtime
@@ -4013,12 +4019,16 @@ final class AppContainer: ObservableObject {
         let sessionID = runtime.session.id
         Task { [weak self] in
             guard let self,
-                self.auxiliarySetupGeneration == setupGeneration,
+                self.auxiliarySetupGenerations[sessionID, default: 0] == setupGeneration,
                 self.selectedSessionID == sessionID,
                 self.sessionRuntimes[sessionID] === runtime
             else { return }
             await self.refreshTmuxState()
-            await self.setupSFTPForHost(runtime.host)
+            guard self.auxiliarySetupGenerations[sessionID, default: 0] == setupGeneration,
+                self.selectedSessionID == sessionID,
+                self.sessionRuntimes[sessionID] === runtime
+            else { return }
+            await self.setupSFTPForRuntime(host: runtime.host, runtime: runtime)
         }
     }
 
@@ -4257,6 +4267,7 @@ final class AppContainer: ObservableObject {
                 redactor = Redactor()
                 liveActivityManager.end(sessionID: pendingSessionID)
             }
+        }
 
         // Only cancel a coordinator owned by this disconnect. A selection switch
         // can make another runtime the recovery owner while cancellation waits.
@@ -4418,6 +4429,23 @@ final class AppContainer: ObservableObject {
             moshSessionInfo = nil
             networkRoamingState = nil
         }
+        if isSelectedOwner {
+            closePreview()
+            closeEditor()
+            currentDirectoryFiles = []
+            currentPath = RemotePath("/home/dev")
+            isLoadingDirectory = false
+            directoryErrorMessage = nil
+            sftpErrorMessage = nil
+            lastSFTPFailure = nil
+            sftpSetupGeneration &+= 1
+            directoryRequestGenerations.removeAll()
+            directoryCache.removeAll()
+        }
+        if let ownerSessionID {
+            sftpSetupGenerations[ownerSessionID, default: 0] &+= 1
+        }
+        let capturedSFTPSetupGeneration = sftpSetupGeneration
         if let ownerSessionID, customSFTPRepository == nil,
             let repoToClose = sftpRepositories.removeValue(forKey: ownerSessionID)
         {
@@ -4430,23 +4458,18 @@ final class AppContainer: ObservableObject {
             } else if let live = repoToClose as? LiveSFTPRepository {
                 await live.close()
             }
-        }
-        if isSelectedOwner {
-            closePreview()
-            closeEditor()
-            currentDirectoryFiles = []
-            currentPath = RemotePath("/home/dev")
-            isLoadingDirectory = false
-            directoryErrorMessage = nil
-            sftpErrorMessage = nil
-            lastSFTPFailure = nil
-            sftpSetupGeneration &+= 1
-            if let ownerSessionID {
-                sftpSetupGenerations[ownerSessionID, default: 0] &+= 1
+        } else if ownerSessionID == nil, isSelectedOwner, customSFTPRepository == nil,
+            let repoToClose = sftpRepository
+        {
+            sftpHostID = nil
+            if !isDemo {
+                sftpRepository = nil
             }
-            directoryRequestGenerations.removeAll()
-        } else if let ownerSessionID {
-            sftpSetupGenerations[ownerSessionID, default: 0] &+= 1
+            if let closable = repoToClose as? any ClosableSFTPRepository {
+                await closable.close()
+            } else if let live = repoToClose as? LiveSFTPRepository {
+                await live.close()
+            }
         }
         // The send-image slot is selection-bound. Only cancel it when it belongs to
         // the owner being torn down; a background owner's teardown must not touch it.
@@ -4465,7 +4488,6 @@ final class AppContainer: ObservableObject {
         }
         if isSelectedOwner {
             drainPendingConflicts()
-            directoryCache.removeAll()
             fallbackTerminalController.reset()
         }
         updateIdleTimerState()
@@ -4474,7 +4496,6 @@ final class AppContainer: ObservableObject {
         let managerGeneration =
             ownerSessionID.flatMap { forwardingManagerOperationGenerations[$0] }
             ?? forwardingManagerOperationGeneration
-        let liveSFTP = ownerSessionID.flatMap { sftpRepositories[$0] } as? LiveSFTPRepository
         if let manager, let managerGeneration {
             await stopAllForwarding(
                 manager: manager,
@@ -4484,37 +4505,8 @@ final class AppContainer: ObservableObject {
         }
         await transferCoordinator.discardTasks(ownerSessionID: ownerSessionID)
         await pruneTemporaryTransfers(removeAll: ownerSessionID == nil)
-        // The captured manager belongs to the teardown owner. Revalidate before
-        // closing the second captured resource so a new selection is never
-        // mistaken for the old owner's adapter.
-        let ownsAfterForwardingStop: Bool = {
-            guard
-                isCurrentTeardownGeneration(
-                    ownerSessionID: ownerSessionID,
-                    expectedSessionID: expectedSessionID,
-                    teardownGeneration: teardownGeneration
-                )
-            else { return false }
-            if let expectedSessionID {
-                guard let expectedRuntime,
-                    sessionRuntimes[expectedSessionID] === expectedRuntime
-                else { return false }
-                if isSelectedOwner {
-                    guard selectedSessionID == expectedSessionID else { return false }
-                }
-                if let expectedConnection {
-                    guard
-                        (expectedRuntime.connection as AnyObject)
-                            === (expectedConnection as AnyObject)
-                    else { return false }
-                }
-            }
-            return true
-        }()
-        await liveSFTP?.close()
-
         let stillOwner: Bool = {
-            guard ownsAfterForwardingStop,
+            guard
                 isCurrentTeardownGeneration(
                     ownerSessionID: ownerSessionID,
                     expectedSessionID: expectedSessionID,
@@ -4552,7 +4544,12 @@ final class AppContainer: ObservableObject {
             await refreshSelectedTransferQueueState()
             forwardingManagerOperationGeneration = nil
             if !isDemo { portForwardingManager = nil }
-            if customSFTPRepository == nil, !isDemo { sftpRepository = nil }
+            if sftpSetupGeneration == capturedSFTPSetupGeneration {
+                sftpHostID = nil
+                if customSFTPRepository == nil, !isDemo {
+                    sftpRepository = nil
+                }
+            }
         }
     }
 
@@ -6544,32 +6541,132 @@ final class AppContainer: ObservableObject {
     // MARK: - Secondary Split Pane Management
 
     public func openSecondarySFTP(for host: Host) {
-        guard canUseSelectedAuxiliaryFeatures(for: host) else { return }
+        guard openSessions.count <= 1, canUseSelectedAuxiliaryFeatures else { return }
         secondaryPaneMode = .sftp(host)
         if sftpHostID != host.id || sftpRepository == nil {
+            sftpSetupGeneration &+= 1
+            let generation = sftpSetupGeneration
             Task {
+                guard self.sftpSetupGeneration == generation else { return }
                 await setupSFTPForHost(host)
             }
         }
     }
 
     public func openSecondaryTerminal(for host: Host) {
+        sftpSetupGeneration &+= 1
         secondaryPaneMode = .terminal(host)
     }
 
     public func closeSecondaryPane() {
+        sftpSetupGeneration &+= 1
         secondaryPaneMode = .none
     }
 
     // MARK: - SFTP & File Management Methods
 
     func setupSFTPForHost(_ host: Host) async {
-        guard canUseSelectedAuxiliaryFeatures(for: host),
+        let isSecondaryPaneSetup: Bool = {
+            guard case .sftp(let paneHost) = secondaryPaneMode else { return false }
+            return paneHost.id == host.id
+        }()
+        if !isSecondaryPaneSetup,
             let ownerID = selectedSessionID,
             let ownerRuntime = sessionRuntimes[ownerID],
-            ownerRuntime.host.id == host.id
-        else { return }
-        await setupSFTPForRuntime(host: host, runtime: ownerRuntime)
+            ownerRuntime.host.id == host.id,
+            canUseSelectedAuxiliaryFeatures(for: host)
+        {
+            await setupSFTPForRuntime(host: host, runtime: ownerRuntime)
+            return
+        }
+
+        guard customSFTPRepository == nil else {
+            if sftpHostID != host.id {
+                currentDirectoryFiles = []
+                directoryErrorMessage = nil
+            }
+            sftpHostID = host.id
+            await loadDirectory(at: currentPath)
+            return
+        }
+        sftpSetupGeneration &+= 1
+        let generation = sftpSetupGeneration
+        if let ownerID = selectedSessionID {
+            sftpSetupGenerations[ownerID, default: 0] &+= 1
+        }
+        let previous = sftpRepository
+        let previousHostID = sftpHostID
+        sftpRepository = nil
+        sftpHostID = nil
+        if previousHostID != host.id {
+            currentDirectoryFiles = []
+            directoryErrorMessage = nil
+        }
+        if let ownerID = selectedSessionID,
+            let previous,
+            let ownerRepository = sftpRepositories[ownerID],
+            ObjectIdentifier(ownerRepository as AnyObject) == ObjectIdentifier(previous as AnyObject)
+        {
+            sftpRepositories.removeValue(forKey: ownerID)
+        }
+        if let closable = previous as? any ClosableSFTPRepository {
+            await closable.close()
+        } else if let live = previous as? LiveSFTPRepository {
+            await live.close()
+        }
+        guard generation == sftpSetupGeneration else { return }
+        if case .mosh = host.connection {
+            sftpErrorMessage = nil
+            lastSFTPFailure = nil
+            return
+        }
+        if isDemo {
+            if sftpRepository == nil {
+                sftpRepository = DemoSFTPRepository(seedDemoData: true)
+            }
+            guard generation == sftpSetupGeneration else { return }
+            sftpHostID = host.id
+            sftpErrorMessage = nil
+            lastSFTPFailure = nil
+            await loadDirectory(at: currentPath)
+        } else {
+            do {
+                guard case .ssh(let options) = host.connection else {
+                    throw TransportError.unsupported
+                }
+                let identity = try await resolveIdentity(for: host)
+                guard generation == sftpSetupGeneration else { return }
+                let repository: any SFTPRepository
+                if let sftpConnector {
+                    repository = try await sftpConnector(
+                        host, identity, trustStore, credentialStore, options)
+                } else {
+                    repository = try await LiveSFTPRepository.connect(
+                        host: host, identity: identity, trustEvaluator: trustStore,
+                        credentialStore: credentialStore, options: options)
+                }
+                guard generation == sftpSetupGeneration else {
+                    if let closable = repository as? any ClosableSFTPRepository {
+                        await closable.close()
+                    } else if let live = repository as? LiveSFTPRepository {
+                        await live.close()
+                    }
+                    return
+                }
+                sftpRepository = repository
+                sftpHostID = host.id
+                sftpErrorMessage = nil
+                lastSFTPFailure = nil
+                await loadDirectory(at: currentPath)
+            } catch {
+                guard generation == sftpSetupGeneration else { return }
+                sftpRepository = nil
+                sftpHostID = nil
+                let failure = ConnectionFailure.from(error: error, host: host)
+                lastSFTPFailure = failure
+                sftpErrorMessage = failure.reason
+            }
+        }
     }
 
     private func setupSFTPForRuntime(host: Host, runtime: SessionRuntime) async {
@@ -6580,10 +6677,10 @@ final class AppContainer: ObservableObject {
             !isExplicitDisconnect(for: ownerID)
         else { return }
 
+        sftpSetupGeneration &+= 1
         let currentGen = sftpSetupGenerations[ownerID, default: 0] &+ 1
         sftpSetupGenerations[ownerID] = currentGen
         let connectionIdentity = ObjectIdentifier(runtime.connection as AnyObject)
-        let isSelectedOwner = selectedSessionID == ownerID
         func isCurrentOwner() -> Bool {
             guard sftpSetupGenerations[ownerID] == currentGen,
                 sessionRuntimes[ownerID] === runtime,
@@ -6592,10 +6689,17 @@ final class AppContainer: ObservableObject {
             else { return false }
             return true
         }
+        func shouldProjectToSelected() -> Bool {
+            guard selectedSessionID == ownerID else { return false }
+            if case .sftp(let paneHost) = secondaryPaneMode, paneHost.id != host.id {
+                return false
+            }
+            return true
+        }
 
         if let customSFTPRepository {
             sftpRepositories[ownerID] = customSFTPRepository
-            if isSelectedOwner {
+            if shouldProjectToSelected() {
                 sftpRepository = customSFTPRepository
                 sftpHostID = host.id
                 await loadDirectory(at: currentPath)
@@ -6603,7 +6707,7 @@ final class AppContainer: ObservableObject {
             return
         }
         if let previous = sftpRepositories.removeValue(forKey: ownerID) {
-            if isSelectedOwner {
+            if shouldProjectToSelected() {
                 sftpRepository = nil
                 sftpHostID = nil
             }
@@ -6615,7 +6719,7 @@ final class AppContainer: ObservableObject {
             guard isCurrentOwner() else { return }
         }
         if case .mosh = host.connection {
-            if isSelectedOwner {
+            if shouldProjectToSelected() {
                 sftpRepository = nil
                 sftpHostID = nil
                 sftpErrorMessage = nil
@@ -6629,7 +6733,7 @@ final class AppContainer: ObservableObject {
                 sftpRepositories[ownerID] = DemoSFTPRepository(seedDemoData: true)
             }
             guard isCurrentOwner() else { return }
-            if isSelectedOwner {
+            if shouldProjectToSelected() {
                 sftpRepository = sftpRepositories[ownerID]
                 sftpHostID = host.id
                 sftpErrorMessage = nil
@@ -6644,6 +6748,7 @@ final class AppContainer: ObservableObject {
                 throw TransportError.unsupported
             }
             let identity = try await resolveIdentity(for: host)
+            guard isCurrentOwner() else { return }
             let repo: any SFTPRepository
             if let sftpConnector {
                 repo = try await sftpConnector(
@@ -6666,7 +6771,7 @@ final class AppContainer: ObservableObject {
                 return
             }
             sftpRepositories[ownerID] = repo
-            if isSelectedOwner {
+            if shouldProjectToSelected() {
                 sftpRepository = repo
                 sftpHostID = host.id
                 sftpErrorMessage = nil
@@ -6674,11 +6779,14 @@ final class AppContainer: ObservableObject {
                 await loadDirectory(at: currentPath)
             }
         } catch {
-            guard isCurrentOwner(), isSelectedOwner else { return }
-            sftpRepository = nil
-            let failure = ConnectionFailure.from(error: error, host: host)
-            lastSFTPFailure = failure
-            sftpErrorMessage = failure.reason
+            guard isCurrentOwner() else { return }
+            if shouldProjectToSelected() {
+                sftpRepository = nil
+                sftpHostID = nil
+                let failure = ConnectionFailure.from(error: error, host: host)
+                lastSFTPFailure = failure
+                sftpErrorMessage = failure.reason
+            }
         }
     }
 
@@ -7135,6 +7243,11 @@ final class AppContainer: ObservableObject {
         let capturedSessionID = selectedSessionID
         let capturedRuntime = selectedSessionRuntime
         let capturedHostID = capturedRuntime?.host.id ?? activeHost?.id
+        let capturedSFTPHostID = sftpHostID
+        let cacheKey = DirectoryCacheKey(
+            hostID: capturedSFTPHostID ?? capturedHostID,
+            path: path
+        )
         let capturedAuxiliaryOwnerID = auxiliarySessionID
         let capturedSetupGeneration =
             capturedSessionID.map {
@@ -7142,14 +7255,15 @@ final class AppContainer: ObservableObject {
             } ?? auxiliarySetupGeneration
         let capturedRepositoryIdentity = ObjectIdentifier(repo as AnyObject)
         let capturedDirectoryOwnerID =
-            capturedSessionID ?? capturedAuxiliaryOwnerID ?? capturedHostID
+            capturedSessionID ?? capturedAuxiliaryOwnerID ?? capturedSFTPHostID ?? capturedHostID
         let capturedRequestToken = nextDirectoryRequestToken(for: capturedDirectoryOwnerID)
 
-        if !bypassCache, let cached = directoryCache[path],
+        if !bypassCache, let cached = directoryCache[cacheKey],
             isCurrentDirectoryLoad(
                 sessionID: capturedSessionID,
                 runtime: capturedRuntime,
                 hostID: capturedHostID,
+                sftpHostID: capturedSFTPHostID,
                 auxiliaryOwnerID: capturedAuxiliaryOwnerID,
                 setupGeneration: capturedSetupGeneration,
                 repositoryIdentity: capturedRepositoryIdentity,
@@ -7174,6 +7288,7 @@ final class AppContainer: ObservableObject {
                 sessionID: capturedSessionID,
                 runtime: capturedRuntime,
                 hostID: capturedHostID,
+                sftpHostID: capturedSFTPHostID,
                 auxiliaryOwnerID: capturedAuxiliaryOwnerID,
                 setupGeneration: capturedSetupGeneration,
                 repositoryIdentity: capturedRepositoryIdentity,
@@ -7181,7 +7296,7 @@ final class AppContainer: ObservableObject {
                 ownerID: capturedDirectoryOwnerID
             )
             guard isCurrentLoad else { return }
-            directoryCache[path] = (files: files, timestamp: Date())
+            directoryCache[cacheKey] = (files: files, timestamp: Date())
             currentPath = path
             currentDirectoryFiles = files
             isLoadingDirectory = false
@@ -7190,6 +7305,7 @@ final class AppContainer: ObservableObject {
                 sessionID: capturedSessionID,
                 runtime: capturedRuntime,
                 hostID: capturedHostID,
+                sftpHostID: capturedSFTPHostID,
                 auxiliaryOwnerID: capturedAuxiliaryOwnerID,
                 setupGeneration: capturedSetupGeneration,
                 repositoryIdentity: capturedRepositoryIdentity,
@@ -7215,6 +7331,7 @@ final class AppContainer: ObservableObject {
         sessionID: UUID?,
         runtime: SessionRuntime?,
         hostID: UUID?,
+        sftpHostID: UUID?,
         auxiliaryOwnerID: UUID?,
         setupGeneration: UInt64,
         repositoryIdentity: ObjectIdentifier,
@@ -7225,9 +7342,11 @@ final class AppContainer: ObservableObject {
             selectedSessionID == sessionID,
             selectedSessionRuntime === runtime,
             activeHost?.id == hostID,
+            self.sftpHostID == sftpHostID,
             auxiliarySessionID == auxiliaryOwnerID,
-            (ownerID.map { auxiliarySetupGenerations[$0, default: 0] } ?? 0)
-                == setupGeneration,
+            (sessionID.map {
+                auxiliarySetupGenerations[$0, default: 0]
+            } ?? auxiliarySetupGeneration) == setupGeneration,
             directoryRequestGenerations[ownerID] == requestToken,
             let currentRepository = sftpRepository,
             ObjectIdentifier(currentRepository as AnyObject) == repositoryIdentity
@@ -7250,8 +7369,11 @@ final class AppContainer: ObservableObject {
 
     public func invalidateDirectoryCache(at path: RemotePath? = nil) {
         if let path {
-            directoryCache.removeValue(forKey: path)
-            directoryCache.removeValue(forKey: path.parent)
+            let cacheHostID = sftpHostID ?? activeHost?.id
+            directoryCache.removeValue(
+                forKey: DirectoryCacheKey(hostID: cacheHostID, path: path))
+            directoryCache.removeValue(
+                forKey: DirectoryCacheKey(hostID: cacheHostID, path: path.parent))
         } else {
             directoryCache.removeAll()
         }
@@ -7692,6 +7814,7 @@ final class AppContainer: ObservableObject {
             sessionID: selectedSessionID,
             runtimeIdentity: runtime.map { ObjectIdentifier($0) },
             hostID: runtime?.host.id ?? activeHost?.id,
+            sftpHostID: sftpHostID,
             repositoryIdentity: ObjectIdentifier(repository as AnyObject),
             auxiliarySessionID: auxiliarySessionID,
             auxiliarySetupGeneration: selectedSessionID.map {
@@ -7711,13 +7834,14 @@ final class AppContainer: ObservableObject {
             selectedSessionID == context.sessionID,
             selectedSessionRuntime.map({ ObjectIdentifier($0) }) == context.runtimeIdentity,
             activeHost?.id == context.hostID,
+            sftpHostID == context.sftpHostID,
             auxiliarySessionID == context.auxiliarySessionID,
             (context.sessionID.map {
                 auxiliarySetupGenerations[$0, default: 0]
-            } ?? 0) == context.auxiliarySetupGeneration,
+            } ?? auxiliarySetupGeneration) == context.auxiliarySetupGeneration,
             (context.sessionID.map {
                 sftpSetupGenerations[$0, default: 0]
-            } ?? 0) == context.sftpSetupGeneration,
+            } ?? sftpSetupGeneration) == context.sftpSetupGeneration,
             lifecycleGeneration == context.lifecycleGeneration,
             operationGeneration(for: context.scope) == context.operationGeneration,
             let repository = sftpRepository,

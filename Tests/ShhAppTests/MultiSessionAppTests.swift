@@ -3184,11 +3184,11 @@ private actor InterleavingForwardingManager: PortForwardingManaging {
         blockNext = true
     }
 
-    /// Bounded: returns false when the expected start never reaches the manager,
-    /// so a missing call fails the test instead of spinning forever.
-    func waitForBlockedStart(maximumYields: Int = 10_000) async -> Bool {
-        for _ in 0..<maximumYields where !blocked {
-            await Task.yield()
+    /// Bounded: returns false when the expected start never reaches the manager.
+    func waitForBlockedStart(timeoutSeconds: Double = 2.0) async -> Bool {
+        let deadline = ContinuousClock.now + .seconds(timeoutSeconds)
+        while !blocked, ContinuousClock.now < deadline {
+            try? await Task.sleep(nanoseconds: 5_000_000)
         }
         return blocked
     }

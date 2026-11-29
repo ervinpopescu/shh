@@ -1189,6 +1189,371 @@ final class SFTPAppTests: XCTestCase {
         }
     }
 
+    func testSFTPHostIDTracksSelectedSessionProjection() async throws {
+        let container = AppContainer(
+            transport: ControllableTransport(),
+            sftpConnector: { _, _, _, _, _ in DemoSFTPRepository(seedDemoData: true) }
+        )
+        let hostA = try Host(name: "SFTP A", hostname: "sftp-a.invalid", username: "dev")
+        let hostB = try Host(name: "SFTP B", hostname: "sftp-b.invalid", username: "dev")
+
+        await container.connect(to: hostA)
+        await awaitTransferCondition("host A SFTP projection") {
+            container.sftpHostID == hostA.id
+        }
+        let sessionAID = try XCTUnwrap(container.selectedSessionID)
+        XCTAssertEqual(container.sftpHostID, hostA.id)
+        await container.connect(to: hostB)
+        let sessionBID = try XCTUnwrap(container.selectedSessionID)
+        await awaitTransferCondition("host B SFTP projection") {
+            container.selectedSessionID == sessionBID && container.sftpHostID == hostB.id
+        }
+
+        container.selectSession(id: sessionAID)
+        XCTAssertEqual(container.sftpHostID, hostA.id)
+        container.selectSession(id: sessionBID)
+        XCTAssertEqual(container.sftpHostID, hostB.id)
+        await container.closeSession(id: sessionBID)
+        XCTAssertEqual(container.sftpHostID, hostA.id)
+        await container.closeSession(id: sessionAID)
+        XCTAssertNil(container.sftpHostID)
+    }
+
+    func testStaleStandaloneSetupSFTPForHostBlockedInConnectCannotOverwriteNewSession()
+        async throws
+    {
+        let hostA = try Host(name: "SFTP A", hostname: "sftp-a.invalid", username: "dev")
+        let hostB = try Host(name: "SFTP B", hostname: "sftp-b.invalid", username: "dev")
+        let repoA = GatedClosableSFTPRepository(filesByPath: [
+            "/home/dev": [RemoteFile(name: "alpha.txt", path: RemotePath("/home/dev/alpha.txt"))]
+        ])
+        let repoB = GatedClosableSFTPRepository(filesByPath: [
+            "/home/dev": [RemoteFile(name: "beta.txt", path: RemotePath("/home/dev/beta.txt"))]
+        ])
+        let connectGateB = AsyncGate()
+
+        let container = AppContainer(
+            transport: ControllableTransport(),
+            sftpConnector: { host, _, _, _, _ in
+                if host.id == hostB.id {
+                    await connectGateB.enterAndWait()
+                    return repoB
+                }
+                return repoA
+            }
+        )
+
+        container.openSecondarySFTP(for: hostB)
+        await connectGateB.waitForEntry()
+
+        // First SSH session connects while standalone SFTP for hostB is suspended in connect().
+        await container.connect(to: hostA)
+        await awaitTransferCondition("host A runtime SFTP projection") {
+            container.sftpHostID == hostA.id
+                && (container.sftpRepository as? GatedClosableSFTPRepository) === repoA
+        }
+
+        await connectGateB.release()
+        await awaitTransferCondition("stale host B standalone repo closed") {
+            repoB.closeCallCount == 1
+        }
+
+        XCTAssertEqual(container.sftpHostID, hostA.id)
+        XCTAssertTrue((container.sftpRepository as? GatedClosableSFTPRepository) === repoA)
+        XCTAssertEqual(repoA.closeCallCount, 0)
+    }
+
+    func testClosingSecondaryPaneCancelsInFlightStandaloneSFTPSetup() async throws {
+        let hostB = try Host(name: "SFTP B", hostname: "sftp-b.invalid", username: "dev")
+        let repoB = GatedClosableSFTPRepository(filesByPath: [:])
+        let connectGate = AsyncGate()
+
+        let container = AppContainer(
+            transport: ControllableTransport(),
+            sftpConnector: { _, _, _, _, _ in
+                await connectGate.enterAndWait()
+                return repoB
+            }
+        )
+
+        container.openSecondarySFTP(for: hostB)
+        await connectGate.waitForEntry()
+
+        container.closeSecondaryPane()
+        await connectGate.release()
+        await awaitTransferCondition("cancelled standalone repo closed") {
+            repoB.closeCallCount == 1
+        }
+
+        XCTAssertNil(container.sftpHostID)
+        XCTAssertNil(container.sftpRepository)
+    }
+
+    func testConnectSFTPTaskDoesNotFallThroughToStandaloneAfterSessionSwitch() async throws {
+        let hostA = try Host(name: "SFTP A", hostname: "sftp-a.invalid", username: "dev")
+        let hostB = try Host(name: "SFTP B", hostname: "sftp-b.invalid", username: "dev")
+        let repoA = GatedClosableSFTPRepository(filesByPath: [:])
+        let repoB = GatedClosableSFTPRepository(filesByPath: [:])
+        let connectGateA = AsyncGate()
+
+        let container = AppContainer(
+            transport: ControllableTransport(),
+            sftpConnector: { host, _, _, _, _ in
+                if host.id == hostA.id {
+                    await connectGateA.enterAndWait()
+                    return repoA
+                }
+                return repoB
+            }
+        )
+
+        await container.connect(to: hostA)
+        let sessionAID = try XCTUnwrap(container.selectedSessionID)
+        await connectGateA.waitForEntry()
+
+        // Switch selection to a newly connected hostB before hostA's connect SFTP task finishes.
+        await container.connect(to: hostB)
+        await awaitTransferCondition("host B SFTP projection") {
+            container.sftpHostID == hostB.id
+                && (container.sftpRepository as? GatedClosableSFTPRepository) === repoB
+        }
+
+        await connectGateA.release()
+        await Task.yield()
+        await Task.yield()
+
+        XCTAssertEqual(container.sftpHostID, hostB.id)
+        XCTAssertTrue((container.sftpRepository as? GatedClosableSFTPRepository) === repoB)
+        XCTAssertEqual(repoB.closeCallCount, 0)
+
+        // Wait deterministically for hostA's SFTP setup to store repoA on sessionA.
+        container.selectSession(id: sessionAID)
+        await awaitTransferCondition("host A SFTP projection after switch back") {
+            container.sftpHostID == hostA.id
+                && (container.sftpRepository as? GatedClosableSFTPRepository) === repoA
+        }
+        XCTAssertEqual(repoA.closeCallCount, 0)
+        XCTAssertEqual(repoB.closeCallCount, 0)
+    }
+
+    func testSecondarySFTPDoesNotPoisonActiveHostDirectoryCacheAndRejectsMultiSession()
+        async throws
+    {
+        let hostA = try Host(name: "SFTP A", hostname: "sftp-a.invalid", username: "dev")
+        let hostB = try Host(name: "SFTP B", hostname: "sftp-b.invalid", username: "dev")
+        let hostC = try Host(name: "SFTP C", hostname: "sftp-c.invalid", username: "dev")
+        let repoA1 = GatedClosableSFTPRepository(filesByPath: [
+            "/home/dev": [RemoteFile(name: "alpha.txt", path: RemotePath("/home/dev/alpha.txt"))]
+        ])
+        let repoB = GatedClosableSFTPRepository(filesByPath: [
+            "/home/dev": [RemoteFile(name: "beta.txt", path: RemotePath("/home/dev/beta.txt"))]
+        ])
+        let repoA2 = GatedClosableSFTPRepository(filesByPath: [
+            "/home/dev": [RemoteFile(name: "alpha.txt", path: RemotePath("/home/dev/alpha.txt"))]
+        ])
+        let repoC = GatedClosableSFTPRepository(filesByPath: [:])
+        let hostARepos = SendableRepoSequence([repoA1, repoA2])
+
+        let container = AppContainer(
+            transport: ControllableTransport(),
+            sftpConnector: { host, _, _, _, _ in
+                if host.id == hostA.id {
+                    return await hostARepos.next()
+                }
+                if host.id == hostB.id {
+                    return repoB
+                }
+                return repoC
+            }
+        )
+
+        await container.connect(to: hostA)
+        await awaitTransferCondition("host A directory loaded") {
+            container.sftpHostID == hostA.id
+                && container.currentDirectoryFiles.map(\.name) == ["alpha.txt"]
+        }
+
+        container.openSecondarySFTP(for: hostB)
+        await awaitTransferCondition("host B secondary directory loaded") {
+            container.sftpHostID == hostB.id
+                && container.currentDirectoryFiles.map(\.name) == ["beta.txt"]
+        }
+
+        container.openSecondarySFTP(for: hostA)
+        await awaitTransferCondition("host A directory restored without host B cache") {
+            container.sftpHostID == hostA.id
+                && container.currentDirectoryFiles.map(\.name) == ["alpha.txt"]
+        }
+
+        // Opening a second session disables secondary SFTP at the AppContainer boundary.
+        await container.connect(to: hostC)
+        await awaitTransferCondition("host C selected") {
+            container.openSessions.count == 2 && container.sftpHostID == hostC.id
+        }
+        container.openSecondarySFTP(for: hostB)
+        XCTAssertEqual(container.secondaryPaneMode, .none)
+        XCTAssertEqual(container.sftpHostID, hostC.id)
+    }
+
+    func testTeardownAuxiliaryResourcesDoesNotWipeConcurrentOpenSecondarySFTP() async throws {
+        let stopGate = AsyncGate()
+        let forwardingManager = GatedStopForwardingManager(stopGate: stopGate)
+        let rule = try PortForwardingRule(
+            name: "Teardown rule",
+            type: .local,
+            localHost: "127.0.0.1",
+            localPort: 18081,
+            remoteHost: "localhost",
+            remotePort: 8081,
+            enabled: true
+        )
+        let hostA = try Host(
+            name: "SFTP A",
+            hostname: "sftp-a.invalid",
+            username: "dev",
+            forwardingRules: [rule]
+        )
+        let hostB = try Host(name: "SFTP B", hostname: "sftp-b.invalid", username: "dev")
+        let repoA = GatedClosableSFTPRepository(filesByPath: [:])
+        let repoB = GatedClosableSFTPRepository(filesByPath: [
+            "/home/dev": [RemoteFile(name: "beta.txt", path: RemotePath("/home/dev/beta.txt"))]
+        ])
+
+        let container = AppContainer(
+            transport: ControllableTransport(),
+            sftpConnector: { host, _, _, _, _ in
+                host.id == hostA.id ? repoA : repoB
+            },
+            portForwardingManager: forwardingManager
+        )
+
+        await container.connect(to: hostA)
+        let sessionAID = try XCTUnwrap(container.selectedSessionID)
+        await awaitTransferCondition("host A SFTP ready") {
+            container.sftpHostID == hostA.id
+        }
+
+        let closeTask = Task {
+            await container.closeSession(id: sessionAID)
+        }
+        await stopGate.waitForEntry()
+
+        // While teardownAuxiliaryResources is suspended in stopAllForwarding, start standalone secondary SFTP.
+        container.openSecondarySFTP(for: hostB)
+        await awaitTransferCondition("host B secondary SFTP ready during teardown") {
+            container.sftpHostID == hostB.id
+                && (container.sftpRepository as? GatedClosableSFTPRepository) === repoB
+                && container.currentDirectoryFiles.map(\.name) == ["beta.txt"]
+        }
+
+        await stopGate.release()
+        await closeTask.value
+
+        XCTAssertEqual(container.sftpHostID, hostB.id)
+        XCTAssertTrue((container.sftpRepository as? GatedClosableSFTPRepository) === repoB)
+        XCTAssertEqual(container.currentDirectoryFiles.map(\.name), ["beta.txt"])
+        XCTAssertEqual(repoB.closeCallCount, 0)
+    }
+
+    func testRebindAuxiliaryResourcesAcrossRepeatedSessionSwitches() async throws {
+        let ruleA = try PortForwardingRule(
+            name: "Rule A",
+            type: .local,
+            localHost: "127.0.0.1",
+            localPort: 18101,
+            remoteHost: "localhost",
+            remotePort: 8101,
+            enabled: true
+        )
+        let ruleB = try PortForwardingRule(
+            name: "Rule B",
+            type: .local,
+            localHost: "127.0.0.1",
+            localPort: 18102,
+            remoteHost: "localhost",
+            remotePort: 8102,
+            enabled: true
+        )
+        let hostA = try Host(
+            name: "Rebind A",
+            hostname: "rebind-a.invalid",
+            username: "dev",
+            forwardingRules: [ruleA]
+        )
+        let hostB = try Host(
+            name: "Rebind B",
+            hostname: "rebind-b.invalid",
+            username: "dev",
+            forwardingRules: [ruleB]
+        )
+
+        let container = AppContainer(
+            transport: ControllableTransport(),
+            sftpConnector: { host, _, _, _, _ in
+                if host.id == hostA.id {
+                    return GatedClosableSFTPRepository(filesByPath: [
+                        "/home/dev": [
+                            RemoteFile(
+                                name: "alpha.txt", path: RemotePath("/home/dev/alpha.txt"))
+                        ]
+                    ])
+                }
+                return GatedClosableSFTPRepository(filesByPath: [
+                    "/home/dev": [
+                        RemoteFile(name: "beta.txt", path: RemotePath("/home/dev/beta.txt"))
+                    ]
+                ])
+            },
+            portForwardingManager: DemoPortForwardingManager()
+        )
+
+        await container.connect(to: hostA)
+        let sessionAID = try XCTUnwrap(container.selectedSessionID)
+        await awaitTransferCondition("initial A auxiliary state") {
+            container.sftpHostID == hostA.id
+                && container.currentDirectoryFiles.map(\.name) == ["alpha.txt"]
+                && container.forwardingSessions.map(\.ruleID) == [ruleA.id]
+        }
+
+        await container.connect(to: hostB)
+        let sessionBID = try XCTUnwrap(container.selectedSessionID)
+        await awaitTransferCondition("initial B auxiliary state") {
+            container.sftpHostID == hostB.id
+                && container.currentDirectoryFiles.map(\.name) == ["beta.txt"]
+                && container.forwardingSessions.map(\.ruleID) == [ruleB.id]
+        }
+
+        // Repeated A -> B -> A -> B rebinds where global auxiliarySetupGeneration
+        // diverges from per-session auxiliarySetupGenerations[selectedID].
+        await container.selectSessionAndBindAuxiliary(id: sessionAID)
+        await awaitTransferCondition("rebound A auxiliary state (1)") {
+            container.sftpHostID == hostA.id
+                && container.currentDirectoryFiles.map(\.name) == ["alpha.txt"]
+                && container.forwardingSessions.map(\.ruleID) == [ruleA.id]
+        }
+
+        await container.selectSessionAndBindAuxiliary(id: sessionBID)
+        await awaitTransferCondition("rebound B auxiliary state (1)") {
+            container.sftpHostID == hostB.id
+                && container.currentDirectoryFiles.map(\.name) == ["beta.txt"]
+                && container.forwardingSessions.map(\.ruleID) == [ruleB.id]
+        }
+
+        await container.selectSessionAndBindAuxiliary(id: sessionAID)
+        await awaitTransferCondition("rebound A auxiliary state (2)") {
+            container.sftpHostID == hostA.id
+                && container.currentDirectoryFiles.map(\.name) == ["alpha.txt"]
+                && container.forwardingSessions.map(\.ruleID) == [ruleA.id]
+        }
+
+        await container.selectSessionAndBindAuxiliary(id: sessionBID)
+        await awaitTransferCondition("rebound B auxiliary state (2)") {
+            container.sftpHostID == hostB.id
+                && container.currentDirectoryFiles.map(\.name) == ["beta.txt"]
+                && container.forwardingSessions.map(\.ruleID) == [ruleB.id]
+        }
+    }
+
     func testSelectionSwitchKeepsEachSessionsTransferQueueRunning() async throws {
         let repository = PathGatedDownloadRepository()
         let container = AppContainer(transport: ControllableTransport(), sftpRepository: repository)
@@ -1597,5 +1962,133 @@ private actor NonCooperativeTransferRepository: SFTPRepository {
 
     func fetchAttributes(at path: RemotePath) async throws -> RemoteFile {
         RemoteFile(name: path.lastComponent, path: path)
+    }
+}
+
+private actor AsyncGate {
+    private var hasEntered = false
+    private var isReleased = false
+    private var entryWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func enterAndWait() async {
+        hasEntered = true
+        for waiter in entryWaiters {
+            waiter.resume()
+        }
+        entryWaiters.removeAll()
+        if !isReleased {
+            await withCheckedContinuation { continuation in
+                releaseWaiters.append(continuation)
+            }
+        }
+    }
+
+    func waitForEntry() async {
+        if hasEntered { return }
+        await withCheckedContinuation { continuation in
+            entryWaiters.append(continuation)
+        }
+    }
+
+    func release() {
+        isReleased = true
+        for waiter in releaseWaiters {
+            waiter.resume()
+        }
+        releaseWaiters.removeAll()
+    }
+}
+
+private final class GatedClosableSFTPRepository: ClosableSFTPRepository, @unchecked Sendable {
+    private let lock = NSLock()
+    private let filesByPath: [String: [RemoteFile]]
+    private var _closeCallCount = 0
+
+    var closeCallCount: Int {
+        lock.withLock { _closeCallCount }
+    }
+
+    init(filesByPath: [String: [RemoteFile]]) {
+        self.filesByPath = filesByPath
+    }
+
+    func close() async {
+        lock.withLock { _closeCallCount += 1 }
+    }
+
+    func listDirectory(at path: RemotePath) async throws -> [RemoteFile] {
+        filesByPath[path.description] ?? []
+    }
+
+    func readFile(at path: RemotePath) async throws -> Data { Data() }
+    func download(
+        from remotePath: RemotePath, to localURL: URL,
+        progress: (@Sendable (TransferProgress) -> Void)?
+    ) async throws {}
+    func writeFile(
+        data: Data, at remotePath: RemotePath,
+        progress: (@Sendable (TransferProgress) -> Void)?
+    ) async throws {}
+    func upload(
+        from localURL: URL, to remotePath: RemotePath,
+        progress: (@Sendable (TransferProgress) -> Void)?
+    ) async throws {}
+    func createDirectory(at path: RemotePath) async throws {}
+    func removeFile(at path: RemotePath) async throws {}
+    func removeDirectory(at path: RemotePath) async throws {}
+    func rename(from oldPath: RemotePath, to newPath: RemotePath) async throws {}
+    func fetchAttributes(at path: RemotePath) async throws -> RemoteFile {
+        RemoteFile(name: path.lastComponent, path: path)
+    }
+}
+
+private actor GatedStopForwardingManager: PortForwardingManaging {
+    private let stopGate: AsyncGate
+    private var sessions: [ForwardingSessionState] = []
+
+    init(stopGate: AsyncGate) {
+        self.stopGate = stopGate
+    }
+
+    func startForwarding(rule: PortForwardingRule) async throws -> ForwardingSessionState {
+        let state = ForwardingSessionState(ruleID: rule.id, rule: rule, status: .active)
+        sessions.append(state)
+        return state
+    }
+
+    func stopForwarding(ruleID: UUID) async throws {
+        sessions.removeAll { $0.ruleID == ruleID }
+    }
+
+    func stopAll() async {
+        await stopGate.enterAndWait()
+        sessions.removeAll()
+    }
+
+    func activeSessions() async -> [ForwardingSessionState] {
+        sessions
+    }
+
+    func sessionState(for ruleID: UUID) async -> ForwardingSessionState? {
+        sessions.first { $0.ruleID == ruleID }
+    }
+
+    func sessionStatesStream() async -> AsyncStream<[ForwardingSessionState]> {
+        AsyncStream { continuation in
+            continuation.yield(sessions)
+        }
+    }
+}
+
+private actor SendableRepoSequence {
+    private var repos: [GatedClosableSFTPRepository]
+
+    init(_ repos: [GatedClosableSFTPRepository]) {
+        self.repos = repos
+    }
+
+    func next() -> GatedClosableSFTPRepository {
+        repos.removeFirst()
     }
 }
