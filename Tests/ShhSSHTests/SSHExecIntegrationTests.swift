@@ -600,7 +600,10 @@ final class SSHExecIntegrationTests: XCTestCase {
 
         let (_, connection) = try await makeConnectedClient(
             server: server,
-            keepaliveInterval: 0.01,
+            // Keep the first probe after the event stream subscription. The
+            // keepalive task starts during connect, so a shorter interval can
+            // close the connection before the listener is registered.
+            keepaliveInterval: 0.5,
             keepaliveTimeout: 0.1
         )
         addTeardownBlock { await connection.close() }
