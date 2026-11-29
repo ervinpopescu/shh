@@ -93,6 +93,27 @@ final class Ed25519KeyManagementTests: XCTestCase {
             parsedKey.publicKey.rawRepresentation, originalKey.publicKey.rawRepresentation)
     }
 
+    func testImportMalformedOpenSSHPrivateKeyThrows() {
+        var buffer = ByteBuffer()
+        buffer.writeString("openssh-key-v1\0")
+        for value in ["none", "", ""] {
+            buffer.writeInteger(UInt32(value.utf8.count))
+            buffer.writeString(value)
+        }
+        buffer.writeInteger(UInt32(1))
+        for value in ["", ""] {
+            buffer.writeInteger(UInt32(value.utf8.count))
+            buffer.writeString(value)
+        }
+        let body = Data(buffer.readBytes(length: buffer.readableBytes)!).base64EncodedString()
+        let pem = "-----BEGIN OPENSSH PRIVATE KEY-----\n\(body)\n-----END OPENSSH PRIVATE KEY-----"
+        assertInvalidPrivateKey(
+            pem,
+            detail:
+                "Could not parse Ed25519 private key. Ensure the entire key block is included."
+        )
+    }
+
     func testImportOpenSSHPrivateKeyWithVariousCommentLengths() throws {
         for comment in [
             "", "a", "ab", "abc", "abcd", "abcde", "abcdef", "imported@ipad",
