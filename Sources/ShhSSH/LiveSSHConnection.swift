@@ -118,6 +118,9 @@ public final class LiveSSHConnection: SSHConnection, SSHCommandExecuting, @unche
             guard !responseCompleted else { return }
             responseCompleted = true
             responsePromise.fail(TransportError.timeout)
+            // Latch the timeout error before closing the parent channel so
+            // NIOSSHHandler teardown errors cannot win the close-error race.
+            self.handleChannelError(TransportError.timeout)
             // Let NIOSSH fail its own request promise from handlerRemoved;
             // closing the parent is the cancellation path for the protocol
             // request and avoids completing that promise twice.

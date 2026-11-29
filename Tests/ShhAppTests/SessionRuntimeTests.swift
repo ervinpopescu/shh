@@ -372,6 +372,49 @@ final class SessionRuntimeTests: XCTestCase {
         XCTAssertEqual(connectionBSnapshot.closeCallCount, 0)
     }
 
+    func testRapidResizeRevertDoesNotDropFinalSizeWhileIntermediateResizeIsPending() async throws {
+        let host = try Host(name: "Resize ABA", hostname: "resize-aba.invalid", username: "dev")
+        let mock = MockSSHConnection()
+        let runtime = SessionRuntime(
+            host: host,
+            session: TerminalSession(hostID: host.id, state: .connecting),
+            connection: mock
+        )
+        runtime.activate()
+        await waitForCallbacks()
+
+        let s1 = TerminalSize(columns: 80, rows: 24)
+        let s2 = TerminalSize(columns: 100, rows: 30)
+        let initialConfirmed = await runtime.resize(s1)
+        XCTAssertTrue(initialConfirmed)
+        XCTAssertEqual(runtime.lastConfirmedPTYResize, s1)
+
+        let s2Gate = ResizeGate()
+        let finalS1Gate = ResizeGate()
+        mock.onResize = { size in
+            if size == s2 {
+                await s2Gate.wait()
+            } else if size == s1 {
+                await finalS1Gate.wait()
+            }
+        }
+
+        runtime.terminalController.onResize?(s2)
+        runtime.terminalController.onResize?(s1)
+        await s2Gate.waitForStart()
+        XCTAssertNil(runtime.lastConfirmedPTYResize)
+
+        await s2Gate.open()
+        await finalS1Gate.waitForStart()
+        XCTAssertNil(runtime.lastConfirmedPTYResize)
+
+        await finalS1Gate.open()
+        _ = await runtime.terminalResizeTask?.value
+        XCTAssertEqual(mock.resizeCalls, [s1, s2, s1])
+        XCTAssertEqual(runtime.lastConfirmedPTYResize, s1)
+        XCTAssertEqual(runtime.session.terminalSize, s1)
+    }
+
     private func waitForCallbacks() async {
         await Task.yield()
         try? await Task.sleep(nanoseconds: 20_000_000)
@@ -592,5 +635,33 @@ private actor RuntimeControlledConnection: SSHConnection {
     private func cancelResize() {
         resizeContinuation?.resume(throwing: CancellationError())
         resizeContinuation = nil
+    }
+}
+
+private actor ResizeGate {
+    private var isOpen = false
+    private var hasStarted = false
+    private var continuations: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        hasStarted = true
+        if isOpen { return }
+        await withCheckedContinuation { continuation in
+            continuations.append(continuation)
+        }
+    }
+
+    func waitForStart() async {
+        while !hasStarted {
+            await Task.yield()
+        }
+    }
+
+    func open() {
+        isOpen = true
+        for cont in continuations {
+            cont.resume()
+        }
+        continuations.removeAll()
     }
 }

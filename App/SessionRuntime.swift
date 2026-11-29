@@ -98,6 +98,8 @@ final class SessionRuntime {
     private(set) var terminalText = ""
     private(set) var reconnectState: ReconnectState = .idle
     private(set) var reconnectGeneration: UInt64 = 0
+    private(set) var lastConfirmedPTYResize: TerminalSize?
+    private var resizeGeneration: UInt64 = 0
 
     private(set) var eventTask: Task<Void, Never>?
     private(set) var outboundTask: Task<Bool, Never>?
@@ -327,6 +329,8 @@ final class SessionRuntime {
         connection = replacement
         redactor = replacementRedactor
         (replacement as? SessionRuntimeRedactorInstallingConnection)?.setRedactor(redactor)
+        resizeGeneration &+= 1
+        lastConfirmedPTYResize = nil
         terminalGrid = TerminalGrid(size: session.terminalSize)
         ansiParser = ANSIParser()
         terminalText = ""
@@ -388,7 +392,9 @@ final class SessionRuntime {
         }
         terminalController.onResize = { [weak self] size in
             Task { @MainActor [weak self] in
-                guard let self, self.accepts(token) else { return }
+                guard let self, self.accepts(token), self.lastConfirmedPTYResize != size else {
+                    return
+                }
                 _ = self.queueResize(size, token: token)
             }
         }
@@ -412,6 +418,9 @@ final class SessionRuntime {
     }
 
     private func queueResize(_ size: TerminalSize, token: CallbackToken) -> Task<Bool, Never> {
+        resizeGeneration &+= 1
+        let expectedGeneration = resizeGeneration
+        lastConfirmedPTYResize = nil
         let previous = terminalResizeTask
         let activeConnection = connection
         let task = Task { @MainActor [weak self] in
@@ -420,6 +429,9 @@ final class SessionRuntime {
             do {
                 try await activeConnection.resize(size)
                 guard self.accepts(token) else { return false }
+                if self.resizeGeneration == expectedGeneration {
+                    self.lastConfirmedPTYResize = size
+                }
                 self.session.terminalSize = size
                 self.terminalGrid.resize(size)
                 self.onResize?(size)

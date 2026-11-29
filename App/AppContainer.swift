@@ -519,6 +519,9 @@ final class AppContainer: ObservableObject {
     private var lifecycleGeneration = 0
     private var sessionLifecycleGenerations: [UUID: Int] = [:]
     private var foregroundRecoveryTask: Task<Void, Never>?
+    func waitForForegroundRecovery() async {
+        await foregroundRecoveryTask?.value
+    }
     private var isForegroundAdmissionInProgress = false
     private(set) var pendingTrustHost: Host?
     /// Invalidates foreground probes when a drop or replacement transport starts.
@@ -5343,6 +5346,10 @@ final class AppContainer: ObservableObject {
                 return true
             }
             let requestedSize = terminalController.size
+            if sessionRuntime?.lastConfirmedPTYResize == requestedSize {
+                terminalController.cancelPendingResizeIfMatching(requestedSize)
+                return true
+            }
             guard await resizePTY(requestedSize, on: conn, sessionID: sessionID) else {
                 if tmuxError == nil,
                     activeSession?.id == sessionID,
@@ -5355,6 +5362,7 @@ final class AppContainer: ObservableObject {
                 }
                 return false
             }
+            terminalController.cancelPendingResizeIfMatching(requestedSize)
             terminalController.synchronizeViewportMeasurement()
             guard terminalController.hasMeasuredViewport else { return true }
             if terminalController.size == requestedSize {

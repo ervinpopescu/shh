@@ -564,6 +564,10 @@ public final class ShhTerminalController: ObservableObject {
         resizeDebouncer.flush()
     }
 
+    public func cancelPendingResizeIfMatching(_ size: TerminalSize) {
+        resizeDebouncer.cancelPendingIfMatching(size)
+    }
+
     // MARK: - First Responder Recovery Hooks
 
     public func requestFirstResponder() {

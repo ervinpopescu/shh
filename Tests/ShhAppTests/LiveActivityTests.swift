@@ -800,11 +800,12 @@ final class LiveActivityTests: XCTestCase {
     container.handleScenePhaseChange(.background)
     container.handleScenePhaseChange(.active)
     await probeGate.waitUntilStarted()
+    try await waitForLiveActivityState(sessionID: sessionID, status: .reconnecting)
 
     firstConnection.emit(.closed)
     await sequence.waitForCount(2)
     await probeGate.open()
-    try await Task.sleep(nanoseconds: 100_000_000)
+    await container.waitForForegroundRecovery()
 
     XCTAssertEqual(container.activeSession?.state, .connecting)
     XCTAssertNotEqual(

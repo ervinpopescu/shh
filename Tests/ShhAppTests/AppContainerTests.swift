@@ -815,7 +815,11 @@ final class AppContainerTests: XCTestCase {
         let connections = ConnectionSequence([firstConnection, replacementConnection])
         let transport = ControllableTransport()
         transport.onConnect = { _ in await connections.next() }
-        let container = AppContainer(credentialStore: credentialStore, transport: transport)
+        let container = AppContainer(
+            credentialStore: credentialStore,
+            transport: transport,
+            reachabilityMonitor: MockReachabilityMonitor(isReachable: true)
+        )
         try await container.catalog.save(identity)
         let host = try Host(
             name: "Reconnect output host", hostname: "reconnect-output.invalid", username: "dev",
@@ -989,7 +993,11 @@ final class AppContainerTests: XCTestCase {
         let connections = ConnectionSequence([firstConnection, replacementConnection])
         transport.onConnect = { _ in await connections.next() }
 
-        let container = AppContainer(credentialStore: credentialStore, transport: transport)
+        let container = AppContainer(
+            credentialStore: credentialStore,
+            transport: transport,
+            reachabilityMonitor: MockReachabilityMonitor(isReachable: true)
+        )
         try await container.catalog.save(identity)
         let host = try Host(
             name: "Blocked Runtime Host",

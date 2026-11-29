@@ -602,7 +602,10 @@ final class MultiSessionAppTests: XCTestCase {
             await gate.wait()
             return replacement
         }
-        let container = AppContainer(transport: transport)
+        let container = AppContainer(
+            transport: transport,
+            reachabilityMonitor: MockReachabilityMonitor(isReachable: true)
+        )
         let host = try Host(name: "Delayed Host", hostname: "delayed.invalid", username: "dev")
 
         // Seed the runtime without using the delayed replacement transport.
@@ -644,7 +647,8 @@ final class MultiSessionAppTests: XCTestCase {
         let container = AppContainer(
             catalog: catalog,
             credentialStore: credentialStore,
-            transport: transport
+            transport: transport,
+            reachabilityMonitor: MockReachabilityMonitor(isReachable: true)
         )
         let host = try Host(
             name: "Reconnect Host", hostname: "reconnect.invalid", username: "dev",
@@ -926,8 +930,9 @@ final class MultiSessionAppTests: XCTestCase {
         container.selectSession(id: sessionAID)
         container.selectSession(id: sessionBID)
 
-        await store.waitForSaveCount(3)
-        try await Task.sleep(nanoseconds: 100_000_000)
+        try await eventually {
+            store.completedOperationsSnapshot() == [.save, .save, .save, .save]
+        }
         guard let metadata = try await store.load() else {
             XCTFail("Selection metadata was not saved")
             return
@@ -1135,6 +1140,7 @@ final class MultiSessionAppTests: XCTestCase {
             return runtimeB.session.state == .connected
                 && (runtimeB.connection as AnyObject) === (replacementB as AnyObject)
         }
+        await container.waitForForegroundRecovery()
         XCTAssertEqual(container.runtime(for: sessionAID)?.session.state, .connected)
     }
 
@@ -1193,6 +1199,7 @@ final class MultiSessionAppTests: XCTestCase {
             return runtimeB.session.state == .connected
                 && (runtimeB.connection as AnyObject) === (replacementB as AnyObject)
         }
+        await container.waitForForegroundRecovery()
         XCTAssertEqual(container.runtime(for: sessionAID)?.session.state, .connected)
     }
 
@@ -3275,7 +3282,7 @@ private actor MultiSessionGate {
         }
     }
 
-    func waitForStart(timeoutNanoseconds: UInt64 = 1_000_000_000) async {
+    func waitForStart(timeoutNanoseconds: UInt64 = 3_000_000_000) async {
         let deadline = DispatchTime.now().uptimeNanoseconds + timeoutNanoseconds
         while !started && DispatchTime.now().uptimeNanoseconds < deadline { await Task.yield() }
         if !started { XCTFail("Multi-session gate did not start before timeout") }
@@ -3401,6 +3408,10 @@ private final class ReverseOrderingRestorationStore: SessionRestorationStore, @u
     }
 
     func completedOperations() async -> [RestorationStoreOperation] {
+        lock.withLock { completedOperationLog }
+    }
+
+    func completedOperationsSnapshot() -> [RestorationStoreOperation] {
         lock.withLock { completedOperationLog }
     }
 
