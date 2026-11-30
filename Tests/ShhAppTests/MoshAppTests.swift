@@ -912,6 +912,169 @@ final class MoshAppTests: XCTestCase {
             container.activeTmuxSessionID, "$0",
             "Active tmux session ID must not be wiped by stale generation")
     }
+
+    func testLaggedMoshRoamingStreamDoesNotOverwriteNewerInterfaceTransition() async throws {
+        let mockMosh = ControllableMoshConnection()
+        let moshTransport = ControllableMoshTransport()
+        moshTransport.onConnect = { _ in mockMosh }
+
+        let reachability = MockReachabilityMonitor(isReachable: true, initialInterface: .wifi)
+        let container = makeContainer(moshTransport: moshTransport, reachability: reachability)
+        let host = try Host(
+            name: "Mosh Lag Box",
+            hostname: "mosh-lag.internal",
+            username: "dev",
+            connection: .mosh(MoshOptions())
+        )
+
+        await container.connect(to: host)
+        reachability.transitionInterface(to: .cellular, isExpensive: true)
+        try await eventually {
+            mockMosh.roamingTransitions.count == 1 && container.moshState == .connected
+        }
+
+        reachability.transitionInterface(to: .wifi, isExpensive: false)
+        try await eventually {
+            mockMosh.roamingTransitions.count == 2 && container.moshState == .connected
+        }
+        XCTAssertEqual(container.networkRoamingState?.currentInterface, .wifi)
+
+        // Simulate a lagged .roaming(.cellular) event arriving on the state stream
+        // after the .wifi transition has already taken ownership.
+        let staleCellular = NetworkRoamingState(
+            previousInterface: .wifi, currentInterface: .cellular, isExpensive: true)
+        mockMosh.transitionState(to: .roaming(staleCellular))
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        XCTAssertEqual(container.networkRoamingState?.currentInterface, .wifi)
+        XCTAssertEqual(container.moshState, .connected)
+    }
+
+    func testFastSessionRecoveryDeliversWaitingOnRetryablePreflightFailure()
+        async throws
+    {
+        let mockMosh = ControllableMoshConnection()
+        let moshTransport = ControllableMoshTransport()
+        moshTransport.onConnect = { _ in mockMosh }
+
+        let reachability = MockReachabilityMonitor(isReachable: false, initialInterface: .wifi)
+        let attemptCounter = CounterBox()
+        let secondAttemptGate = AsyncGate()
+        let coordinator = ReconnectCoordinator(
+            clock: { _ in
+                if attemptCounter.increment() >= 2 {
+                    await secondAttemptGate.wait()
+                }
+            },
+            jitter: ReconnectCoordinator.zeroJitter
+        )
+        let container = AppContainer(
+            transport: ControllableTransport(),
+            moshTransport: moshTransport,
+            voiceRecorder: DemoAudioRecorder(),
+            reachabilityMonitor: reachability,
+            reconnectCoordinator: coordinator,
+            sftpRepository: DemoSFTPRepository(seedDemoData: true),
+            portForwardingManager: DemoPortForwardingManager()
+        )
+        let host = try Host(
+            name: "Fast Recovery Retry Box",
+            hostname: "recovery-retry.test",
+            username: "user",
+            connection: .mosh(MoshOptions())
+        )
+
+        await container.connect(to: host)
+        XCTAssertEqual(container.activeSession?.state, .connected)
+
+        // Attempt 1 has a zero-delay clock and fails preflight (.networkUnavailable);
+        // recovery admission must remain active so attempt 2's .waiting state arrives.
+        await container.performFastSessionRecovery()
+        try await eventually {
+            container.reconnectState == .waiting(attempt: 2, delay: 2.0)
+        }
+        XCTAssertTrue(container.reconnectState.isReconnecting)
+
+        await secondAttemptGate.open()
+        await container.cancelReconnect()
+        XCTAssertEqual(container.reconnectState, .cancelled)
+    }
+
+    func testStaleMoshFastRecoveryCatchIgnoresOldControllerFailureAfterReconnectAndGenerationReuse()
+        async throws
+    {
+        let oldRoamingGate = MoshStateUpdatesGate()
+        let oldMosh = ControllableMoshConnection()
+        oldMosh.onHandleNetworkRoaming = { _ in
+            await oldRoamingGate.wait()
+            throw TransportError.timeout
+        }
+        let newMosh = ControllableMoshConnection()
+        let connectCounter = CounterBox()
+        let moshTransport = ControllableMoshTransport()
+        moshTransport.onConnect = { _ in
+            connectCounter.increment() == 1 ? oldMosh : newMosh
+        }
+
+        let coordinator = ReconnectCoordinator(
+            clock: { _ in },
+            jitter: ReconnectCoordinator.zeroJitter
+        )
+        let container = AppContainer(
+            transport: ControllableTransport(),
+            moshTransport: moshTransport,
+            voiceRecorder: DemoAudioRecorder(),
+            reachabilityMonitor: MockReachabilityMonitor(
+                isReachable: true, initialInterface: .wifi),
+            reconnectCoordinator: coordinator,
+            sftpRepository: DemoSFTPRepository(seedDemoData: true),
+            portForwardingManager: DemoPortForwardingManager()
+        )
+        let host = try Host(
+            name: "Stale Fast Recovery Box",
+            hostname: "stale-fast-recovery.internal",
+            username: "dev",
+            connection: .mosh(MoshOptions())
+        )
+
+        await container.connect(to: host)
+        XCTAssertEqual(connectCounter.value, 1)
+        XCTAssertEqual(container.activeSession?.state, .connected)
+
+        // Start fast recovery on oldMosh (roamingGeneration == 1) and pause mid-probe.
+        let staleRecoveryTask = Task {
+            await container.performFastSessionRecovery()
+        }
+        await oldRoamingGate.waitForStart()
+
+        // Reconnect replaces oldMosh with newMosh and clears moshRoamingGeneration to 0.
+        try await container.performReconnect(to: host, attempt: 1)
+        XCTAssertEqual(connectCounter.value, 2)
+        XCTAssertEqual(container.activeSession?.state, .connected)
+        XCTAssertEqual(container.reconnectState, .connected)
+
+        // Advance newMosh to moshRoamingGeneration == 1 so the numeric generation matches
+        // the stale task's captured roamingGeneration.
+        await container.performFastSessionRecovery()
+        XCTAssertEqual(newMosh.roamingTransitions.count, 1)
+        XCTAssertEqual(container.moshState, .connected)
+        XCTAssertEqual(container.reconnectState, .connected)
+
+        let coordinatorGenerationBefore = await coordinator.currentGeneration
+
+        // Release oldMosh's hung roaming call so its catch runs against the rebound runtime.
+        await oldRoamingGate.open()
+        await staleRecoveryTask.value
+
+        let coordinatorGenerationAfter = await coordinator.currentGeneration
+        XCTAssertEqual(coordinatorGenerationAfter, coordinatorGenerationBefore)
+        XCTAssertEqual(connectCounter.value, 2)
+        XCTAssertEqual(container.activeSession?.state, .connected)
+        XCTAssertEqual(container.reconnectState, .connected)
+        XCTAssertFalse(container.reconnectState.isReconnecting)
+        XCTAssertEqual(container.moshState, .connected)
+        XCTAssertFalse(newMosh.isClosed)
+    }
 }
 
 private actor MoshStateUpdatesGate {

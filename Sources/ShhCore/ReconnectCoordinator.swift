@@ -112,6 +112,51 @@ public actor ReconnectCoordinator {
         return min(max(base, base + offset), maxBackoff)
     }
 
+    /// Starts a recovery run and invokes `beforeRun` on the main actor with the
+    /// assigned generation before spawning the attempt loop.
+    @discardableResult
+    public func start(
+        beforeRun: @MainActor @Sendable (Int) -> Void,
+        connect: @escaping ReconnectConnectAction
+    ) async -> Task<Void, Never> {
+        cancel()
+
+        currentGeneration += 1
+        let generation = currentGeneration
+        currentAttempt = 0
+
+        await beforeRun(generation)
+        guard currentGeneration == generation else {
+            return activeTask ?? Task {}
+        }
+
+        let task = Task { [weak self] in
+            await self?.run(generation: generation, connect: connect)
+            await self?.finish(generation: generation)
+        }
+        activeTask = task
+        return task
+    }
+
+    public static func isRetryableError(_ error: Error) -> Bool {
+        guard let transportError = error as? TransportError else {
+            return true
+        }
+        switch transportError {
+        case .cancelled,
+            .hostKeyChanged,
+            .hostKeyApprovalRequired,
+            .authenticationRequired,
+            .unsupported,
+            .invalidConfiguration,
+            .missingCredential,
+            .invalidPrivateKey:
+            return false
+        default:
+            return true
+        }
+    }
+
     /// Starts a recovery run and returns its completion task.
     ///
     /// Callers that need deterministic ordering can await the returned task. The
@@ -191,17 +236,16 @@ public actor ReconnectCoordinator {
             } catch {
                 guard self.currentGeneration == generation else { return }
 
-                if let transportError = error as? TransportError {
-                    switch transportError {
-                    case .cancelled:
-                        updateState(.cancelled, generation: generation)
-                        return
-                    case .hostKeyChanged, .hostKeyApprovalRequired, .authenticationRequired, .unsupported, .invalidConfiguration, .missingCredential, .invalidPrivateKey:
-                        updateState(.failed(reason: "Non-retryable error: \(transportError)"), generation: generation)
-                        return
-                    default:
-                        break
-                    }
+                if let transportError = error as? TransportError, case .cancelled = transportError {
+                    updateState(.cancelled, generation: generation)
+                    return
+                }
+                if !Self.isRetryableError(error) {
+                    updateState(
+                        .failed(reason: "Non-retryable error: \(error)"),
+                        generation: generation
+                    )
+                    return
                 }
 
                 if currentAttempt >= maxAttemptsLimit {
