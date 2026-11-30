@@ -11,8 +11,9 @@ struct ShhApp: App {
     @StateObject private var container: AppContainer
 
     init() {
-        if ProcessInfo.processInfo.arguments.contains("--demo") ||
-            ProcessInfo.processInfo.environment["SHH_DEMO_MODE"] == "1" {
+        if ProcessInfo.processInfo.arguments.contains("--demo")
+            || ProcessInfo.processInfo.environment["SHH_DEMO_MODE"] == "1"
+        {
             _container = StateObject(wrappedValue: AppContainer.demo())
         } else {
             _container = StateObject(wrappedValue: AppContainer())
@@ -41,11 +42,20 @@ private func preferredColorScheme(for appearance: AppearanceSetting) -> ColorSch
 }
 
 extension View {
-    @ViewBuilder func tagChip() -> some View { self.font(.caption2).padding(.horizontal, 5).padding(.vertical, 2).background(Color.accentColor.opacity(0.15), in: Capsule()) }
+    @ViewBuilder func tagChip() -> some View {
+        self.font(.caption2).padding(.horizontal, 5).padding(.vertical, 2).background(
+            Color.accentColor.opacity(0.15), in: Capsule())
+    }
 }
 
 enum AppSection: String, CaseIterable, Identifiable {
-    case hosts = "Hosts", sessions = "Sessions", files = "Files", keys = "Keys", snippets = "Snippets", monitoring = "Monitoring", settings = "Settings"
+    case hosts = "Hosts"
+    case sessions = "Sessions"
+    case files = "Files"
+    case keys = "Keys"
+    case snippets = "Snippets"
+    case monitoring = "Monitoring"
+    case settings = "Settings"
     var id: String { rawValue }
     var systemImage: String {
         switch self {
@@ -225,10 +235,13 @@ struct HostListView: View {
                 Button("Add", systemImage: "plus") { showingEditor = true }
             }
         }
-        .sheet(isPresented: $showingEditor, onDismiss: {
-            selectedDiscoveredService = nil
-            Task { await reload() }
-        }) { HostEditorView(prefillService: selectedDiscoveredService).environmentObject(container) }
+        .sheet(
+            isPresented: $showingEditor,
+            onDismiss: {
+                selectedDiscoveredService = nil
+                Task { await reload() }
+            }
+        ) { HostEditorView(prefillService: selectedDiscoveredService).environmentObject(container) }
         .onAppear {
             container.bonjourDiscovery.startDiscovery()
         }
@@ -266,7 +279,8 @@ struct HostRow: View {
                 HStack {
                     if host.groupID != nil { Text("Group").tagChip() }
                     if !host.tagIDs.isEmpty {
-                        Text("\(host.tagIDs.count) tag\(host.tagIDs.count == 1 ? "" : "s")").tagChip()
+                        Text("\(host.tagIDs.count) tag\(host.tagIDs.count == 1 ? "" : "s")")
+                            .tagChip()
                     }
                 }
             }
@@ -310,7 +324,9 @@ struct HostDetailView: View {
                                     .foregroundStyle(.secondary)
                             }
                             .accessibilityElement(children: .combine)
-                            .accessibilityLabel("Hop \(index + 1): \(hopDescription(index: index, hop: hop))")
+                            .accessibilityLabel(
+                                "Hop \(index + 1): \(hopDescription(index: index, hop: hop))"
+                            )
                             .accessibilityIdentifier("host-detail-hop-\(index)")
                         }
                     }
@@ -336,7 +352,9 @@ struct HostDetailView: View {
                             }
                             Spacer()
                             if isHostActiveSession {
-                                let live = container.forwardingSessions.first(where: { $0.ruleID == rule.id })
+                                let live = container.forwardingSessions.first(where: {
+                                    $0.ruleID == rule.id
+                                })
                                 ForwardingStatusPill(status: live?.status ?? .stopped)
                             } else {
                                 Text(rule.enabled ? "Auto-start" : "Disabled")
@@ -353,7 +371,9 @@ struct HostDetailView: View {
                     Button {
                         showPortForwarding = true
                     } label: {
-                        Label("Manage Forwarders (\(container.activeForwardersCount) active)", systemImage: "arrow.triangle.swap")
+                        Label(
+                            "Manage Forwarders (\(container.activeForwardersCount) active)",
+                            systemImage: "arrow.triangle.swap")
                     }
                     .accessibilityIdentifier("host-detail-manage-forwarders-button")
                     .accessibilityLabel("Manage active port forwarders")
@@ -365,11 +385,11 @@ struct HostDetailView: View {
                 Label("Unknown host keys require approval", systemImage: "checkmark.shield")
             }
             Section("Voice & Environment") {
-                LabeledContent("Voice input", value: host.isVoiceEnabled ? "Enabled" : "Disabled (Default)")
+                LabeledContent(
+                    "Voice input", value: host.isVoiceEnabled ? "Enabled" : "Disabled (Default)")
                 LabeledContent("Environment", value: host.isProduction ? "Production" : "Standard")
             }
-            if let failure = container.lastConnectionFailure,
-               (container.activeSession?.hostID == host.id || container.activeHost?.id == host.id) {
+            if let failure = container.connectionFailure(for: host.id) {
                 Section {
                     ConnectionFailureCard(
                         failure: failure,
@@ -382,8 +402,10 @@ struct HostDetailView: View {
             }
 
             Section {
-                Button("Connect", systemImage: "bolt.horizontal") { Task { await container.connect(to: host) } }
-                    .disabled(isConnectDisabled)
+                Button("Connect", systemImage: "bolt.horizontal") {
+                    Task { await container.connect(to: host) }
+                }
+                .disabled(isConnectDisabled)
                 Button("Edit", systemImage: "pencil") { showEditor = true }
             }
         }
@@ -395,7 +417,7 @@ struct HostDetailView: View {
         .sheet(isPresented: $showEditor) { HostEditorView(existing: host).environmentObject(container) }
         .sheet(isPresented: $showPortForwarding) { PortForwardingSheet().environmentObject(container) }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if let session = container.activeSession, session.hostID == host.id {
+            if container.openSessions.contains(where: { $0.hostID == host.id }) {
                 HStack(spacing: 0) {
                     Spacer(minLength: 0)
                     NavigationLink("Open session", destination: SessionView())
@@ -416,8 +438,8 @@ struct HostDetailView: View {
     }
 
     private var isConnectDisabled: Bool {
-        container.activeSession?.state == .connecting ||
-            (container.activeSession?.hostID == host.id && container.activeSession?.state == .connected)
+        container.isConnecting(hostID: host.id)
+            || container.openSessions.count >= AppContainer.maximumConcurrentSessions
     }
 
     private var isFailedForThisHost: Bool {
@@ -429,7 +451,8 @@ struct HostDetailView: View {
         case .ssh:
             return container.isDemo ? "SSH (demo adapter)" : "SSH (live adapter)"
         case .proxyJump(let opts):
-            return "ProxyJump (\(opts.config.hops.count) hop\(opts.config.hops.count == 1 ? "" : "s"))"
+            return
+                "ProxyJump (\(opts.config.hops.count) hop\(opts.config.hops.count == 1 ? "" : "s"))"
         case .mosh:
             return container.isDemo ? "Mosh (demo adapter)" : "Mosh (UDP)"
         case .cloudflareAccess:
@@ -529,8 +552,11 @@ struct ConnectionFailureCard: View {
                         copied = false
                     }
                 } label: {
-                    Label(copied ? "Copied!" : "Copy Diagnostics", systemImage: copied ? "checkmark" : "doc.on.doc")
-                        .font(.caption)
+                    Label(
+                        copied ? "Copied!" : "Copy Diagnostics",
+                        systemImage: copied ? "checkmark" : "doc.on.doc"
+                    )
+                    .font(.caption)
                 }
                 .buttonStyle(.borderless)
                 .controlSize(.small)
@@ -647,8 +673,10 @@ struct HostEditorView: View {
             initialBastions = []
             _moshServerCommand = State(initialValue: moshOpts.serverCommand)
             _moshUseCustomPortRange = State(initialValue: moshOpts.portRange != nil)
-            _moshPortRangeStart = State(initialValue: moshOpts.portRange.map { String($0.start) } ?? "60001")
-            _moshPortRangeEnd = State(initialValue: moshOpts.portRange.map { String($0.end) } ?? "60999")
+            _moshPortRangeStart = State(
+                initialValue: moshOpts.portRange.map { String($0.start) } ?? "60001")
+            _moshPortRangeEnd = State(
+                initialValue: moshOpts.portRange.map { String($0.end) } ?? "60999")
             _moshPredictionMode = State(initialValue: moshOpts.predictionMode)
             _cloudflareClientID = State(initialValue: "")
             _cloudflareClientSecret = State(initialValue: "")
@@ -722,15 +750,20 @@ struct HostEditorView: View {
     private var pickerIdentities: [IdentityDescriptor] {
         identities.sorted {
             let nameOrder = $0.name.localizedCaseInsensitiveCompare($1.name)
-            return nameOrder == .orderedSame ? $0.id.uuidString < $1.id.uuidString : nameOrder == .orderedAscending
+            return nameOrder == .orderedSame
+                ? $0.id.uuidString < $1.id.uuidString : nameOrder == .orderedAscending
         }
     }
 
     /// Disambiguates identities with identical names by appending their
     /// public key fingerprint suffix.
     private func identityLabel(_ identity: IdentityDescriptor) -> String {
-        let duplicateName = identities.filter { $0.name.caseInsensitiveCompare(identity.name) == .orderedSame }.count > 1
-        guard duplicateName, let fingerprint = identity.publicFingerprint else { return identity.name }
+        let duplicateName =
+            identities.filter { $0.name.caseInsensitiveCompare(identity.name) == .orderedSame }
+            .count > 1
+        guard duplicateName, let fingerprint = identity.publicFingerprint else {
+            return identity.name
+        }
         return "\(identity.name) (\(fingerprint.suffix(8)))"
     }
 
@@ -813,7 +846,8 @@ struct HostEditorView: View {
                         Picker("Identity", selection: $identityID) {
                             Text("None").tag(UUID?.none)
                             if let selectedID = identityID,
-                               !identities.contains(where: { $0.id == selectedID }) {
+                                !identities.contains(where: { $0.id == selectedID })
+                            {
                                 Text("Missing identity (\(selectedID.uuidString.prefix(8)))")
                                     .tag(Optional(selectedID))
                             }
@@ -843,11 +877,14 @@ struct HostEditorView: View {
 
                     if connectionType == .proxyJump {
                         if bastionHops.isEmpty {
-                            Text("No jump bastions selected. Add one or more hops from saved hosts.")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                            Text(
+                                "No jump bastions selected. Add one or more hops from saved hosts."
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                         } else {
-                            ForEach(Array(bastionHops.enumerated()), id: \.element.id) { index, hop in
+                            ForEach(Array(bastionHops.enumerated()), id: \.element.id) {
+                                index, hop in
                                 HStack {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text("Hop \(index + 1)")
@@ -952,29 +989,41 @@ struct HostEditorView: View {
                         .accessibilityIdentifier("host-editor-mosh-prediction-picker")
                         .accessibilityLabel("Mosh prediction mode picker")
                     } else if connectionType == .cloudflareAccess {
-                        TextField("Tunnel Domain", text: $cloudflareTunnelDomain, prompt: Text("e.g. ssh.example.com"))
-                            .accessibilityIdentifier("host-editor-cf-tunnel-domain-field")
-                            .accessibilityLabel("Cloudflare Tunnel Domain")
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
+                        TextField(
+                            "Tunnel Domain", text: $cloudflareTunnelDomain,
+                            prompt: Text("e.g. ssh.example.com")
+                        )
+                        .accessibilityIdentifier("host-editor-cf-tunnel-domain-field")
+                        .accessibilityLabel("Cloudflare Tunnel Domain")
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
 
-                        TextField("Service Token Client ID", text: $cloudflareClientID, prompt: Text("e.g. xxxxxxxx.access"))
-                            .accessibilityIdentifier("host-editor-cf-client-id-field")
-                            .accessibilityLabel("Cloudflare Access Client ID")
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
+                        TextField(
+                            "Service Token Client ID", text: $cloudflareClientID,
+                            prompt: Text("e.g. xxxxxxxx.access")
+                        )
+                        .accessibilityIdentifier("host-editor-cf-client-id-field")
+                        .accessibilityLabel("Cloudflare Access Client ID")
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
 
-                        SecureField("Service Token Client Secret", text: $cloudflareClientSecret, prompt: Text("Saved securely to Keychain"))
-                            .accessibilityIdentifier("host-editor-cf-client-secret-field")
-                            .accessibilityLabel("Cloudflare Access Client Secret")
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
+                        SecureField(
+                            "Service Token Client Secret", text: $cloudflareClientSecret,
+                            prompt: Text("Saved securely to Keychain")
+                        )
+                        .accessibilityIdentifier("host-editor-cf-client-secret-field")
+                        .accessibilityLabel("Cloudflare Access Client Secret")
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
                     } else if connectionType == .tailscale {
-                        TextField("Tailscale Hostname or IP", text: $tailscaleHostname, prompt: Text("e.g. node.tailscale.net"))
-                            .accessibilityIdentifier("host-editor-tailscale-hostname-field")
-                            .accessibilityLabel("Tailscale Hostname or IP")
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
+                        TextField(
+                            "Tailscale Hostname or IP", text: $tailscaleHostname,
+                            prompt: Text("e.g. node.tailscale.net")
+                        )
+                        .accessibilityIdentifier("host-editor-tailscale-hostname-field")
+                        .accessibilityLabel("Tailscale Hostname or IP")
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
 
                         Toggle("Strict Host Key Checking", isOn: $tailscaleCheckHostKey)
                             .accessibilityIdentifier("host-editor-tailscale-check-key-toggle")
@@ -1067,15 +1116,19 @@ struct HostEditorView: View {
                     Toggle("Production environment", isOn: $isProductionHost)
                         .accessibilityIdentifier("host-editor-production-toggle")
                     if isProductionHost {
-                        Text("Production hosts require extra confirmation before dispatching agent messages.")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                        Text(
+                            "Production hosts require extra confirmation before dispatching agent messages."
+                        )
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                     }
                 }
                 Section {
-                    Text("Passwords and private keys are selected through Keychain identities and never stored in this form.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Text(
+                        "Passwords and private keys are selected through Keychain identities and never stored in this form."
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1110,13 +1163,19 @@ struct HostEditorView: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") { save() }
-                        .disabled(name.isEmpty || hostname.isEmpty || username.isEmpty || (connectionType == .proxyJump && bastionHops.isEmpty) || !isMoshPortRangeValid || tmuxPathValidationMessage != nil)
+.disabled(
+                        name.isEmpty || hostname.isEmpty || username.isEmpty
+                            || (connectionType == .proxyJump && bastionHops.isEmpty)
+                            || !isMoshPortRangeValid || tmuxPathValidationMessage != nil
+                    )
                         .accessibilityIdentifier("host-editor-save-button")
                 }
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
                     Button {
-                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                        UIApplication.shared.sendAction(
+                            #selector(UIResponder.resignFirstResponder), to: nil, from: nil,
+                            for: nil)
                     } label: {
                         Label("Dismiss Keyboard", systemImage: "keyboard.chevron.compact.down")
                     }
@@ -1137,8 +1196,9 @@ struct HostEditorView: View {
     private var isMoshPortRangeValid: Bool {
         guard connectionType == .mosh && moshUseCustomPortRange else { return true }
         guard let start = UInt16(moshPortRangeStart),
-              let end = UInt16(moshPortRangeEnd),
-              start > 0, end > 0 else { return false }
+            let end = UInt16(moshPortRangeEnd),
+            start > 0, end > 0
+        else { return false }
         return true
     }
 
@@ -1184,40 +1244,50 @@ struct HostEditorView: View {
         } else if connectionType == .mosh {
             let portRange: MoshPortRange?
             if moshUseCustomPortRange,
-               let start = UInt16(moshPortRangeStart),
-               let end = UInt16(moshPortRangeEnd) {
+                let start = UInt16(moshPortRangeStart),
+                let end = UInt16(moshPortRangeEnd)
+            {
                 portRange = MoshPortRange(start: start, end: end)
             } else {
                 portRange = nil
             }
-            let serverCmd = moshServerCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let serverCmd =
+                moshServerCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? "mosh-server"
                 : moshServerCommand.trimmingCharacters(in: .whitespacesAndNewlines)
 
-            profile = .mosh(MoshOptions(
-                serverCommand: serverCmd,
-                portRange: portRange,
-                predictionMode: moshPredictionMode,
-                sshOptions: existingSSH
-            ))
+            profile = .mosh(
+                MoshOptions(
+                    serverCommand: serverCmd,
+                    portRange: portRange,
+                    predictionMode: moshPredictionMode,
+                    sshOptions: existingSSH
+                ))
         } else if connectionType == .cloudflareAccess {
-            let effectiveTunnel = cloudflareTunnelDomain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let effectiveTunnel =
+                cloudflareTunnelDomain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? hostname.trimmingCharacters(in: .whitespacesAndNewlines)
                 : cloudflareTunnelDomain.trimmingCharacters(in: .whitespacesAndNewlines)
-            let ref = secretRef ?? (cloudflareClientSecretKeychainRef.isEmpty ? "cf-secret-\(UUID().uuidString)" : cloudflareClientSecretKeychainRef)
-            profile = .cloudflareAccess(CloudflareAccessOptions(
-                clientID: cloudflareClientID.trimmingCharacters(in: .whitespacesAndNewlines),
-                clientSecretKeychainRef: ref,
-                tunnelDomain: effectiveTunnel
-            ))
+            let ref =
+                secretRef
+                ?? (cloudflareClientSecretKeychainRef.isEmpty
+                    ? "cf-secret-\(UUID().uuidString)" : cloudflareClientSecretKeychainRef)
+            profile = .cloudflareAccess(
+                CloudflareAccessOptions(
+                    clientID: cloudflareClientID.trimmingCharacters(in: .whitespacesAndNewlines),
+                    clientSecretKeychainRef: ref,
+                    tunnelDomain: effectiveTunnel
+                ))
         } else if connectionType == .tailscale {
-            let effectiveTSHostname = tailscaleHostname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let effectiveTSHostname =
+                tailscaleHostname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? hostname.trimmingCharacters(in: .whitespacesAndNewlines)
                 : tailscaleHostname.trimmingCharacters(in: .whitespacesAndNewlines)
-            profile = .tailscale(TailscaleOptions(
-                tailscaleHostname: effectiveTSHostname,
-                checkHostKey: tailscaleCheckHostKey
-            ))
+            profile = .tailscale(
+                TailscaleOptions(
+                    tailscaleHostname: effectiveTSHostname,
+                    checkHostKey: tailscaleCheckHostKey
+                ))
         } else {
             profile = .ssh(existingSSH)
         }
@@ -1225,9 +1295,11 @@ struct HostEditorView: View {
         let effectiveHostname: String
         if hostname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             if connectionType == .tailscale {
-                effectiveHostname = tailscaleHostname.trimmingCharacters(in: .whitespacesAndNewlines)
+                effectiveHostname = tailscaleHostname.trimmingCharacters(
+                    in: .whitespacesAndNewlines)
             } else if connectionType == .cloudflareAccess {
-                effectiveHostname = cloudflareTunnelDomain.trimmingCharacters(in: .whitespacesAndNewlines)
+                effectiveHostname = cloudflareTunnelDomain.trimmingCharacters(
+                    in: .whitespacesAndNewlines)
             } else {
                 effectiveHostname = hostname
             }
@@ -1259,17 +1331,20 @@ struct HostEditorView: View {
 
     func save() {
         let trimmedSecret = cloudflareClientSecret.trimmingCharacters(in: .whitespacesAndNewlines)
-        let secretRef = cloudflareClientSecretKeychainRef.isEmpty ? "cf-secret-\(UUID().uuidString)" : cloudflareClientSecretKeychainRef
+        let secretRef =
+            cloudflareClientSecretKeychainRef.isEmpty
+            ? "cf-secret-\(UUID().uuidString)" : cloudflareClientSecretKeychainRef
 
         Task {
             if connectionType == .cloudflareAccess && !trimmedSecret.isEmpty {
-                try? await container.credentialStore.save(Data(trimmedSecret.utf8), reference: secretRef)
+                try? await container.credentialStore.save(
+                    Data(trimmedSecret.utf8), reference: secretRef)
             }
             guard let host = buildHost(secretRef: secretRef) else { return }
             do {
                 try await container.saveHost(host)
                 dismiss()
-            } catch { }
+            } catch {}
         }
     }
 }
@@ -1348,7 +1423,9 @@ struct SessionView: View {
     }
 
     private func terminalColor(_ value: TerminalColor) -> Color {
-        Color(red: Double(value.red) / 255, green: Double(value.green) / 255, blue: Double(value.blue) / 255)
+        Color(
+            red: Double(value.red) / 255, green: Double(value.green) / 255,
+            blue: Double(value.blue) / 255)
     }
 
     private var connectionStatusColor: Color {
@@ -1392,6 +1469,12 @@ struct SessionView: View {
             // Reconnect status banner if coordinator is active
             reconnectBanner
 
+            // Multi-Session Switcher Bar
+            if !container.openSessions.isEmpty {
+                SessionSwitcherBar()
+                Divider()
+            }
+
             // Search Bar (if presented)
             if isSearchPresented {
                 TerminalSearchBar(
@@ -1407,7 +1490,11 @@ struct SessionView: View {
             }
 
             // Connection Failure Banner (if failed)
-            if let failure = container.lastConnectionFailure, container.activeSession?.state == .failed {
+            if let sessionID = container.selectedSessionID,
+                let hostID = container.activeSession?.hostID,
+                let failure = container.connectionFailure(for: hostID, sessionID: sessionID),
+                container.activeSession?.state == .failed
+            {
                 ConnectionFailureCard(
                     failure: failure,
                     onRetry: {
@@ -1425,7 +1512,9 @@ struct SessionView: View {
                 alignment: container.commandDialPreferences.placement == .leading
                     ? .bottomLeading : .bottomTrailing
             ) {
-                if horizontalSizeClass == .regular && container.secondaryPaneMode != .none {
+                if horizontalSizeClass == .regular && container.secondaryPaneMode != .none
+                    && container.openSessions.count <= 1
+                {
                     splitPaneArea
                 } else {
                     terminalSurfaceArea
@@ -1472,7 +1561,10 @@ struct SessionView: View {
             // Collapsible Validated-Command Drawer
             commandDrawer
         }
-        .navigationTitle(container.terminalController.title.isEmpty ? "Terminal" : container.terminalController.title)
+        .navigationTitle(
+            container.terminalController.title.isEmpty
+                ? "Terminal" : container.terminalController.title
+        )
         .navigationBarTitleDisplayMode(.inline)
         .modifier(SessionNavigationChromeModifier())
         .toolbar(isZenMode ? .hidden : .visible, for: .navigationBar)
@@ -1496,9 +1588,12 @@ struct SessionView: View {
                                 .lineLimit(1)
                         }
                     } else {
-                        Text(container.terminalController.title.isEmpty ? "Terminal" : container.terminalController.title)
-                            .font(.subheadline.weight(.semibold))
-                            .lineLimit(1)
+                        Text(
+                            container.terminalController.title.isEmpty
+                                ? "Terminal" : container.terminalController.title
+                        )
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
                     }
 
                     if let moshState = container.moshState, moshState.isRoaming {
@@ -1509,8 +1604,9 @@ struct SessionView: View {
                             .accessibilityLabel("Network roaming re-syncing")
                             .accessibilityIdentifier("mosh-roaming-indicator")
                     } else if container.activeSession?.state == .connected,
-                              (container.moshState == nil || container.moshState?.isConnected == true),
-                              let port = container.moshSessionPort {
+                        container.moshState == nil || container.moshState?.isConnected == true,
+                        let port = container.moshSessionPort
+                    {
                         Label("UDP :\(port)", systemImage: "bolt.horizontal.fill")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
@@ -1519,20 +1615,27 @@ struct SessionView: View {
                             .accessibilityIdentifier("mosh-connected-indicator")
                     }
 
-                    if container.activeForwardersCount > 0 {
+                    if container.openSessions.count <= 1 && container.activeForwardersCount > 0 {
                         Button(action: {
                             showPortForwarding = true
                         }) {
-                            Label("\(container.activeForwardersCount)", systemImage: "arrow.triangle.swap")
-                                .font(.caption2.bold())
-                                .foregroundStyle(Color.accentColor)
+                            Label(
+                                "\(container.activeForwardersCount)",
+                                systemImage: "arrow.triangle.swap"
+                            )
+                            .font(.caption2.bold())
+                            .foregroundStyle(Color.accentColor)
                         }
                         .buttonStyle(.plain)
-                        .accessibilityLabel("\(container.activeForwardersCount) active port forwarder\(container.activeForwardersCount == 1 ? "" : "s")")
+                        .accessibilityLabel(
+                            "\(container.activeForwardersCount) active port forwarder\(container.activeForwardersCount == 1 ? "" : "s")"
+                        )
                         .accessibilityIdentifier("session-forwarders-indicator")
                     }
 
-                    if let errorMsg = container.forwardingErrorMessage {
+                    if container.openSessions.count <= 1,
+                        let errorMsg = container.forwardingErrorMessage
+                    {
                         Button(action: {
                             showPortForwarding = true
                         }) {
@@ -1564,7 +1667,9 @@ struct SessionView: View {
                         container.terminalController.recoverFirstResponder()
                     }) {
                         Image(systemName: "keyboard")
-                            .foregroundStyle(container.terminalController.isFirstResponder ? Color.primary : Color.accentColor)
+                            .foregroundStyle(
+                                container.terminalController.isFirstResponder
+                                    ? Color.primary : Color.accentColor)
                     }
                     .accessibilityLabel("Recover keyboard focus")
                 }
@@ -1574,7 +1679,9 @@ struct SessionView: View {
                     showVoice = true
                 }) {
                     Image(systemName: "mic")
-                        .foregroundStyle(container.activeHost?.isVoiceEnabled == true ? Color.accentColor : Color.secondary)
+                        .foregroundStyle(
+                            container.activeHost?.isVoiceEnabled == true
+                                ? Color.accentColor : Color.secondary)
                 }
                 .accessibilityLabel("Voice command")
                 .accessibilityIdentifier("session-header-voice-button")
@@ -1607,14 +1714,18 @@ struct SessionView: View {
                         }) {
                             Label("Increase Size (Cmd +)", systemImage: "plus")
                         }
-                        .disabled(container.terminalController.terminalFontSize >= TerminalFontSize.maximumPointSize)
+                        .disabled(
+                            container.terminalController.terminalFontSize
+                                >= TerminalFontSize.maximumPointSize)
 
                         Button(action: {
                             container.terminalController.decreaseTerminalFontSize()
                         }) {
                             Label("Decrease Size (Cmd -)", systemImage: "minus")
                         }
-                        .disabled(container.terminalController.terminalFontSize <= TerminalFontSize.minimumPointSize)
+                        .disabled(
+                            container.terminalController.terminalFontSize
+                                <= TerminalFontSize.minimumPointSize)
 
                         Button(action: {
                             container.terminalController.resetTerminalFontSize()
@@ -1629,7 +1740,9 @@ struct SessionView: View {
                                 container.terminalController.setTerminalFontSize(Double(preset))
                             }) {
                                 let percentage = TerminalFontSize.percentage(for: Double(preset))
-                                if Int(container.terminalController.terminalFontSize.rounded()) == preset {
+                                if Int(container.terminalController.terminalFontSize.rounded())
+                                    == preset
+                                {
                                     Label("\(preset) pt (\(percentage)%)", systemImage: "checkmark")
                                 } else {
                                     Text("\(preset) pt (\(percentage)%)")
@@ -1637,13 +1750,17 @@ struct SessionView: View {
                             }
                         }
                     } label: {
-                        Label("Text Size (\(container.terminalController.terminalFontSizePercentage)%)", systemImage: "textformat.size")
+                        Label(
+                            "Text Size (\(container.terminalController.terminalFontSizePercentage)%)",
+                            systemImage: "textformat.size")
                     }
 
                     Divider()
 
                     Button(action: {
-                        if let selection = container.terminalController.getSelection(), !selection.isEmpty {
+                        if let selection = container.terminalController.getSelection(),
+                            !selection.isEmpty
+                        {
                             UIPasteboard.general.string = selection
                         }
                     }) {
@@ -1673,7 +1790,9 @@ struct SessionView: View {
                             isZenMode = true
                         }
                     }) {
-                        Label("Zen Mode (Full Screen)", systemImage: "arrow.up.left.and.arrow.down.right")
+                        Label(
+                            "Zen Mode (Full Screen)",
+                            systemImage: "arrow.up.left.and.arrow.down.right")
                     }
                     .accessibilityIdentifier("open-zen-mode-button")
                     .accessibilityLabel("Enter Zen Mode full screen")
@@ -1683,24 +1802,42 @@ struct SessionView: View {
                     Button(action: {
                         showMultiplexer = true
                     }) {
-                        Label("Multiplexer", systemImage: "rectangle.3.group")
+                        Label(
+                            container.openSessions.count > 1
+                                ? "Multiplexer (Single-session only)"
+                                : "Multiplexer",
+                            systemImage: "rectangle.3.group"
+                        )
                     }
+                    .disabled(container.openSessions.count > 1)
                     .accessibilityIdentifier("open-multiplexer-button")
                     .accessibilityLabel("Open remote multiplexer sheet")
 
                     Button(action: {
                         showPortForwarding = true
                     }) {
-                        Label("Port Forwarding", systemImage: "arrow.triangle.swap")
+                        Label(
+                            container.openSessions.count > 1
+                                ? "Port Forwarding (Single-session only)"
+                                : "Port Forwarding",
+                            systemImage: "arrow.triangle.swap"
+                        )
                     }
+                    .disabled(container.openSessions.count > 1)
                     .accessibilityIdentifier("open-port-forwarding-button")
                     .accessibilityLabel("Open port forwarding sheet")
 
                     Button(action: {
                         showTelemetry = true
                     }) {
-                        Label("Server Telemetry", systemImage: "gauge.with.dots.needle.bottom.50percent")
+                        Label(
+                            container.openSessions.count > 1
+                                ? "Server Telemetry (Single-session only)"
+                                : "Server Telemetry",
+                            systemImage: "gauge.with.dots.needle.bottom.50percent"
+                        )
                     }
+                    .disabled(container.openSessions.count > 1)
                     .accessibilityIdentifier("open-telemetry-button")
                     .accessibilityLabel("Open server telemetry monitoring sheet")
 
@@ -1713,9 +1850,16 @@ struct SessionView: View {
                                     container.openSecondarySFTP(for: host)
                                 }
                             }) {
-                                Label("Split with SFTP Browser", systemImage: "folder")
+                                Label(
+                                    container.openSessions.count > 1
+                                        ? "Split with SFTP Browser (Single-session only)"
+                                        : "Split with SFTP Browser",
+                                    systemImage: "folder"
+                                )
                             }
-                            .disabled(container.activeHost == nil)
+                            .disabled(
+                                container.openSessions.count > 1 || container.activeHost == nil
+                            )
                             .accessibilityIdentifier("split-with-sftp-button")
 
                             if container.secondaryPaneMode != .none {
@@ -1734,6 +1878,15 @@ struct SessionView: View {
 
                     Divider()
 
+                    Button(role: .destructive) {
+                        if let id = container.selectedSessionID {
+                            Task { await container.closeSession(id: id) }
+                        }
+                    } label: {
+                        Label("Close Session", systemImage: "xmark.circle")
+                    }
+                    .accessibilityIdentifier("session-close-current-button")
+
                     Button("Disconnect", role: .destructive) {
                         Task { await container.disconnect() }
                     }
@@ -1743,10 +1896,20 @@ struct SessionView: View {
                 .accessibilityLabel("Session tools")
             }
         }
-        .sheet(isPresented: $showMultiplexer) { MultiplexerPicker().environmentObject(container).presentationDetents([.medium, .large]) }
-        .sheet(isPresented: $showVoice) { VoiceComposer().environmentObject(container).presentationDetents([.medium, .large]) }
-        .sheet(isPresented: $showPortForwarding) { PortForwardingSheet().environmentObject(container).presentationDetents([.medium, .large]) }
-        .sheet(isPresented: $showTelemetry) { ServerTelemetrySheet().environmentObject(container).presentationDetents([.medium]) }
+        .sheet(isPresented: $showMultiplexer) {
+            MultiplexerPicker().environmentObject(container).presentationDetents([.medium, .large])
+        }
+        .sheet(isPresented: $showVoice) {
+            VoiceComposer().environmentObject(container).presentationDetents([.medium, .large])
+        }
+        .sheet(isPresented: $showPortForwarding) {
+            PortForwardingSheet().environmentObject(container).presentationDetents([
+                .medium, .large,
+            ])
+        }
+        .sheet(isPresented: $showTelemetry) {
+            ServerTelemetrySheet().environmentObject(container).presentationDetents([.medium])
+        }
         .sheet(isPresented: $showSendImage) {
             SendImageView().environmentObject(container).presentationDetents([.medium, .large])
         }
@@ -1800,7 +1963,9 @@ struct SessionView: View {
                 pendingRiskyPaste = nil
             }
         } message: {
-            Text("The remote session does not have bracketed paste enabled. Pasting multiple lines may execute commands immediately without confirmation.")
+            Text(
+                "The remote session does not have bracketed paste enabled. Pasting multiple lines may execute commands immediately without confirmation."
+            )
         }
         .overlay(alignment: .topTrailing) {
             if isZenMode {
@@ -1837,6 +2002,9 @@ struct SessionView: View {
             if !open { commandDialNavigation.dismiss() }
         }
         .onChange(of: container.activeSession?.id) { _, _ in
+            container.terminalController.onRiskyPasteRequested = { text in
+                pendingRiskyPaste = text
+            }
             isCommandDialOpen = false
             commandDialNavigation.dismiss()
         }
@@ -1882,7 +2050,9 @@ struct SessionView: View {
             .padding(.vertical, 6)
             .background(Color.orange.opacity(0.15))
             .accessibilityElement(children: .combine)
-            .accessibilityLabel("Network roaming re-syncing to \(container.networkRoamingState?.currentInterface.displayName ?? "new interface")")
+            .accessibilityLabel(
+                "Network roaming re-syncing to \(container.networkRoamingState?.currentInterface.displayName ?? "new interface")"
+            )
             .accessibilityIdentifier("mosh-roaming-banner")
             Divider()
         }
@@ -1907,39 +2077,17 @@ struct SessionView: View {
             .accessibilityIdentifier("foreground-recovery-banner")
         } else {
             switch container.reconnectState {
-        case .waiting(let attempt, let delay):
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text("Reconnecting (attempt \(attempt)/\(ReconnectCoordinator.maxAttempts)) in \(Int(ceil(delay)))s...")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Retry Now") {
-                        Task { await container.retryReconnect() }
-                    }
-                    .font(.caption.bold())
-                    .accessibilityIdentifier("reconnect-retry-button")
-                    .accessibilityLabel("Retry connection immediately")
-
-                    Button("Cancel") {
-                        Task { await container.cancelReconnect() }
-                    }
-                    .font(.caption.bold())
-                    .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("reconnect-cancel-button")
-                    .accessibilityLabel("Cancel reconnection")
-                }
-                VStack(alignment: .leading, spacing: 6) {
+            case .waiting(let attempt, let delay):
+                ViewThatFits(in: .horizontal) {
                     HStack(spacing: 8) {
                         ProgressView()
                             .controlSize(.small)
-                        Text("Reconnecting (attempt \(attempt)/\(ReconnectCoordinator.maxAttempts)) in \(Int(ceil(delay)))s...")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    HStack(spacing: 12) {
+                        Text(
+                            "Reconnecting (attempt \(attempt)/\(ReconnectCoordinator.maxAttempts)) in \(Int(ceil(delay)))s..."
+                        )
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        Spacer()
                         Button("Retry Now") {
                             Task { await container.retryReconnect() }
                         }
@@ -1955,81 +2103,87 @@ struct SessionView: View {
                         .accessibilityIdentifier("reconnect-cancel-button")
                         .accessibilityLabel("Cancel reconnection")
                     }
-                }
-            }
-            .padding(.horizontal)
-            .padding(.vertical, 6)
-            .background(Color.yellow.opacity(0.15))
-            Divider()
-        case .connecting(let attempt):
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
-                    ProgressView()
-                        .controlSize(.small)
-                    Text("Reconnecting (attempt \(attempt)/\(ReconnectCoordinator.maxAttempts))...")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Cancel") {
-                        Task { await container.cancelReconnect() }
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text(
+                                "Reconnecting (attempt \(attempt)/\(ReconnectCoordinator.maxAttempts)) in \(Int(ceil(delay)))s..."
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        }
+                        HStack(spacing: 12) {
+                            Button("Retry Now") {
+                                Task { await container.retryReconnect() }
+                            }
+                            .font(.caption.bold())
+                            .accessibilityIdentifier("reconnect-retry-button")
+                            .accessibilityLabel("Retry connection immediately")
+
+                            Button("Cancel") {
+                                Task { await container.cancelReconnect() }
+                            }
+                            .font(.caption.bold())
+                            .foregroundStyle(.secondary)
+                            .accessibilityIdentifier("reconnect-cancel-button")
+                            .accessibilityLabel("Cancel reconnection")
+                        }
                     }
-                    .font(.caption.bold())
-                    .accessibilityIdentifier("reconnect-cancel-button")
-                    .accessibilityLabel("Cancel reconnection")
                 }
-                VStack(alignment: .leading, spacing: 6) {
+                .padding(.horizontal)
+                .padding(.vertical, 6)
+                .background(Color.yellow.opacity(0.15))
+                Divider()
+            case .connecting(let attempt):
+                ViewThatFits(in: .horizontal) {
                     HStack(spacing: 8) {
                         ProgressView()
                             .controlSize(.small)
-                        Text("Reconnecting (attempt \(attempt)/\(ReconnectCoordinator.maxAttempts))...")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Button("Cancel") {
-                        Task { await container.cancelReconnect() }
-                    }
-                    .font(.caption.bold())
-                    .accessibilityIdentifier("reconnect-cancel-button")
-                    .accessibilityLabel("Cancel reconnection")
-                }
-            }
-            .padding(.horizontal)
-            .padding(.vertical, 6)
-            .background(Color.blue.opacity(0.15))
-            Divider()
-        case .exhausted(let attempts):
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                    Text("Reconnection failed after \(attempts) attempts.")
+                        Text(
+                            "Reconnecting (attempt \(attempt)/\(ReconnectCoordinator.maxAttempts))..."
+                        )
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Retry") {
-                        Task { await container.retryReconnect() }
+                        Spacer()
+                        Button("Cancel") {
+                            Task { await container.cancelReconnect() }
+                        }
+                        .font(.caption.bold())
+                        .accessibilityIdentifier("reconnect-cancel-button")
+                        .accessibilityLabel("Cancel reconnection")
                     }
-                    .font(.caption.bold())
-                    .accessibilityIdentifier("reconnect-retry-button")
-                    .accessibilityLabel("Retry connection")
-
-                    Button("Cancel") {
-                        Task { await container.cancelReconnect() }
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text(
+                                "Reconnecting (attempt \(attempt)/\(ReconnectCoordinator.maxAttempts))..."
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        }
+                        Button("Cancel") {
+                            Task { await container.cancelReconnect() }
+                        }
+                        .font(.caption.bold())
+                        .accessibilityIdentifier("reconnect-cancel-button")
+                        .accessibilityLabel("Cancel reconnection")
                     }
-                    .font(.caption.bold())
-                    .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("reconnect-cancel-button")
-                    .accessibilityLabel("Dismiss reconnection")
                 }
-                VStack(alignment: .leading, spacing: 6) {
+                .padding(.horizontal)
+                .padding(.vertical, 6)
+                .background(Color.blue.opacity(0.15))
+                Divider()
+            case .exhausted(let attempts):
+                ViewThatFits(in: .horizontal) {
                     HStack(spacing: 8) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .foregroundStyle(.orange)
                         Text("Reconnection failed after \(attempts) attempts.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                    }
-                    HStack(spacing: 12) {
+                        Spacer()
                         Button("Retry") {
                             Task { await container.retryReconnect() }
                         }
@@ -2045,37 +2199,41 @@ struct SessionView: View {
                         .accessibilityIdentifier("reconnect-cancel-button")
                         .accessibilityLabel("Dismiss reconnection")
                     }
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .foregroundStyle(.orange)
+                            Text("Reconnection failed after \(attempts) attempts.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        HStack(spacing: 12) {
+                            Button("Retry") {
+                                Task { await container.retryReconnect() }
+                            }
+                            .font(.caption.bold())
+                            .accessibilityIdentifier("reconnect-retry-button")
+                            .accessibilityLabel("Retry connection")
+
+                            Button("Cancel") {
+                                Task { await container.cancelReconnect() }
+                            }
+                            .font(.caption.bold())
+                            .foregroundStyle(.secondary)
+                            .accessibilityIdentifier("reconnect-cancel-button")
+                            .accessibilityLabel("Dismiss reconnection")
+                        }
+                    }
                 }
-            }
-            .padding(.horizontal)
-            .padding(.vertical, 6)
-            .background(Color.orange.opacity(0.15))
-            Divider()
-        case .failed(let reason):
-            HStack(spacing: 8) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.red)
-                Text(reason)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button("Retry") {
-                    Task { await container.retryReconnect() }
-                }
-                .font(.caption.bold())
-                .accessibilityIdentifier("reconnect-retry-button")
-                .accessibilityLabel("Retry connection")
-            }
-            .padding(.horizontal)
-            .padding(.vertical, 6)
-            .background(Color.red.opacity(0.15))
-            .accessibilityElement(children: .contain)
-            .accessibilityIdentifier("reconnect-failure-banner")
-            Divider()
-        case .cancelled:
-            ViewThatFits(in: .horizontal) {
+                .padding(.horizontal)
+                .padding(.vertical, 6)
+                .background(Color.orange.opacity(0.15))
+                Divider()
+            case .failed(let reason):
                 HStack(spacing: 8) {
-                    Text("Reconnection cancelled.")
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                    Text(reason)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -2086,22 +2244,42 @@ struct SessionView: View {
                     .accessibilityIdentifier("reconnect-retry-button")
                     .accessibilityLabel("Retry connection")
                 }
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Reconnection cancelled.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Button("Retry") {
-                        Task { await container.retryReconnect() }
+                .padding(.horizontal)
+                .padding(.vertical, 6)
+                .background(Color.red.opacity(0.15))
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("reconnect-failure-banner")
+                Divider()
+            case .cancelled:
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        Text("Reconnection cancelled.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Retry") {
+                            Task { await container.retryReconnect() }
+                        }
+                        .font(.caption.bold())
+                        .accessibilityIdentifier("reconnect-retry-button")
+                        .accessibilityLabel("Retry connection")
                     }
-                    .font(.caption.bold())
-                    .accessibilityIdentifier("reconnect-retry-button")
-                    .accessibilityLabel("Retry connection")
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Reconnection cancelled.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Button("Retry") {
+                            Task { await container.retryReconnect() }
+                        }
+                        .font(.caption.bold())
+                        .accessibilityIdentifier("reconnect-retry-button")
+                        .accessibilityLabel("Retry connection")
+                    }
                 }
-            }
-            .padding(.horizontal)
-            .padding(.vertical, 6)
-            .background(Color.gray.opacity(0.15))
-            Divider()
+                .padding(.horizontal)
+                .padding(.vertical, 6)
+                .background(Color.gray.opacity(0.15))
+                Divider()
             default:
                 EmptyView()
             }
@@ -2203,6 +2381,8 @@ struct SessionView: View {
                 Image(systemName: "xmark.circle.fill")
                     .font(.body)
                     .foregroundStyle(.secondary)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Close secondary pane")
@@ -2216,6 +2396,7 @@ struct SessionView: View {
     @ViewBuilder
     private var terminalSurfaceArea: some View {
         ShhTerminalView(controller: container.terminalController)
+            .id(container.selectedSessionID)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color.black)
             .accessibilityElement(children: .contain)
@@ -2245,7 +2426,8 @@ struct SessionView: View {
                 .background(Color(.secondarySystemBackground))
             }
             .buttonStyle(.plain)
-            .accessibilityLabel(isCommandDrawerExpanded ? "Collapse command drawer" : "Expand command drawer")
+            .accessibilityLabel(
+                isCommandDrawerExpanded ? "Collapse command drawer" : "Expand command drawer")
 
             if isCommandDrawerExpanded {
                 VStack(spacing: 8) {
@@ -2260,7 +2442,9 @@ struct SessionView: View {
                             command = ""
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || container.activeSession?.state != .connected)
+                        .disabled(
+                            command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                || container.activeSession?.state != .connected)
 
                         Button("Speak", systemImage: "mic") {
                             container.resetVoiceState()
@@ -2270,10 +2454,12 @@ struct SessionView: View {
                         .accessibilityLabel("Push to talk")
                         .accessibilityIdentifier("command-drawer-voice-button")
                     }
-                    Text("Composed commands pass through CommandPolicy. Blocked commands are rejected.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Text(
+                        "Composed commands pass through CommandPolicy. Blocked commands are rejected."
+                    )
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .padding(.horizontal)
                 .padding(.bottom, 8)
@@ -2589,7 +2775,8 @@ struct TerminalAccessoryBar: View {
                 }
 
                 // Sticky Ctrl Toggle
-                AccessoryToggleKeyButton(title: "Ctrl", isActive: inputCoordinator.isControlActive) {
+                AccessoryToggleKeyButton(title: "Ctrl", isActive: inputCoordinator.isControlActive)
+                {
                     inputCoordinator.toggleControl()
                 }
 
@@ -2666,7 +2853,9 @@ struct TerminalAccessoryBar: View {
                         .font(.system(.subheadline, design: .monospaced).bold())
                         .padding(.horizontal, 10)
                         .frame(minHeight: 36)
-                        .background(Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: 6))
+                        .background(
+                            Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: 6)
+                        )
                         .contentShape(Rectangle())
                 }
 
@@ -2686,7 +2875,9 @@ struct TerminalAccessoryBar: View {
                         .font(.system(.subheadline, design: .monospaced))
                         .padding(.horizontal, 8)
                         .frame(minHeight: 36)
-                        .background(Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: 6))
+                        .background(
+                            Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: 6)
+                        )
                         .contentShape(Rectangle())
                 }
 
@@ -2727,7 +2918,10 @@ struct AccessoryKeyButton: View {
                 .font(.system(.subheadline, design: .monospaced).weight(.medium))
                 .padding(.horizontal, 10)
                 .frame(minHeight: 36)
-                .background(role == .destructive ? Color.red.opacity(0.15) : Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: 6))
+                .background(
+                    role == .destructive ? Color.red.opacity(0.15) : Color(.secondarySystemFill),
+                    in: RoundedRectangle(cornerRadius: 6)
+                )
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -2746,7 +2940,10 @@ struct AccessoryToggleKeyButton: View {
                 .padding(.horizontal, 10)
                 .frame(minHeight: 36)
                 .foregroundStyle(isActive ? Color.white : Color.primary)
-                .background(isActive ? Color.accentColor : Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: 6))
+                .background(
+                    isActive ? Color.accentColor : Color(.secondarySystemFill),
+                    in: RoundedRectangle(cornerRadius: 6)
+                )
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -2779,7 +2976,9 @@ struct ApprovalSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("Exact command") { Text(command).font(.system(.body, design: .monospaced)).textSelection(.enabled) }
+                Section("Exact command") {
+                    Text(command).font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                }
                 Toggle("I approve sending this command", isOn: $approved)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -2792,13 +2991,16 @@ struct ApprovalSheet: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Send") {
                         Task {
-                            if await container.sendValidatedCommand(command + "\n", approved: true) {
+                            if await container.sendValidatedCommand(command + "\n", approved: true)
+                            {
                                 onApproved?()
                                 dismiss()
                             }
                         }
                     }
-                    .disabled(!approved || policy.classify(command) == .blocked || container.activeSession?.state != .connected)
+                    .disabled(
+                        !approved || policy.classify(command) == .blocked
+                            || container.activeSession?.state != .connected)
                 }
             }
         }
@@ -2845,7 +3047,9 @@ struct MultiplexerPicker: View {
                         .accessibilityLabel("Close multiplexer sheet")
                         .accessibilityIdentifier("multiplexer-done-button")
                 }
-                if (selected == .tmux || selected == .herdr) && container.activeSession?.state == .connected {
+                if (selected == .tmux || selected == .herdr)
+                    && container.activeSession?.state == .connected
+                {
                     ToolbarItem(placement: .confirmationAction) {
                         Button(action: {
                             Task {
@@ -2856,16 +3060,24 @@ struct MultiplexerPicker: View {
                                 }
                             }
                         }) {
-                            if (selected == .tmux && container.isProbingTmux) || (selected == .herdr && container.isProbingHerdr) {
+                            if (selected == .tmux && container.isProbingTmux)
+                                || (selected == .herdr && container.isProbingHerdr)
+                            {
                                 ProgressView()
                                     .controlSize(.small)
                             } else {
                                 Image(systemName: "arrow.clockwise")
                             }
                         }
-                        .disabled((selected == .tmux && container.isProbingTmux) || (selected == .herdr && container.isProbingHerdr))
-                        .accessibilityLabel(selected == .tmux ? "Refresh tmux sessions" : "Refresh Herdr workspaces")
-                        .accessibilityIdentifier(selected == .tmux ? "refresh-tmux-button" : "refresh-herdr-button")
+                        .disabled(
+                            (selected == .tmux && container.isProbingTmux)
+                                || (selected == .herdr && container.isProbingHerdr)
+                        )
+                        .accessibilityLabel(
+                            selected == .tmux ? "Refresh tmux sessions" : "Refresh Herdr workspaces"
+                        )
+                        .accessibilityIdentifier(
+                            selected == .tmux ? "refresh-tmux-button" : "refresh-herdr-button")
                     }
                 }
             }
@@ -2922,9 +3134,12 @@ struct MultiplexerPicker: View {
                         case .available(let version):
                             Text(version)
                                 .font(.body.weight(.medium))
-                            Text(container.isTmuxServerRunning ? "Server running" : "No server running")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                            Text(
+                                container.isTmuxServerRunning
+                                    ? "Server running" : "No server running"
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                         case .unavailable(let reason):
                             Text("Unavailable")
                                 .font(.body.weight(.medium))
@@ -2975,10 +3190,14 @@ struct MultiplexerPicker: View {
         if container.tmuxAvailability.isAvailable {
             Section("Sessions") {
                 if container.tmuxSessions.isEmpty {
-                    Text(container.isTmuxServerRunning ? "No active tmux sessions found. Create a session below to start." : "No tmux server running. Create a session below to start.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .accessibilityIdentifier("tmux-empty-sessions-label")
+                    Text(
+                        container.isTmuxServerRunning
+                            ? "No active tmux sessions found. Create a session below to start."
+                            : "No tmux server running. Create a session below to start."
+                    )
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("tmux-empty-sessions-label")
                 } else {
                     ForEach(container.tmuxSessions) { session in
                         HStack {
@@ -3001,9 +3220,12 @@ struct MultiplexerPicker: View {
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                         .accessibilityHidden(true)
-                                    Text(session.isAttached ? "Attached (\(session.attachedClients))" : "Detached")
-                                        .font(.caption)
-                                        .foregroundStyle(session.isAttached ? .orange : .secondary)
+                                    Text(
+                                        session.isAttached
+                                            ? "Attached (\(session.attachedClients))" : "Detached"
+                                    )
+                                    .font(.caption)
+                                    .foregroundStyle(session.isAttached ? .orange : .secondary)
                                     Text("•")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
@@ -3018,16 +3240,20 @@ struct MultiplexerPicker: View {
                                 Label("Attached", systemImage: "checkmark")
                                     .font(.caption.bold())
                                     .foregroundStyle(.green)
-                                    .accessibilityLabel("Session \(session.name) is currently attached")
+                                    .accessibilityLabel(
+                                        "Session \(session.name) is currently attached")
                             } else {
                                 Button(session.isAttached ? "Takeover" : "Attach") {
                                     Task {
-                                        let success = await container.attachTmuxSession(id: session.sessionID)
+                                        let success = await container.attachTmuxSession(
+                                            id: session.sessionID)
                                         if success { dismiss() }
                                     }
                                 }
                                 .buttonStyle(.bordered)
-                                .accessibilityLabel("\(session.isAttached ? "Take over" : "Attach to") session \(session.name), ID \(session.sessionID)")
+                                .accessibilityLabel(
+                                    "\(session.isAttached ? "Take over" : "Attach to") session \(session.name), ID \(session.sessionID)"
+                                )
                                 .accessibilityIdentifier("attach-session-\(session.sessionID)")
                             }
                         }
@@ -3090,15 +3316,22 @@ struct MultiplexerPicker: View {
     private var deferredMultiplexerContent: some View {
         Section {
             VStack(alignment: .leading, spacing: 8) {
-                Label("\(selected.rawValue.capitalized) is not enabled", systemImage: "clock.arrow.circlepath")
-                    .font(.headline)
-                    .foregroundStyle(.secondary)
-                Text("Multiplexer adapter \(selected.rawValue.capitalized) is visibly unavailable and deferred in this build. Tmux and Herdr are the supported remote multiplexers.")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                Text("Zellij, Byobu, and Screen remain deferred pending terminal multiplexing contracts.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Label(
+                    "\(selected.rawValue.capitalized) is not enabled",
+                    systemImage: "clock.arrow.circlepath"
+                )
+                .font(.headline)
+                .foregroundStyle(.secondary)
+                Text(
+                    "Multiplexer adapter \(selected.rawValue.capitalized) is visibly unavailable and deferred in this build. Tmux and Herdr are the supported remote multiplexers."
+                )
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                Text(
+                    "Zellij, Byobu, and Screen remain deferred pending terminal multiplexing contracts."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
             .padding(.vertical, 4)
             .accessibilityIdentifier("deferred-multiplexer-notice")
@@ -3108,7 +3341,8 @@ struct MultiplexerPicker: View {
     private var tmuxStatusAccessibilityLabel: String {
         switch container.tmuxAvailability {
         case .available(let version):
-            return "Tmux \(version), \(container.isTmuxServerRunning ? "server running" : "no server running")"
+            return
+                "Tmux \(version), \(container.isTmuxServerRunning ? "server running" : "no server running")"
         case .unavailable(let reason):
             return "Tmux unavailable: \(reason)"
         }
@@ -3358,7 +3592,9 @@ struct HerdrAgentCardView: View {
                 .lineLimit(1)
         }
         .buttonStyle(.bordered)
-        .accessibilityLabel("Read recent output for pane \(pane.label.isEmpty ? pane.id : pane.label)")
+        .accessibilityLabel(
+            "Read recent output for pane \(pane.label.isEmpty ? pane.id : pane.label)"
+        )
         .accessibilityHint("Opens sheet displaying unwrapped output")
         .accessibilityIdentifier("pane-read-output-\(pane.id)")
 
@@ -3394,6 +3630,17 @@ struct HerdrOutputSheet: View {
     @EnvironmentObject private var container: AppContainer
     @Environment(\.dismiss) private var dismiss
     let pane: HerdrPane
+    let context: HerdrOperationContext?
+    init(pane: HerdrPane) {
+        self.pane = pane
+        self.context = nil
+    }
+
+    init(target: HerdrPaneTarget) {
+        self.pane = target.pane
+        self.context = target.context
+    }
+
     @State private var output: String = ""
     @State private var isLoading: Bool = true
     @State private var errorMessage: String? = nil
@@ -3495,7 +3742,8 @@ struct HerdrOutputSheet: View {
         isLoading = true
         errorMessage = nil
         do {
-            output = try await container.readHerdrPaneOutput(paneID: pane.id)
+            output = try await container.readHerdrPaneOutput(
+                paneID: pane.id, context: context)
             isLoading = false
         } catch {
             errorMessage = error.localizedDescription
@@ -3508,6 +3756,17 @@ struct HerdrSendCommandSheet: View {
     @EnvironmentObject private var container: AppContainer
     @Environment(\.dismiss) private var dismiss
     let pane: HerdrPane
+    let context: HerdrOperationContext?
+    init(pane: HerdrPane) {
+        self.pane = pane
+        self.context = nil
+    }
+
+    init(target: HerdrPaneTarget) {
+        self.pane = target.pane
+        self.context = target.context
+    }
+
     @State private var command: String = ""
     @State private var isExecuting: Bool = false
     @State private var executionError: String? = nil
@@ -3515,7 +3774,11 @@ struct HerdrSendCommandSheet: View {
     private var commandRisk: CommandRisk {
         let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .safe }
-        let rendered = HerdrCommand.paneRun(pane: pane.id, command: trimmed).renderedCommand
+        let targetContext = context.map {
+            HerdrTargetContext(sshSessionID: $0.sessionID, herdrSessionName: $0.herdrSessionName)
+        }
+        let rendered = HerdrCommand.paneRun(pane: pane.id, command: trimmed)
+            .renderedCommand(for: targetContext)
         return CommandPolicy().classify(rendered)
     }
 
@@ -3568,9 +3831,11 @@ struct HerdrSendCommandSheet: View {
                             HStack(alignment: .top, spacing: 6) {
                                 Image(systemName: "exclamationmark.shield.fill")
                                     .foregroundStyle(.orange)
-                                Text("Review required: Command executes remotely in agent pane. Tap Run to approve.")
-                                    .font(.caption)
-                                    .foregroundStyle(.orange)
+                                Text(
+                                    "Review required: Command executes remotely in agent pane. Tap Run to approve."
+                                )
+                                .font(.caption)
+                                .foregroundStyle(.orange)
                             }
                             .accessibilityIdentifier("herdr-command-review-notice")
                         case .safe:
@@ -3614,14 +3879,21 @@ struct HerdrSendCommandSheet: View {
                             Text("Run")
                         }
                     }
-                    .disabled(command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || commandRisk == .blocked || isExecuting)
-                    .accessibilityLabel(isExecuting ? "Executing command" : "Execute command in pane")
+                    .disabled(
+                        command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            || commandRisk == .blocked || isExecuting
+                    )
+                    .accessibilityLabel(
+                        isExecuting ? "Executing command" : "Execute command in pane"
+                    )
                     .accessibilityIdentifier("herdr-command-run-button")
                 }
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
                     Button {
-                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                        UIApplication.shared.sendAction(
+                            #selector(UIResponder.resignFirstResponder), to: nil, from: nil,
+                            for: nil)
                     } label: {
                         Label("Dismiss Keyboard", systemImage: "keyboard.chevron.compact.down")
                     }
@@ -3639,7 +3911,8 @@ struct HerdrSendCommandSheet: View {
         guard !trimmed.isEmpty else { return }
         isExecuting = true
         executionError = nil
-        let result = await container.runHerdrPaneCommand(paneID: pane.id, command: trimmed, approved: true)
+        let result = await container.runHerdrPaneCommand(
+            paneID: pane.id, command: trimmed, approved: true, context: context)
         isExecuting = false
         if result.success {
             dismiss()
@@ -3652,6 +3925,12 @@ struct HerdrSendCommandSheet: View {
 struct HerdrCreateWorkspaceSheet: View {
     @EnvironmentObject private var container: AppContainer
     @Environment(\.dismiss) private var dismiss
+    let context: HerdrOperationContext?
+
+    init(context: HerdrOperationContext? = nil) {
+        self.context = context
+    }
+
     @State private var label: String = ""
     @State private var cwd: String = "."
     @State private var isCreating: Bool = false
@@ -3715,14 +3994,18 @@ struct HerdrCreateWorkspaceSheet: View {
                             Text("Create")
                         }
                     }
-                    .disabled(label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isCreating)
+                    .disabled(
+                        label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isCreating
+                    )
                     .accessibilityLabel(isCreating ? "Creating workspace" : "Create workspace")
                     .accessibilityIdentifier("herdr-create-workspace-confirm-button")
                 }
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
                     Button {
-                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                        UIApplication.shared.sendAction(
+                            #selector(UIResponder.resignFirstResponder), to: nil, from: nil,
+                            for: nil)
                     } label: {
                         Label("Dismiss Keyboard", systemImage: "keyboard.chevron.compact.down")
                     }
@@ -3738,7 +4021,8 @@ struct HerdrCreateWorkspaceSheet: View {
     private func createWorkspace() async {
         isCreating = true
         errorMessage = nil
-        let result = await container.createHerdrWorkspace(label: label, cwd: cwd)
+        let result = await container.createHerdrWorkspace(
+            label: label, cwd: cwd, context: context)
         isCreating = false
         if result.success {
             dismiss()
@@ -3753,9 +4037,10 @@ struct HerdrAgentCardsView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     var isStandalone: Bool = false
 
-    @State private var selectedOutputPane: HerdrPane?
-    @State private var selectedCommandPane: HerdrPane?
+    @State private var selectedOutputPane: HerdrPaneTarget?
+    @State private var selectedCommandPane: HerdrPaneTarget?
     @State private var showCreateWorkspace: Bool = false
+    @State private var createWorkspaceContext: HerdrOperationContext?
 
     var body: some View {
         if isStandalone {
@@ -3766,47 +4051,67 @@ struct HerdrAgentCardsView: View {
                 .navigationTitle("Herdr Agents")
                 .navigationBarTitleDisplayMode(.inline)
             }
-            .sheet(item: $selectedOutputPane) { pane in
-                HerdrOutputSheet(pane: pane)
+            .sheet(item: $selectedOutputPane) { target in
+                HerdrOutputSheet(target: target)
                     .environmentObject(container)
             }
-            .sheet(item: $selectedCommandPane) { pane in
-                HerdrSendCommandSheet(pane: pane)
+            .sheet(item: $selectedCommandPane) { target in
+                HerdrSendCommandSheet(target: target)
                     .environmentObject(container)
             }
             .sheet(isPresented: $showCreateWorkspace) {
-                HerdrCreateWorkspaceSheet()
+                HerdrCreateWorkspaceSheet(context: createWorkspaceContext)
                     .environmentObject(container)
             }
             .onAppear {
                 if container.activeSession?.state == .connected {
+                    Task {
+                        _ = await container.listHerdrSessions()
+                        await container.refreshHerdrState()
+                    }
                     container.startHerdrPolling()
                 }
             }
             .onDisappear {
                 container.stopHerdrPolling()
             }
+            .onChange(of: container.activeHerdrContextKey) { _, _ in
+                selectedOutputPane = nil
+                selectedCommandPane = nil
+                showCreateWorkspace = false
+                createWorkspaceContext = nil
+            }
         } else {
             cardsContent
-                .sheet(item: $selectedOutputPane) { pane in
-                    HerdrOutputSheet(pane: pane)
+                .sheet(item: $selectedOutputPane) { target in
+                    HerdrOutputSheet(target: target)
                         .environmentObject(container)
                 }
-                .sheet(item: $selectedCommandPane) { pane in
-                    HerdrSendCommandSheet(pane: pane)
+                .sheet(item: $selectedCommandPane) { target in
+                    HerdrSendCommandSheet(target: target)
                         .environmentObject(container)
                 }
                 .sheet(isPresented: $showCreateWorkspace) {
-                    HerdrCreateWorkspaceSheet()
+                    HerdrCreateWorkspaceSheet(context: createWorkspaceContext)
                         .environmentObject(container)
                 }
                 .onAppear {
                     if container.activeSession?.state == .connected {
+                        Task {
+                            _ = await container.listHerdrSessions()
+                            await container.refreshHerdrState()
+                        }
                         container.startHerdrPolling()
                     }
                 }
                 .onDisappear {
                     container.stopHerdrPolling()
+                }
+                .onChange(of: container.activeHerdrContextKey) { _, _ in
+                    selectedOutputPane = nil
+                    selectedCommandPane = nil
+                    showCreateWorkspace = false
+                    createWorkspaceContext = nil
                 }
         }
     }
@@ -3828,6 +4133,30 @@ struct HerdrAgentCardsView: View {
                     .font(.caption.bold())
                 }
             }
+        }
+
+        // Named persistent Herdr contexts are distinct from Shh SSH sessions.
+        Section("Herdr Session") {
+            Menu {
+                Button("Default") {
+                    Task { _ = await container.selectHerdrSession(name: nil) }
+                }
+                ForEach(container.herdrSessions.filter { !$0.isDefault }) { session in
+                    Button(session.name) {
+                        Task { _ = await container.selectHerdrSession(name: session.name) }
+                    }
+                }
+                Divider()
+                Button("Refresh Sessions") {
+                    Task { _ = await container.listHerdrSessions() }
+                }
+            } label: {
+                Label(
+                    container.activeHerdrSessionName.map { "Session: \($0)" } ?? "Default session",
+                    systemImage: "rectangle.stack"
+                )
+            }
+            .accessibilityIdentifier("herdr-session-selector")
         }
 
         // Live Status & Version
@@ -3882,11 +4211,17 @@ struct HerdrAgentCardsView: View {
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
-                        .background(container.isPollingHerdr ? Color.accentColor.opacity(0.15) : Color(uiColor: .tertiarySystemFill))
+                        .background(
+                            container.isPollingHerdr
+                                ? Color.accentColor.opacity(0.15)
+                                : Color(uiColor: .tertiarySystemFill)
+                        )
                         .cornerRadius(6)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(container.isPollingHerdr ? "Stop live polling" : "Start live polling")
+                    .accessibilityLabel(
+                        container.isPollingHerdr ? "Stop live polling" : "Start live polling"
+                    )
                     .accessibilityIdentifier("herdr-polling-toggle-button")
                 }
             }
@@ -3910,7 +4245,10 @@ struct HerdrAgentCardsView: View {
                     Text("Workspaces")
                         .font(.headline)
                     Spacer()
-                    Button(action: { showCreateWorkspace = true }) {
+                    Button(action: {
+                        createWorkspaceContext = container.selectedHerdrOperationContext
+                        showCreateWorkspace = true
+                    }) {
                         Label("New Workspace", systemImage: "plus")
                             .font(.caption.bold())
                     }
@@ -3927,6 +4265,7 @@ struct HerdrAgentCardsView: View {
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                         Button("Create Workspace") {
+                            createWorkspaceContext = container.selectedHerdrOperationContext
                             showCreateWorkspace = true
                         }
                         .buttonStyle(.borderedProminent)
@@ -3951,21 +4290,30 @@ struct HerdrAgentCardsView: View {
                                     }
                                 }
                                 Spacer()
-                                Button(container.activeHerdrWorkspaceID == workspace.id ? "Selected" : "Select") {
-                                    Task { _ = await container.selectHerdrWorkspace(id: workspace.id) }
+                                Button(
+                                    container.activeHerdrWorkspaceID == workspace.id
+                                        ? "Selected" : "Select"
+                                ) {
+                                    Task {
+                                        _ = await container.selectHerdrWorkspace(id: workspace.id)
+                                    }
                                 }
                                 .buttonStyle(.bordered)
                                 .disabled(container.activeHerdrWorkspaceID == workspace.id)
                                 .accessibilityIdentifier("select-herdr-workspace-\(workspace.id)")
-                                Text("\(workspace.panes.count) \(workspace.panes.count == 1 ? "agent" : "agents")")
-                                    .font(.caption2.bold())
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Color(uiColor: .tertiarySystemFill))
-                                    .cornerRadius(4)
+                                Text(
+                                    "\(workspace.panes.count) \(workspace.panes.count == 1 ? "agent" : "agents")"
+                                )
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color(uiColor: .tertiarySystemFill))
+                                .cornerRadius(4)
                             }
                             .accessibilityElement(children: .combine)
-                            .accessibilityLabel("Workspace \(workspace.label.isEmpty ? workspace.id : workspace.label), \(workspace.panes.count) agents, directory: \(workspace.cwd)")
+                            .accessibilityLabel(
+                                "Workspace \(workspace.label.isEmpty ? workspace.id : workspace.label), \(workspace.panes.count) agents, directory: \(workspace.cwd)"
+                            )
                             .accessibilityIdentifier("workspace-header-\(workspace.id)")
 
                             // Panes Layout
@@ -3975,16 +4323,32 @@ struct HerdrAgentCardsView: View {
                                     .foregroundStyle(.secondary)
                             } else if horizontalSizeClass == .regular {
                                 LazyVGrid(
-                                    columns: [GridItem(.adaptive(minimum: 300, maximum: 500), spacing: 12)],
+                                    columns: [
+                                        GridItem(.adaptive(minimum: 300, maximum: 500), spacing: 12)
+                                    ],
                                     spacing: 12
                                 ) {
                                     ForEach(workspace.panes) { pane in
                                         HerdrAgentCardView(
                                             pane: pane,
-                                            onReadOutput: { selectedOutputPane = pane },
-                                            onSendCommand: { selectedCommandPane = pane },
+                                            onReadOutput: {
+                                                selectedOutputPane = container.herdrPaneTarget(
+                                                    for: pane)
+                                            },
+                                            onSendCommand: {
+                                                selectedCommandPane = container.herdrPaneTarget(
+                                                    for: pane)
+                                            },
                                             onSplitPane: {
-                                                Task { await container.splitHerdrPane(paneID: pane.id) }
+                                                guard
+                                                    let target = container.herdrPaneTarget(
+                                                        for: pane)
+                                                else { return }
+                                                Task {
+                                                    await container.splitHerdrPane(
+                                                        paneID: target.pane.id,
+                                                        context: target.context)
+                                                }
                                             }
                                         )
                                     }
@@ -3994,10 +4358,24 @@ struct HerdrAgentCardsView: View {
                                     ForEach(workspace.panes) { pane in
                                         HerdrAgentCardView(
                                             pane: pane,
-                                            onReadOutput: { selectedOutputPane = pane },
-                                            onSendCommand: { selectedCommandPane = pane },
+                                            onReadOutput: {
+                                                selectedOutputPane = container.herdrPaneTarget(
+                                                    for: pane)
+                                            },
+                                            onSendCommand: {
+                                                selectedCommandPane = container.herdrPaneTarget(
+                                                    for: pane)
+                                            },
                                             onSplitPane: {
-                                                Task { await container.splitHerdrPane(paneID: pane.id) }
+                                                guard
+                                                    let target = container.herdrPaneTarget(
+                                                        for: pane)
+                                                else { return }
+                                                Task {
+                                                    await container.splitHerdrPane(
+                                                        paneID: target.pane.id,
+                                                        context: target.context)
+                                                }
                                             }
                                         )
                                     }
@@ -4089,7 +4467,9 @@ struct TerminalThemePickerView: View {
     @EnvironmentObject private var container: AppContainer
 
     private func color(_ value: TerminalColor) -> Color {
-        Color(red: Double(value.red) / 255, green: Double(value.green) / 255, blue: Double(value.blue) / 255)
+        Color(
+            red: Double(value.red) / 255, green: Double(value.green) / 255,
+            blue: Double(value.blue) / 255)
     }
 
     private var accentColorIndex: Int { 4 }
@@ -4099,7 +4479,9 @@ struct TerminalThemePickerView: View {
         let fg = color(palette.foreground)
         let bg = color(palette.background)
         let cursor = color(palette.cursor)
-        let accent = color(palette.ansi.count > accentColorIndex ? palette.ansi[accentColorIndex] : palette.selection)
+        let accent = color(
+            palette.ansi.count > accentColorIndex
+                ? palette.ansi[accentColorIndex] : palette.selection)
 
         return HStack(spacing: 4) {
             Circle().fill(fg).frame(width: 10, height: 10)
@@ -4149,7 +4531,9 @@ struct TerminalThemePreview: View {
     let theme: TerminalThemePreset
 
     private func color(_ value: TerminalColor) -> Color {
-        Color(red: Double(value.red) / 255, green: Double(value.green) / 255, blue: Double(value.blue) / 255)
+        Color(
+            red: Double(value.red) / 255, green: Double(value.green) / 255,
+            blue: Double(value.blue) / 255)
     }
 
     var body: some View {
@@ -4356,7 +4740,9 @@ struct SettingsView: View {
             }
             Section("Security") {
                 Toggle("Require biometric presence (hook)", isOn: .constant(false))
-                Label("Keychain accessibility: when unlocked, this device only", systemImage: "key.fill")
+                Label(
+                    "Keychain accessibility: when unlocked, this device only",
+                    systemImage: "key.fill")
             }
             Section("Capabilities") {
                 Text(
@@ -4368,13 +4754,17 @@ struct SettingsView: View {
                     .font(.caption)
             }
             Section("Live Activities") {
-                Text("Live Activities display connection status on the Lock Screen and Dynamic Island. They do not extend background socket execution and never expose commands or credentials.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Text(
+                    "Live Activities display connection status on the Lock Screen and Dynamic Island. They do not extend background socket execution and never expose commands or credentials."
+                )
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
             Section("Privacy") {
-                Text("Zero transcript analytics. All speech processing is 100% on-device. Audio files are deleted immediately after transcription.")
-                    .font(.caption)
+                Text(
+                    "Zero transcript analytics. All speech processing is 100% on-device. Audio files are deleted immediately after transcription."
+                )
+                .font(.caption)
             }
         }
         .navigationTitle("Settings")
@@ -4458,8 +4848,15 @@ struct ServerTelemetryCard: View {
                         Capsule()
                             .fill(Color.secondary.opacity(0.2))
                         Capsule()
-                            .fill(cpuPercentage > 85 ? Color.red : (cpuPercentage > 60 ? Color.orange : Color.accentColor))
-                            .frame(width: max(0, min(geo.size.width, geo.size.width * (cpuPercentage / 100.0))))
+                            .fill(
+                                cpuPercentage > 85
+                                    ? Color.red
+                                    : (cpuPercentage > 60 ? Color.orange : Color.accentColor)
+                            )
+                            .frame(
+                                width: max(
+                                    0, min(geo.size.width, geo.size.width * (cpuPercentage / 100.0))
+                                ))
                     }
                 }
                 .frame(height: 6)
@@ -4478,8 +4875,17 @@ struct ServerTelemetryCard: View {
                         Capsule()
                             .fill(Color.secondary.opacity(0.2))
                         Capsule()
-                            .fill(memoryBarPercentage > 90 ? Color.red : (memoryBarPercentage > 75 ? Color.orange : Color.accentColor))
-                            .frame(width: max(0, min(geo.size.width, geo.size.width * (memoryBarPercentage / 100.0))))
+                            .fill(
+                                memoryBarPercentage > 90
+                                    ? Color.red
+                                    : (memoryBarPercentage > 75 ? Color.orange : Color.accentColor)
+                            )
+                            .frame(
+                                width: max(
+                                    0,
+                                    min(
+                                        geo.size.width,
+                                        geo.size.width * (memoryBarPercentage / 100.0))))
                     }
                 }
                 .frame(height: 6)
@@ -4495,7 +4901,9 @@ struct ServerTelemetryCard: View {
                 .stroke(Color.secondary.opacity(0.15), lineWidth: 1)
         )
         .accessibilityElement(children: .combine)
-        .accessibilityLabel("Server Telemetry: \(cpuText), RAM: \(telemetry.formattedMemory), Load: \(loadText), Uptime: \(telemetry.formattedUptime)")
+        .accessibilityLabel(
+            "Server Telemetry: \(cpuText), RAM: \(telemetry.formattedMemory), Load: \(loadText), Uptime: \(telemetry.formattedUptime)"
+        )
         .accessibilityIdentifier("server-telemetry-card")
     }
 }

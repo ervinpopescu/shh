@@ -348,13 +348,13 @@ final class PortForwardingAppTests: XCTestCase {
         // Emit closed event from underlying connection
         mock.emit(.closed)
         let closedDeadline = DispatchTime.now().uptimeNanoseconds + 1_000_000_000
-        while container.activeSession?.state != .disconnected
+        while container.activeSession?.state != .connecting
             && DispatchTime.now().uptimeNanoseconds < closedDeadline {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
 
-        // Session must be disconnected and forwarders stopped/cleared
-        XCTAssertEqual(container.activeSession?.state, .disconnected)
+        // Recovery is underway, but forwarding resources are already torn down.
+        XCTAssertEqual(container.activeSession?.state, .connecting)
         XCTAssertEqual(container.forwardingSessions.count, 0)
         XCTAssertEqual(container.activeForwardersCount, 0)
     }
@@ -727,5 +727,322 @@ final class PortForwardingAppTests: XCTestCase {
         controller.view.bounds = CGRect(x: 0, y: 0, width: 393, height: 852)
         controller.view.layoutIfNeeded()
         XCTAssertEqual(container.activeForwardersCount, 0)
+    }
+
+    func testStopForwardingPreservesStoppedStateWhenStreamYieldsDuringStop() async throws {
+        let manager = StopInterleavingPortForwardingManager()
+        let transport = ControllableTransport()
+        transport.onConnect = { _ in MockSSHConnection() }
+        let container = AppContainer(transport: transport, portForwardingManager: manager)
+
+        let rule1 = try PortForwardingRule(
+            name: "Rule A",
+            type: .local,
+            localHost: "127.0.0.1",
+            localPort: 8081,
+            remoteHost: "localhost",
+            remotePort: 80,
+            enabled: false
+        )
+        let rule2 = try PortForwardingRule(
+            name: "Rule B",
+            type: .dynamic,
+            localHost: "127.0.0.1",
+            localPort: 1081,
+            enabled: false
+        )
+        let host = try Host(
+            name: "Manual Host",
+            hostname: "manual.test",
+            username: "dev",
+            forwardingRules: [rule1, rule2]
+        )
+
+        await container.connect(to: host)
+        XCTAssertEqual(container.activeSession?.state, .connected)
+        await manager.waitForStreamStart()
+
+        _ = try await container.startForwarding(rule: rule1)
+        _ = try await container.startForwarding(rule: rule2)
+        XCTAssertEqual(container.activeForwardersCount, 2)
+
+        await manager.pauseAfterNextStopBroadcast()
+        let stopTask = Task { await container.stopForwarding(ruleID: rule1.id) }
+        await manager.waitForActiveSessionsQueryAfterStop()
+        // Let startForwardingMonitoring finish applying its snapshot on MainActor
+        // before stopForwarding resumes from the manager call.
+        await Task.yield()
+
+        await manager.releasePausedStop()
+        await stopTask.value
+
+        XCTAssertEqual(container.activeForwardersCount, 1)
+        let stoppedRule = container.forwardingSessions.first(where: { $0.ruleID == rule1.id })
+        XCTAssertEqual(stoppedRule?.status, .stopped)
+        XCTAssertEqual(stoppedRule?.activeConnectionsCount, 0)
+        XCTAssertEqual(
+            container.forwardingSessions.first(where: { $0.ruleID == rule2.id })?.status,
+            .active
+        )
+    }
+
+    func testStopForwardingNotOverwrittenByStaleActiveSessionsSnapshot() async throws {
+        let manager = StopInterleavingPortForwardingManager()
+        let transport = ControllableTransport()
+        transport.onConnect = { _ in MockSSHConnection() }
+        let container = AppContainer(transport: transport, portForwardingManager: manager)
+
+        let rule1 = try PortForwardingRule(
+            name: "Rule A",
+            type: .local,
+            localHost: "127.0.0.1",
+            localPort: 8082,
+            remoteHost: "localhost",
+            remotePort: 80,
+            enabled: false
+        )
+        let rule2 = try PortForwardingRule(
+            name: "Rule B",
+            type: .dynamic,
+            localHost: "127.0.0.1",
+            localPort: 1082,
+            enabled: false
+        )
+        let host = try Host(
+            name: "Stale Snapshot Host",
+            hostname: "stale.test",
+            username: "dev",
+            forwardingRules: [rule1, rule2]
+        )
+
+        await container.connect(to: host)
+        XCTAssertEqual(container.activeSession?.state, .connected)
+        await manager.waitForStreamStart()
+
+        _ = try await container.startForwarding(rule: rule1)
+        _ = try await container.startForwarding(rule: rule2)
+        XCTAssertEqual(container.activeForwardersCount, 2)
+
+        await manager.blockNextActiveSessionsSnapshot()
+        await manager.emitSnapshot()
+        await manager.waitForBlockedActiveSessionsSnapshot()
+
+        await container.stopForwarding(ruleID: rule1.id)
+        XCTAssertEqual(
+            container.forwardingSessions.first(where: { $0.ruleID == rule1.id })?.status,
+            .stopped
+        )
+
+        await manager.releaseBlockedActiveSessionsSnapshot()
+        await manager.waitForUnblockedActiveSessionsQuery()
+        await Task.yield()
+
+        XCTAssertEqual(container.activeForwardersCount, 1)
+        XCTAssertEqual(
+            container.forwardingSessions.first(where: { $0.ruleID == rule1.id })?.status,
+            .stopped
+        )
+        XCTAssertEqual(
+            container.forwardingSessions.first(where: { $0.ruleID == rule2.id })?.status,
+            .active
+        )
+    }
+}
+
+private actor StopInterleavingPortForwardingManager: PortForwardingManaging {
+    private var sessions: [UUID: ForwardingSessionState] = [:]
+    private var continuations: [UUID: AsyncStream<[ForwardingSessionState]>.Continuation] = [:]
+    private var streamStarted = false
+    private var streamStartWaiters: [CheckedContinuation<Void, Never>] = []
+
+    private var pauseNextStop = false
+    private var stopBroadcasted = false
+    private var stopReleased = false
+    private var activeQueriesAfterStop = 0
+    private var activeQueryAfterStopWaiters: [CheckedContinuation<Void, Never>] = []
+    private var stopReleaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+    private var blockNextActiveQuery = false
+    private var activeQueryBlocked = false
+    private var activeQueryReleased = false
+    private var blockedActiveQueryWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseActiveQueryWaiters: [CheckedContinuation<Void, Never>] = []
+    private var unblockedActiveQueriesAfterRelease = 0
+    private var unblockedActiveQueryWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func waitForStreamStart() async {
+        if streamStarted { return }
+        await withCheckedContinuation { continuation in
+            streamStartWaiters.append(continuation)
+        }
+    }
+
+    func emitSnapshot() {
+        broadcast()
+    }
+
+    func pauseAfterNextStopBroadcast() {
+        pauseNextStop = true
+        stopBroadcasted = false
+        stopReleased = false
+        activeQueriesAfterStop = 0
+    }
+
+    func waitForActiveSessionsQueryAfterStop() async {
+        if activeQueriesAfterStop > 0 { return }
+        await withCheckedContinuation { continuation in
+            activeQueryAfterStopWaiters.append(continuation)
+        }
+    }
+
+    func releasePausedStop() {
+        stopReleased = true
+        let waiters = stopReleaseWaiters
+        stopReleaseWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume()
+        }
+    }
+
+    func blockNextActiveSessionsSnapshot() {
+        blockNextActiveQuery = true
+        activeQueryBlocked = false
+        activeQueryReleased = false
+        unblockedActiveQueriesAfterRelease = 0
+    }
+
+    func waitForBlockedActiveSessionsSnapshot() async {
+        if activeQueryBlocked { return }
+        await withCheckedContinuation { continuation in
+            blockedActiveQueryWaiters.append(continuation)
+        }
+    }
+
+    func releaseBlockedActiveSessionsSnapshot() {
+        activeQueryReleased = true
+        let waiters = releaseActiveQueryWaiters
+        releaseActiveQueryWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume()
+        }
+    }
+
+    func waitForUnblockedActiveSessionsQuery() async {
+        if unblockedActiveQueriesAfterRelease > 0 { return }
+        await withCheckedContinuation { continuation in
+            unblockedActiveQueryWaiters.append(continuation)
+        }
+    }
+
+    func startForwarding(rule: PortForwardingRule) async throws -> ForwardingSessionState {
+        let state = ForwardingSessionState(
+            ruleID: rule.id,
+            rule: rule,
+            status: .active,
+            boundPort: rule.localPort,
+            activeConnectionsCount: 1,
+            startedAt: Date(),
+            lastActivityAt: Date()
+        )
+        sessions[rule.id] = state
+        broadcast()
+        return state
+    }
+
+    func stopForwarding(ruleID: UUID) async throws {
+        if var state = sessions[ruleID] {
+            state.status = .stopped
+            state.activeConnectionsCount = 0
+            sessions[ruleID] = state
+            broadcast()
+        }
+        if pauseNextStop {
+            pauseNextStop = false
+            stopBroadcasted = true
+            if !stopReleased {
+                await withCheckedContinuation { continuation in
+                    stopReleaseWaiters.append(continuation)
+                }
+            }
+        }
+    }
+
+    func stopAll() async {
+        for (id, var state) in sessions {
+            state.status = .stopped
+            state.activeConnectionsCount = 0
+            sessions[id] = state
+        }
+        broadcast()
+    }
+
+    func activeSessions() async -> [ForwardingSessionState] {
+        let snapshot = Array(sessions.values.filter { $0.status == .active || $0.status == .starting })
+        if stopBroadcasted {
+            activeQueriesAfterStop += 1
+            let waiters = activeQueryAfterStopWaiters
+            activeQueryAfterStopWaiters.removeAll()
+            for waiter in waiters {
+                waiter.resume()
+            }
+        }
+        if blockNextActiveQuery {
+            blockNextActiveQuery = false
+            activeQueryBlocked = true
+            let waiters = blockedActiveQueryWaiters
+            blockedActiveQueryWaiters.removeAll()
+            for waiter in waiters {
+                waiter.resume()
+            }
+            if !activeQueryReleased {
+                await withCheckedContinuation { continuation in
+                    releaseActiveQueryWaiters.append(continuation)
+                }
+            }
+            return snapshot
+        }
+        if activeQueryReleased {
+            unblockedActiveQueriesAfterRelease += 1
+            let waiters = unblockedActiveQueryWaiters
+            unblockedActiveQueryWaiters.removeAll()
+            for waiter in waiters {
+                waiter.resume()
+            }
+        }
+        return snapshot
+    }
+
+    func sessionState(for ruleID: UUID) async -> ForwardingSessionState? {
+        sessions[ruleID]
+    }
+
+    func sessionStatesStream() async -> AsyncStream<[ForwardingSessionState]> {
+        let id = UUID()
+        return AsyncStream { continuation in
+            self.continuations[id] = continuation
+            self.streamStarted = true
+            let waiters = self.streamStartWaiters
+            self.streamStartWaiters.removeAll()
+            for waiter in waiters {
+                waiter.resume()
+            }
+            continuation.yield(Array(self.sessions.values))
+            continuation.onTermination = { [weak self] _ in
+                Task { [weak self] in
+                    await self?.removeContinuation(id: id)
+                }
+            }
+        }
+    }
+
+    private func removeContinuation(id: UUID) {
+        continuations.removeValue(forKey: id)
+    }
+
+    private func broadcast() {
+        let current = Array(sessions.values)
+        for cont in continuations.values {
+            cont.yield(current)
+        }
     }
 }

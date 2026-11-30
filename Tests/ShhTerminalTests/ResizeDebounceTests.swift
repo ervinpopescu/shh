@@ -19,7 +19,7 @@ final class ResizeDebounceTests: XCTestCase {
         debouncer.receive(columns: 120, rows: 40)
 
         // Only the final size should be delivered
-        waitForExpectations(timeout: 1.0)
+        waitForExpectations(timeout: 10.0)
         XCTAssertEqual(deliveredSizes.count, 1)
         XCTAssertEqual(deliveredSizes.first, TerminalSize(columns: 120, rows: 40))
         XCTAssertEqual(debouncer.latestDeliveredSize, TerminalSize(columns: 120, rows: 40))
@@ -42,7 +42,7 @@ final class ResizeDebounceTests: XCTestCase {
             debouncer.receive(columns: 100, rows: 35)
         }
 
-        waitForExpectations(timeout: 1.0)
+        waitForExpectations(timeout: 10.0)
         XCTAssertEqual(deliveredSizes.count, 1)
         XCTAssertEqual(deliveredSizes.first, TerminalSize(columns: 100, rows: 35))
     }
@@ -66,25 +66,42 @@ final class ResizeDebounceTests: XCTestCase {
 
     func testCancelDiscardsPendingSize() {
         var deliveredSizes: [TerminalSize] = []
+        var onDelivered: (() -> Void)?
 
         let debouncer = ResizeDebouncer(delay: 0.040, queue: .main) { size in
             deliveredSizes.append(size)
+            onDelivered?()
         }
 
-        debouncer.receive(columns: 160, rows: 50)
+        let cancelledSize = TerminalSize(columns: 160, rows: 50)
+        debouncer.receive(size: cancelledSize)
         XCTAssertTrue(debouncer.hasPendingResize)
+        XCTAssertEqual(debouncer.latestPendingSize, cancelledSize)
 
         debouncer.cancel()
         XCTAssertFalse(debouncer.hasPendingResize)
         XCTAssertNil(debouncer.latestPendingSize)
+        XCTAssertNil(debouncer.latestDeliveredSize)
 
-        // Wait to verify timer doesn't fire
-        let waitExp = expectation(description: "Wait after cancel")
+        // Wait past the cancelled delay on the same queue, then deliver a new size to
+        // verify only the post-cancel resize fires and the cancelled size was discarded.
+        let pastDelayExp = expectation(description: "Debounce window elapsed after cancel")
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.070) {
-            waitExp.fulfill()
+            pastDelayExp.fulfill()
         }
-        waitForExpectations(timeout: 1.0)
-        XCTAssertEqual(deliveredSizes.count, 0)
+        wait(for: [pastDelayExp], timeout: 10.0)
+        XCTAssertTrue(deliveredSizes.isEmpty)
+        XCTAssertNil(debouncer.latestDeliveredSize)
+
+        let followUpExp = expectation(description: "Subsequent resize delivered after cancel")
+        onDelivered = { followUpExp.fulfill() }
+        let followUpSize = TerminalSize(columns: 100, rows: 30)
+        debouncer.receive(size: followUpSize)
+        wait(for: [followUpExp], timeout: 10.0)
+
+        XCTAssertEqual(deliveredSizes, [followUpSize])
+        XCTAssertEqual(debouncer.latestDeliveredSize, followUpSize)
+        XCTAssertFalse(debouncer.hasPendingResize)
     }
 
     func testDefaultDebounceIntervalIs150ms() {

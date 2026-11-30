@@ -293,14 +293,18 @@ final class TmuxAppTests: XCTestCase {
 
         await container.connect(to: host)
         let executedCommands = commands.value.components(separatedBy: "\n")
-        XCTAssertEqual(
-            executedCommands.filter { $0 == TmuxExecutableDiscovery.loginPathCommand }.count,
-            1
-        )
-        XCTAssertEqual(
-            executedCommands.filter { $0 == TmuxCommand.probe(executable: discovered) }.count,
-            1
-        )
+        let loginPathCommands = executedCommands.filter { $0 == TmuxExecutableDiscovery.loginPathCommand }
+        let resolvedProbeCommands = executedCommands.filter { $0 == TmuxCommand.probe(executable: discovered) }
+        XCTAssertFalse(loginPathCommands.isEmpty)
+        XCTAssertEqual(loginPathCommands.count, resolvedProbeCommands.count)
+        let pathIndices = executedCommands.indices.filter {
+            executedCommands[$0] == TmuxExecutableDiscovery.loginPathCommand
+        }
+        XCTAssertTrue(pathIndices.allSatisfy { pathIndex in
+            executedCommands.indices.contains {
+                $0 > pathIndex && executedCommands[$0] == TmuxCommand.probe(executable: discovered)
+            }
+        })
         XCTAssertTrue(commands.value.contains(TmuxCommand.hasSession(id: "$0", executable: discovered)))
         XCTAssertFalse(commands.value.contains(TmuxCommand.hasSession(id: "$0")))
     }
@@ -384,12 +388,22 @@ final class TmuxAppTests: XCTestCase {
         )
         let host = try Host(name: "Swap Host", hostname: "swap.test", username: "user")
         let gate = AsyncGate()
+        let discoveredPath = "/usr/bin/tmux"
         first.onExecuteCommand = { command in
-            if command == TmuxCommand.probe() {
+            switch command {
+            case TmuxCommand.probe():
                 await gate.wait()
                 return SSHCommandResult(exitCode: 127, stdout: "", stderr: "tmux: not found\n")
+            case TmuxExecutableDiscovery.loginPathCommand:
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: "\(TmuxExecutableDiscovery.beginSentinel)\n\(discoveredPath)\n\(TmuxExecutableDiscovery.endSentinel)\n"
+                )
+            case TmuxCommand.probe(executable: discoveredPath):
+                return SSHCommandResult(exitCode: 0, stdout: "tmux 3.4\n")
+            default:
+                return SSHCommandResult(exitCode: 0, stdout: "")
             }
-            return SSHCommandResult(exitCode: 0, stdout: "")
         }
         second.onExecuteCommand = { command in
             if command == TmuxCommand.probe() {

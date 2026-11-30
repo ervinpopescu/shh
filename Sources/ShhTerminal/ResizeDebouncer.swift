@@ -78,6 +78,16 @@ public final class ResizeDebouncer: @unchecked Sendable {
         lock.unlock()
     }
 
+    public func cancelPendingIfMatching(_ size: TerminalSize) {
+        lock.lock()
+        if pendingSize == size {
+            pendingItem?.cancel()
+            pendingItem = nil
+            pendingSize = nil
+        }
+        lock.unlock()
+    }
+
     public var hasPendingResize: Bool {
         lock.lock()
         defer { lock.unlock() }
