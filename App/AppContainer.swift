@@ -400,6 +400,8 @@ final class AppContainer: ObservableObject {
     private var forwardingManagerOperationGenerations: [UUID: UInt64] = [:]
     private var forwardingManagerOperationGeneration: UInt64?
     private var forwardingManagerGates: [ObjectIdentifier: PortForwardingManagerOperationGate] = [:]
+    private var forwardingProjectionGeneration: UInt64 = 0
+    private var inFlightForwardingStopCounts: [UUID: [UUID: Int]] = [:]
 
     public var activeForwardersCount: Int {
         forwardingSessions.filter { $0.status == .active }.count
@@ -1102,6 +1104,7 @@ final class AppContainer: ObservableObject {
             tmuxSessions = []
             isTmuxServerRunning = false
             tmuxError = nil
+            forwardingProjectionGeneration &+= 1
             forwardingSessions = []
             forwardingErrorMessage = nil
             sendImageState = .idle
@@ -1845,6 +1848,7 @@ final class AppContainer: ObservableObject {
             directoryCache.removeAll()
             forwardingStreamTask?.cancel()
             forwardingStreamTask = nil
+            forwardingProjectionGeneration &+= 1
             forwardingSessions = []
             forwardingErrorMessage = nil
             if let manager = portForwardingManager,
@@ -4389,6 +4393,7 @@ final class AppContainer: ObservableObject {
             // A non-selected owner must never invalidate another session's UI.
             forwardingStreamTask?.cancel()
             forwardingStreamTask = nil
+            forwardingProjectionGeneration &+= 1
             forwardingSessions = []
             forwardingErrorMessage = nil
             activeTmuxSessionID = nil
@@ -8285,7 +8290,29 @@ final class AppContainer: ObservableObject {
             && isCurrentForwardingManager(manager, ownerSessionID: ownerContext.sessionID)
     }
 
+    private func beginInFlightForwardingStops(_ ruleIDs: [UUID], sessionID: UUID) {
+        for ruleID in ruleIDs {
+            inFlightForwardingStopCounts[sessionID, default: [:]][ruleID, default: 0] += 1
+        }
+    }
+
+    private func endInFlightForwardingStops(_ ruleIDs: [UUID], sessionID: UUID) {
+        for ruleID in ruleIDs {
+            guard let count = inFlightForwardingStopCounts[sessionID]?[ruleID] else { continue }
+            if count <= 1 {
+                inFlightForwardingStopCounts[sessionID]?.removeValue(forKey: ruleID)
+            } else {
+                inFlightForwardingStopCounts[sessionID]?[ruleID] = count - 1
+            }
+        }
+        if inFlightForwardingStopCounts[sessionID]?.isEmpty == true {
+            inFlightForwardingStopCounts.removeValue(forKey: sessionID)
+        }
+    }
+
     private func publishForwardingSessions(_ sessions: [ForwardingSessionState]) {
+        guard !sessions.isEmpty else { return }
+        forwardingProjectionGeneration &+= 1
         for session in sessions {
             if let idx = forwardingSessions.firstIndex(where: { $0.ruleID == session.ruleID }) {
                 forwardingSessions[idx] = session
@@ -8314,23 +8341,43 @@ final class AppContainer: ObservableObject {
                 // A manager can yield a stale initial snapshot after a newer
                 // operation has completed. Query its current state before
                 // projecting so a delayed empty snapshot cannot hide a live
-                // owner rule.
-                let currentStates = await manager.activeSessions()
-                guard !Task.isCancelled,
-                    self.isCurrentForwardingOperation(ownerContext, manager: manager)
-                else { return }
+                // owner rule. Re-query if a local start/stop mutated the
+                // projection while `activeSessions()` was in flight.
+                var currentStates: [ForwardingSessionState] = []
+                var snapshotConsistent = false
+                for _ in 0..<4 {
+                    let projectionGeneration = self.forwardingProjectionGeneration
+                    currentStates = await manager.activeSessions()
+                    guard !Task.isCancelled,
+                        self.isCurrentForwardingOperation(ownerContext, manager: manager)
+                    else { return }
+                    guard self.selectedSessionID == ownerContext.sessionID else { break }
+                    if self.forwardingProjectionGeneration == projectionGeneration {
+                        snapshotConsistent = true
+                        break
+                    }
+                }
+                guard self.selectedSessionID == ownerContext.sessionID, snapshotConsistent else {
+                    continue
+                }
                 let projectedSessions = self.ownedForwardingStates(
                     currentStates, sessionID: ownerContext.sessionID)
+                let inFlightStops =
+                    self.inFlightForwardingStopCounts[ownerContext.sessionID] ?? [:]
                 // Managers report active sessions only. Preserve stopped
-                // records so explicit stop/delete remains observable without
-                // resurfacing those rules in the sheet's active list.
-                let stoppedSessions = self.forwardingSessions.filter { stoppedSession in
-                    stoppedSession.status == .stopped
+                // records and in-flight stops so explicit stop/delete remains
+                // observable without resurfacing those rules in the sheet's
+                // active list.
+                let preservedSessions = self.forwardingSessions.filter { existingSession in
+                    let isStoppedOrStopping =
+                        existingSession.status == .stopped
+                        || inFlightStops[existingSession.ruleID, default: 0] > 0
+                    return isStoppedOrStopping
                         && !projectedSessions.contains {
-                            projectedSession in projectedSession.ruleID == stoppedSession.ruleID
+                            projectedSession in projectedSession.ruleID == existingSession.ruleID
                         }
                 }
-                self.forwardingSessions = projectedSessions + stoppedSessions
+                self.forwardingSessions = projectedSessions + preservedSessions
             }
         }
         forwardingStreamTasks[ownerContext.sessionID] = streamTask
@@ -8438,13 +8485,22 @@ final class AppContainer: ObservableObject {
         guard isCurrentForwardingOperation(ownerContext, manager: manager),
             let managerGeneration = forwardingManagerOperationGeneration
         else { return }
+        let sessionID = ownerContext.sessionID
+        let existingSession = forwardingSessions.first(where: { $0.ruleID == ruleID })
+        beginInFlightForwardingStops([ruleID], sessionID: sessionID)
+        defer { endInFlightForwardingStops([ruleID], sessionID: sessionID) }
         do {
             try await stopForwarding(
                 ruleID: ruleID, manager: manager, generation: managerGeneration)
             guard isCurrentForwardingOperation(ownerContext, manager: manager) else { return }
+            forwardingProjectionGeneration &+= 1
             if let idx = forwardingSessions.firstIndex(where: { $0.ruleID == ruleID }) {
                 forwardingSessions[idx].status = .stopped
                 forwardingSessions[idx].activeConnectionsCount = 0
+            } else if var stoppedSession = existingSession {
+                stoppedSession.status = .stopped
+                stoppedSession.activeConnectionsCount = 0
+                forwardingSessions.append(stoppedSession)
             }
         } catch {
             guard isCurrentForwardingOperation(ownerContext, manager: manager) else { return }
@@ -8463,12 +8519,25 @@ final class AppContainer: ObservableObject {
         guard isCurrentForwardingOperation(ownerContext, manager: manager),
             let managerGeneration = forwardingManagerOperationGeneration
         else { return }
+        let sessionID = ownerContext.sessionID
+        let existingSessions = forwardingSessions
+        let existingRuleIDs = existingSessions.map(\.ruleID)
+        beginInFlightForwardingStops(existingRuleIDs, sessionID: sessionID)
+        defer { endInFlightForwardingStops(existingRuleIDs, sessionID: sessionID) }
         await stopAllForwarding(
             manager: manager,
             generation: managerGeneration,
-            ownerSessionID: ownerContext.sessionID
+            ownerSessionID: sessionID
         )
         guard isCurrentForwardingOperation(ownerContext, manager: manager) else { return }
+        forwardingProjectionGeneration &+= 1
+        for existing in existingSessions
+        where !forwardingSessions.contains(where: { $0.ruleID == existing.ruleID }) {
+            var stopped = existing
+            stopped.status = .stopped
+            stopped.activeConnectionsCount = 0
+            forwardingSessions.append(stopped)
+        }
         for idx in forwardingSessions.indices {
             forwardingSessions[idx].status = .stopped
             forwardingSessions[idx].activeConnectionsCount = 0
