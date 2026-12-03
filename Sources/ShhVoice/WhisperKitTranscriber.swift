@@ -1,6 +1,6 @@
 import Foundation
-import WhisperKit
 import ShhCore
+import WhisperKit
 
 // MARK: - WhisperKit Engine Protocol for Dependency Injection
 
@@ -33,7 +33,8 @@ public final class LiveWhisperKitEngine: WhisperKitEngine, @unchecked Sendable {
                 return !Task.isCancelled
             }
         )
-        return results.map { $0.text }.joined(separator: " ").trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+        return results.map { $0.text }.joined(separator: " ").trimmingCharacters(
+            in: CharacterSet.whitespacesAndNewlines)
     }
 }
 
@@ -68,7 +69,8 @@ public final class WhisperKitTranscriber: LocalTranscriber, @unchecked Sendable 
         try Task.checkCancellation()
 
         guard recording.exists else {
-            throw TranscriptionError.audioFileUnreadable(reason: "Audio recording file does not exist at \(recording.url.path)")
+            throw TranscriptionError.audioFileUnreadable(
+                reason: "Audio recording file does not exist at \(recording.url.path)")
         }
 
         // Verify model is installed locally
@@ -87,7 +89,8 @@ public final class WhisperKitTranscriber: LocalTranscriber, @unchecked Sendable 
         } catch let err as TranscriptionError {
             throw err
         } catch {
-            throw TranscriptionError.transcriptionFailed(reason: "Failed to locate local model assets: \(error.localizedDescription)")
+            throw TranscriptionError.transcriptionFailed(
+                reason: "Failed to locate local model assets: \(error.localizedDescription)")
         }
 
         try Task.checkCancellation()
@@ -97,52 +100,17 @@ public final class WhisperKitTranscriber: LocalTranscriber, @unchecked Sendable 
         let targetAudioURL = recording.url
         let targetModelFolder = modelFolder
         let currentEngine = self.engine
-        let currentTimeout = self.timeout
 
-        let transcriptionTask = Task<String, Error> {
-            try Task.checkCancellation()
-            let result = try await currentEngine.transcribe(
+        let result = try await runTranscriptionWithTimeout(timeout: timeout) {
+            try await currentEngine.transcribe(
                 audioURL: targetAudioURL,
                 modelFolder: targetModelFolder,
                 progress: { fraction in
                     progress?(0.05 + (fraction * 0.90))
                 }
             )
-            try Task.checkCancellation()
-            return result
         }
-
-        let timeoutTask = Task {
-            try? await Task.sleep(nanoseconds: UInt64(currentTimeout * 1_000_000_000))
-            if !Task.isCancelled {
-                transcriptionTask.cancel()
-            }
-        }
-
-        do {
-            let result = try await transcriptionTask.value
-            timeoutTask.cancel()
-            progress?(1.0)
-            return result
-        } catch is CancellationError {
-            timeoutTask.cancel()
-            throw TranscriptionError.cancelled
-        } catch let err as TranscriptionError {
-            timeoutTask.cancel()
-            throw err
-        } catch {
-            timeoutTask.cancel()
-            if Task.isCancelled {
-                throw TranscriptionError.cancelled
-            }
-            let desc = error.localizedDescription
-            if desc.lowercased().contains("cancel") {
-                throw TranscriptionError.cancelled
-            }
-            if desc.lowercased().contains("timeout") {
-                throw TranscriptionError.timeout
-            }
-            throw TranscriptionError.transcriptionFailed(reason: error.localizedDescription)
-        }
+        progress?(1.0)
+        return result
     }
 }

@@ -1,4 +1,5 @@
 import XCTest
+
 @testable import ShhCore
 
 final class TmuxTests: XCTestCase {
@@ -16,10 +17,10 @@ final class TmuxTests: XCTestCase {
         XCTAssertEqual(session.name, "main")
         XCTAssertEqual(session.windowsCount, 3)
         XCTAssertEqual(session.windows, 3)
-        XCTAssertEqual(session.createdAt, Date(timeIntervalSince1970: 1712345678))
-        XCTAssertEqual(session.created, Date(timeIntervalSince1970: 1712345678))
-        XCTAssertEqual(session.lastActivityAt, Date(timeIntervalSince1970: 1712345690))
-        XCTAssertEqual(session.activity, Date(timeIntervalSince1970: 1712345690))
+        XCTAssertEqual(session.createdAt, Date(timeIntervalSince1970: 1_712_345_678))
+        XCTAssertEqual(session.created, Date(timeIntervalSince1970: 1_712_345_678))
+        XCTAssertEqual(session.lastActivityAt, Date(timeIntervalSince1970: 1_712_345_690))
+        XCTAssertEqual(session.activity, Date(timeIntervalSince1970: 1_712_345_690))
         XCTAssertEqual(session.attachedClients, 1)
         XCTAssertEqual(session.attached, 1)
         XCTAssertTrue(session.isAttached)
@@ -27,10 +28,10 @@ final class TmuxTests: XCTestCase {
 
     func testParseValidMultipleSessionsWithAttachedAndUnattached() throws {
         let raw = """
-        $0\twork\t1\t1712345678\t1712345679\t0
-        $1\tbackground\t4\t1712345600\t1712345650\t2
-        $2\tscratch\t2\t1712345700\t1712345710\t0
-        """
+            $0\twork\t1\t1712345678\t1712345679\t0
+            $1\tbackground\t4\t1712345600\t1712345650\t2
+            $2\tscratch\t2\t1712345700\t1712345710\t0
+            """
         let sessions = try TmuxSessionInfo.parseList(from: raw)
         XCTAssertEqual(sessions.count, 3)
 
@@ -60,7 +61,8 @@ final class TmuxTests: XCTestCase {
     }
 
     func testParseWithCarriageReturnsAndTrailingNewlines() throws {
-        let raw = "$0\tdev\t2\t1712345678\t1712345690\t0\r\n$1\tprod\t1\t1712345700\t1712345710\t1\r\n\r\n"
+        let raw =
+            "$0\tdev\t2\t1712345678\t1712345690\t0\r\n$1\tprod\t1\t1712345700\t1712345710\t1\r\n\r\n"
         let sessions = try TmuxListSessionsParser.parse(raw)
         XCTAssertEqual(sessions.count, 2)
         XCTAssertEqual(sessions[0].name, "dev")
@@ -71,15 +73,15 @@ final class TmuxTests: XCTestCase {
 
     func testParserUnusualUnicodeAndSpecialNames() throws {
         let raw = """
-        $0\tmy dev session\t1\t1712345678\t1712345679\t0
-        $1\t🚀 prod ⚡️\t2\t1712345678\t1712345679\t1
-        $2\t開発セッション\t1\t1712345678\t1712345679\t0
-        $3\tсессия-номер-один\t1\t1712345678\t1712345679\t0
-        $4\tüñîçødé-tëst\t1\t1712345678\t1712345679\t0
-        $5\twork's-project_2026\t1\t1712345678\t1712345679\t0
-        $6\tc##project\t1\t1712345678\t1712345679\t0
-        $7\twork; rm -rf /\t1\t1712345678\t1712345679\t0
-        """
+            $0\tmy dev session\t1\t1712345678\t1712345679\t0
+            $1\t🚀 prod ⚡️\t2\t1712345678\t1712345679\t1
+            $2\t開発セッション\t1\t1712345678\t1712345679\t0
+            $3\tсессия-номер-один\t1\t1712345678\t1712345679\t0
+            $4\tüñîçødé-tëst\t1\t1712345678\t1712345679\t0
+            $5\twork's-project_2026\t1\t1712345678\t1712345679\t0
+            $6\tc##project\t1\t1712345678\t1712345679\t0
+            $7\twork; rm -rf /\t1\t1712345678\t1712345679\t0
+            """
         let sessions = try TmuxListSessionsParser.parse(raw)
         XCTAssertEqual(sessions.count, 8)
         XCTAssertEqual(sessions[0].name, "my dev session")
@@ -101,7 +103,7 @@ final class TmuxTests: XCTestCase {
             "my dev session",
             "work's-project",
             "project#1",
-            "work; rm -rf /"
+            "work; rm -rf /",
         ]
         for name in validNames {
             let sessionName = try TmuxSessionName(name)
@@ -113,47 +115,44 @@ final class TmuxTests: XCTestCase {
 
     // MARK: - Malformed Rows
 
-    func testParserThrowsOnMalformedTooFewFields() {
-        // Output from tmux when server is not running
-        XCTAssertThrowsError(try TmuxListSessionsParser.parse("no server running on /private/tmp/tmux-501/default")) { error in
+    private func assertInvalidFieldCount(
+        actual expectedActual: Int,
+        expected expectedCount: Int = 6,
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        _ operation: () throws -> some Any
+    ) {
+        XCTAssertThrowsError(try operation(), file: file, line: line) { error in
             guard case TmuxParseError.invalidFieldCount(let expected, let actual, _) = error else {
-                XCTFail("Unexpected error: \(error)")
+                XCTFail("Unexpected error: \(error)", file: file, line: line)
                 return
             }
-            XCTAssertEqual(expected, 6)
-            XCTAssertEqual(actual, 1)
+            XCTAssertEqual(expected, expectedCount, file: file, line: line)
+            XCTAssertEqual(actual, expectedActual, file: file, line: line)
+        }
+    }
+
+    func testParserThrowsOnMalformedTooFewFields() {
+        // Output from tmux when server is not running
+        assertInvalidFieldCount(actual: 1) {
+            try TmuxListSessionsParser.parse("no server running on /private/tmp/tmux-501/default")
         }
 
         // 3 fields
-        XCTAssertThrowsError(try TmuxListSessionsParser.parseLine("$0\tmain\t1")) { error in
-            guard case TmuxParseError.invalidFieldCount(let expected, let actual, _) = error else {
-                XCTFail("Unexpected error: \(error)")
-                return
-            }
-            XCTAssertEqual(expected, 6)
-            XCTAssertEqual(actual, 3)
+        assertInvalidFieldCount(actual: 3) {
+            try TmuxListSessionsParser.parseLine("$0\tmain\t1")
         }
 
         // 5 fields
-        XCTAssertThrowsError(try TmuxListSessionsParser.parseLine("$0\tmain\t1\t1712345678\t1712345679")) { error in
-            guard case TmuxParseError.invalidFieldCount(let expected, let actual, _) = error else {
-                XCTFail("Unexpected error: \(error)")
-                return
-            }
-            XCTAssertEqual(expected, 6)
-            XCTAssertEqual(actual, 5)
+        assertInvalidFieldCount(actual: 5) {
+            try TmuxListSessionsParser.parseLine("$0\tmain\t1\t1712345678\t1712345679")
         }
     }
 
     func testParserThrowsOnMalformedTooManyFields() {
         let line = "$0\tmain\t1\t1712345678\t1712345679\t0\textra"
-        XCTAssertThrowsError(try TmuxListSessionsParser.parseLine(line)) { error in
-            guard case TmuxParseError.invalidFieldCount(let expected, let actual, _) = error else {
-                XCTFail("Unexpected error: \(error)")
-                return
-            }
-            XCTAssertEqual(expected, 6)
-            XCTAssertEqual(actual, 7)
+        assertInvalidFieldCount(actual: 7) {
+            try TmuxListSessionsParser.parseLine(line)
         }
     }
 
@@ -161,7 +160,9 @@ final class TmuxTests: XCTestCase {
         let badCounts = ["NaN", "two", "-1", ""]
         for bad in badCounts {
             let line = "$0\tmain\t\(bad)\t1712345678\t1712345679\t0"
-            XCTAssertThrowsError(try TmuxListSessionsParser.parseLine(line), "Should fail on: \(bad)") { error in
+            XCTAssertThrowsError(
+                try TmuxListSessionsParser.parseLine(line), "Should fail on: \(bad)"
+            ) { error in
                 guard case TmuxParseError.invalidWindowsCount = error else {
                     XCTFail("Unexpected error: \(error)")
                     return
@@ -194,7 +195,9 @@ final class TmuxTests: XCTestCase {
         let badAttached = ["yes", "true", "-1", ""]
         for bad in badAttached {
             let line = "$0\tmain\t1\t1712345678\t1712345679\t\(bad)"
-            XCTAssertThrowsError(try TmuxListSessionsParser.parseLine(line), "Should fail on: \(bad)") { error in
+            XCTAssertThrowsError(
+                try TmuxListSessionsParser.parseLine(line), "Should fail on: \(bad)"
+            ) { error in
                 guard case TmuxParseError.invalidAttachedCount = error else {
                     XCTFail("Unexpected error: \(error)")
                     return
@@ -207,7 +210,9 @@ final class TmuxTests: XCTestCase {
         let badIDs = ["main", "0", "$", "$abc", ""]
         for bad in badIDs {
             let line = "\(bad)\tmain\t1\t1712345678\t1712345679\t0"
-            XCTAssertThrowsError(try TmuxListSessionsParser.parseLine(line), "Should fail on: \(bad)") { error in
+            XCTAssertThrowsError(
+                try TmuxListSessionsParser.parseLine(line), "Should fail on: \(bad)"
+            ) { error in
                 guard case TmuxParseError.invalidSessionID = error else {
                     XCTFail("Unexpected error: \(error)")
                     return
@@ -237,18 +242,18 @@ final class TmuxTests: XCTestCase {
     func testParserSupportsTmux37cUnderscoreSanitizedOutput() throws {
         // Exact fixture matching tmux 3.7c where tabs are sanitized to underscores
         let raw = """
-        $1_1-home_2_1789215519_1789303845_0
-        $2_my_work_session_3_1789215519_1789303845_1
-        $10_日本語_作業_1_1789215519_1789303845_0
-        """
+            $1_1-home_2_1789215519_1789303845_0
+            $2_my_work_session_3_1789215519_1789303845_1
+            $10_日本語_作業_1_1789215519_1789303845_0
+            """
         let sessions = try TmuxListSessionsParser.parse(raw)
         XCTAssertEqual(sessions.count, 3)
 
         XCTAssertEqual(sessions[0].sessionID, "$1")
         XCTAssertEqual(sessions[0].name, "1-home")
         XCTAssertEqual(sessions[0].windowsCount, 2)
-        XCTAssertEqual(sessions[0].createdAt, Date(timeIntervalSince1970: 1789215519))
-        XCTAssertEqual(sessions[0].lastActivityAt, Date(timeIntervalSince1970: 1789303845))
+        XCTAssertEqual(sessions[0].createdAt, Date(timeIntervalSince1970: 1_789_215_519))
+        XCTAssertEqual(sessions[0].lastActivityAt, Date(timeIntervalSince1970: 1_789_303_845))
         XCTAssertEqual(sessions[0].attachedClients, 0)
 
         XCTAssertEqual(sessions[1].sessionID, "$2")
@@ -264,11 +269,11 @@ final class TmuxTests: XCTestCase {
 
     func testParserSupportsPipeDelimitedWithExplicitEscaping() throws {
         let raw = """
-        $1|session\\|with\\|pipes|2|1789215519|1789303845|0
-        $2|session\\ with\\ spaces|1|1789215519|1789303845|1
-        $3|escaped\\\\backslash|3|1789215519|1789303845|0
-        $4|simple_name|1|1789215519|1789303845|0
-        """
+            $1|session\\|with\\|pipes|2|1789215519|1789303845|0
+            $2|session\\ with\\ spaces|1|1789215519|1789303845|1
+            $3|escaped\\\\backslash|3|1789215519|1789303845|0
+            $4|simple_name|1|1789215519|1789303845|0
+            """
         let sessions = try TmuxListSessionsParser.parse(raw)
         XCTAssertEqual(sessions.count, 4)
 
@@ -293,24 +298,21 @@ final class TmuxTests: XCTestCase {
         XCTAssertEqual(session.sessionID, "$0")
         XCTAssertEqual(session.name, "feature_login_auth_redesign_v2")
         XCTAssertEqual(session.windowsCount, 4)
-        XCTAssertEqual(session.createdAt, Date(timeIntervalSince1970: 1700000000))
-        XCTAssertEqual(session.lastActivityAt, Date(timeIntervalSince1970: 1700000010))
+        XCTAssertEqual(session.createdAt, Date(timeIntervalSince1970: 1_700_000_000))
+        XCTAssertEqual(session.lastActivityAt, Date(timeIntervalSince1970: 1_700_000_010))
         XCTAssertEqual(session.attachedClients, 2)
     }
 
     func testParserRejectsMalformedUnderscoreLines() {
         // Missing fields (fewer than 5 underscores)
-        XCTAssertThrowsError(try TmuxListSessionsParser.parseLine("$1_name_2_1700000000_0")) { error in
-            guard case TmuxParseError.invalidFieldCount(let expected, let actual, _) = error else {
-                XCTFail("Expected invalidFieldCount, got \(error)")
-                return
-            }
-            XCTAssertEqual(expected, 6)
-            XCTAssertEqual(actual, 5)
+        assertInvalidFieldCount(actual: 5) {
+            try TmuxListSessionsParser.parseLine("$1_name_2_1700000000_0")
         }
 
         // Missing session ID prefix '$'
-        XCTAssertThrowsError(try TmuxListSessionsParser.parseLine("1_name_2_1700000000_1700000000_0")) { error in
+        XCTAssertThrowsError(
+            try TmuxListSessionsParser.parseLine("1_name_2_1700000000_1700000000_0")
+        ) { error in
             guard case TmuxParseError.invalidSessionID = error else {
                 XCTFail("Expected invalidSessionID, got \(error)")
                 return
@@ -318,7 +320,9 @@ final class TmuxTests: XCTestCase {
         }
 
         // Non-numeric windows in underscore format
-        XCTAssertThrowsError(try TmuxListSessionsParser.parseLine("$1_name_abc_1700000000_1700000000_0")) { error in
+        XCTAssertThrowsError(
+            try TmuxListSessionsParser.parseLine("$1_name_abc_1700000000_1700000000_0")
+        ) { error in
             guard case TmuxParseError.invalidWindowsCount = error else {
                 XCTFail("Expected invalidWindowsCount, got \(error)")
                 return
@@ -326,7 +330,9 @@ final class TmuxTests: XCTestCase {
         }
 
         // Non-numeric timestamp in underscore format
-        XCTAssertThrowsError(try TmuxListSessionsParser.parseLine("$1_name_2_notatime_1700000000_0")) { error in
+        XCTAssertThrowsError(
+            try TmuxListSessionsParser.parseLine("$1_name_2_notatime_1700000000_0")
+        ) { error in
             guard case TmuxParseError.invalidTimestamp = error else {
                 XCTFail("Expected invalidTimestamp, got \(error)")
                 return
@@ -334,7 +340,9 @@ final class TmuxTests: XCTestCase {
         }
 
         // Non-numeric attached count in underscore format
-        XCTAssertThrowsError(try TmuxListSessionsParser.parseLine("$1_name_2_1700000000_1700000000_notanumber")) { error in
+        XCTAssertThrowsError(
+            try TmuxListSessionsParser.parseLine("$1_name_2_1700000000_1700000000_notanumber")
+        ) { error in
             guard case TmuxParseError.invalidAttachedCount = error else {
                 XCTFail("Expected invalidAttachedCount, got \(error)")
                 return
@@ -342,7 +350,8 @@ final class TmuxTests: XCTestCase {
         }
 
         // Empty session name in underscore format
-        XCTAssertThrowsError(try TmuxListSessionsParser.parseLine("$1__2_1700000000_1700000000_0")) { error in
+        XCTAssertThrowsError(try TmuxListSessionsParser.parseLine("$1__2_1700000000_1700000000_0"))
+        { error in
             guard case TmuxParseError.invalidSessionName = error else {
                 XCTFail("Expected invalidSessionName, got \(error)")
                 return
@@ -375,7 +384,8 @@ final class TmuxTests: XCTestCase {
     func testSessionNameRejectsColon() {
         let namesWithColon = ["session:1", ":main", "main:", "a:b:c"]
         for name in namesWithColon {
-            XCTAssertThrowsError(try TmuxSessionName(name), "Should reject colon in \(name)") { error in
+            XCTAssertThrowsError(try TmuxSessionName(name), "Should reject colon in \(name)") {
+                error in
                 XCTAssertEqual(error as? TmuxSessionNameError, .containsColon)
             }
         }
@@ -384,7 +394,8 @@ final class TmuxTests: XCTestCase {
     func testSessionNameRejectsPeriod() {
         let namesWithPeriod = ["session.1", ".main", "main.", "a.b.c"]
         for name in namesWithPeriod {
-            XCTAssertThrowsError(try TmuxSessionName(name), "Should reject period in \(name)") { error in
+            XCTAssertThrowsError(try TmuxSessionName(name), "Should reject period in \(name)") {
+                error in
                 XCTAssertEqual(error as? TmuxSessionNameError, .containsPeriod)
             }
         }
@@ -398,10 +409,12 @@ final class TmuxTests: XCTestCase {
             "null\u{0000}byte",
             "escape\u{001B}code",
             "del\u{007F}char",
-            "c1\u{009F}control"
+            "c1\u{009F}control",
         ]
         for name in controlStrings {
-            XCTAssertThrowsError(try TmuxSessionName(name), "Should reject control character in \(name)") { error in
+            XCTAssertThrowsError(
+                try TmuxSessionName(name), "Should reject control character in \(name)"
+            ) { error in
                 XCTAssertEqual(error as? TmuxSessionNameError, .containsControlCharacters)
             }
         }
@@ -475,10 +488,11 @@ final class TmuxTests: XCTestCase {
             "",
             "   ",
             "$0; rm -rf /",
-            "$0\n"
+            "$0\n",
         ]
         for id in invalidIDs {
-            XCTAssertThrowsError(try TmuxSessionID(id), "Should reject invalid session ID: \(id)") { error in
+            XCTAssertThrowsError(try TmuxSessionID(id), "Should reject invalid session ID: \(id)") {
+                error in
                 guard case TmuxSessionIDError.invalidSessionID(let rejected) = error else {
                     XCTFail("Unexpected error: \(error)")
                     return
@@ -545,8 +559,10 @@ final class TmuxTests: XCTestCase {
         // TmuxAdapter integration
         let adapter = TmuxAdapter()
         XCTAssertEqual(adapter.command(for: .list), TmuxCommand.listSessions)
-        XCTAssertEqual(adapter.command(for: .attach(name: "$0")), "env -u TMUX tmux attach-session -d -t '$0'")
-        XCTAssertEqual(adapter.command(for: .create(name: "work")), "tmux new-session -A -D -s 'work'")
+        XCTAssertEqual(
+            adapter.command(for: .attach(name: "$0")), "env -u TMUX tmux attach-session -d -t '$0'")
+        XCTAssertEqual(
+            adapter.command(for: .create(name: "work")), "tmux new-session -A -D -s 'work'")
 
         XCTAssertEqual(
             TmuxCommand.listSessions(executable: "/opt/tools/tmux"),
@@ -563,10 +579,12 @@ final class TmuxTests: XCTestCase {
     }
 
     func testTmuxExecutableDiscoveryUsesRemoteLoginShellAndRejectsProfileNoise() {
-        XCTAssertTrue(TmuxExecutableDiscovery.loginPathCommand.hasPrefix("\"${SHELL:-/bin/sh}\" -lc "))
+        XCTAssertTrue(
+            TmuxExecutableDiscovery.loginPathCommand.hasPrefix("\"${SHELL:-/bin/sh}\" -lc "))
         XCTAssertFalse(TmuxExecutableDiscovery.loginPathCommand.hasPrefix("sh -lc "))
 
-        let validOutput = "\(TmuxExecutableDiscovery.beginSentinel)\n/Users/demo/.local/bin/tmux\n\(TmuxExecutableDiscovery.endSentinel)\n"
+        let validOutput =
+            "\(TmuxExecutableDiscovery.beginSentinel)\n/Users/demo/.local/bin/tmux\n\(TmuxExecutableDiscovery.endSentinel)\n"
         XCTAssertEqual(
             TmuxExecutableDiscovery.parseExecutablePath(
                 result: SSHCommandResult(exitCode: 0, stdout: validOutput)
@@ -596,7 +614,8 @@ final class TmuxTests: XCTestCase {
             TmuxExecutableDiscovery.parseExecutablePath(
                 result: SSHCommandResult(
                     exitCode: 0,
-                    stdout: "\(TmuxExecutableDiscovery.beginSentinel)\n /tmp/tmux\n\(TmuxExecutableDiscovery.endSentinel)\n"
+                    stdout:
+                        "\(TmuxExecutableDiscovery.beginSentinel)\n /tmp/tmux\n\(TmuxExecutableDiscovery.endSentinel)\n"
                 )
             )
         )
@@ -604,7 +623,8 @@ final class TmuxTests: XCTestCase {
             TmuxExecutableDiscovery.parseExecutablePath(
                 result: SSHCommandResult(
                     exitCode: 0,
-                    stdout: "\(TmuxExecutableDiscovery.beginSentinel)\n/tmp/tmux path\n\(TmuxExecutableDiscovery.endSentinel)\n"
+                    stdout:
+                        "\(TmuxExecutableDiscovery.beginSentinel)\n/tmp/tmux path\n\(TmuxExecutableDiscovery.endSentinel)\n"
                 )
             )
         )
@@ -622,35 +642,30 @@ final class TmuxTests: XCTestCase {
         XCTAssertEqual(availableProbe.version, "tmux 3.3a")
         XCTAssertEqual(availableProbe.capability, .available)
 
-        let nextProbe = TmuxAvailability.parse(output: "tmux next-3.4\n", exitCode: 0)
-        XCTAssertTrue(nextProbe.isAvailable)
-        XCTAssertEqual(nextProbe.version, "tmux next-3.4")
+        XCTAssertEqual(
+            TmuxAvailability.parse(output: "tmux next-3.4\n", exitCode: 0),
+            .available(version: "tmux next-3.4")
+        )
 
-        let notFoundProbe = TmuxAvailability.parse(output: "bash: tmux: command not found", exitCode: 127)
+        let notFoundProbe = TmuxAvailability.parse(
+            output: "bash: tmux: command not found",
+            exitCode: 127
+        )
         XCTAssertFalse(notFoundProbe.isAvailable)
         XCTAssertNil(notFoundProbe.version)
-        if case .unavailable(let reason) = notFoundProbe {
-            XCTAssertTrue(reason.contains("command not found"))
-        } else {
-            XCTFail("Expected .unavailable")
-        }
+        XCTAssertEqual(notFoundProbe, .unavailable(reason: "bash: tmux: command not found"))
 
-        let emptyProbe = TmuxAvailability.parse(output: "", exitCode: 0)
-        XCTAssertFalse(emptyProbe.isAvailable)
+        XCTAssertFalse(TmuxAvailability.parse(output: "", exitCode: 0).isAvailable)
 
-        let resultSuccess = SSHCommandResult(exitCode: 0, stdout: "tmux 3.2\n")
-        let fromResultSuccess = TmuxAvailability.parse(result: resultSuccess)
-        XCTAssertTrue(fromResultSuccess.isAvailable)
-        XCTAssertEqual(fromResultSuccess.version, "tmux 3.2")
+        let fromResultSuccess = TmuxAvailability.parse(
+            result: SSHCommandResult(exitCode: 0, stdout: "tmux 3.2\n")
+        )
+        XCTAssertEqual(fromResultSuccess, .available(version: "tmux 3.2"))
 
-        let resultFail = SSHCommandResult(exitCode: 127, stdout: "", stderr: "tmux: not found\n")
-        let fromResultFail = TmuxAvailability.parse(result: resultFail)
-        XCTAssertFalse(fromResultFail.isAvailable)
-        if case .unavailable(let reason) = fromResultFail {
-            XCTAssertEqual(reason, "tmux: not found")
-        } else {
-            XCTFail("Expected .unavailable")
-        }
+        let fromResultFail = TmuxAvailability.parse(
+            result: SSHCommandResult(exitCode: 127, stdout: "", stderr: "tmux: not found\n")
+        )
+        XCTAssertEqual(fromResultFail, .unavailable(reason: "tmux: not found"))
     }
 
     // MARK: - SSHCommandExecuting & RemoteCommandResult
@@ -724,13 +739,18 @@ final class TmuxTests: XCTestCase {
             "tmux list-sessions -F '#(rm -rf /)'",
             // Run-shell bypass attempts
             "tmux run-shell 'rm -rf /'",
-            "tmux run-shell 'tmux kill-server'"
+            "tmux run-shell 'tmux kill-server'",
         ]
 
         for command in blockedCommands {
-            XCTAssertEqual(policy.classify(command), .blocked, "Command must be blocked: \(command)")
-            XCTAssertFalse(policy.canSend(command, approved: true), "Approved cannot override blocked: \(command)")
-            XCTAssertFalse(policy.canSend(command, approved: false), "Unapproved cannot send blocked: \(command)")
+            XCTAssertEqual(
+                policy.classify(command), .blocked, "Command must be blocked: \(command)")
+            XCTAssertFalse(
+                policy.canSend(command, approved: true),
+                "Approved cannot override blocked: \(command)")
+            XCTAssertFalse(
+                policy.canSend(command, approved: false),
+                "Unapproved cannot send blocked: \(command)")
         }
     }
 
@@ -753,12 +773,14 @@ final class TmuxTests: XCTestCase {
             "tmux has-session -t '$0'",
             "tmux has-session -t mysession",
             "tmux has -t '$0'",
-            "tmux has-session"
+            "tmux has-session",
         ]
 
         for command in safeCommands {
             XCTAssertEqual(policy.classify(command), .safe, "Command must be safe: \(command)")
-            XCTAssertTrue(policy.canSend(command, approved: false), "Safe command can send without approval: \(command)")
+            XCTAssertTrue(
+                policy.canSend(command, approved: false),
+                "Safe command can send without approval: \(command)")
         }
     }
 
@@ -788,13 +810,19 @@ final class TmuxTests: XCTestCase {
             "tmux set-option -g prefix C-a",
             // Window / pane manipulation
             "tmux split-window -h",
-            "tmux new-window"
+            "tmux new-window",
         ]
 
         for command in reviewCommands {
-            XCTAssertEqual(policy.classify(command), .reviewRequired, "Command must require review: \(command)")
-            XCTAssertFalse(policy.canSend(command, approved: false), "Review-required cannot send unapproved: \(command)")
-            XCTAssertTrue(policy.canSend(command, approved: true), "Review-required can send when approved: \(command)")
+            XCTAssertEqual(
+                policy.classify(command), .reviewRequired, "Command must require review: \(command)"
+            )
+            XCTAssertFalse(
+                policy.canSend(command, approved: false),
+                "Review-required cannot send unapproved: \(command)")
+            XCTAssertTrue(
+                policy.canSend(command, approved: true),
+                "Review-required can send when approved: \(command)")
         }
     }
 }

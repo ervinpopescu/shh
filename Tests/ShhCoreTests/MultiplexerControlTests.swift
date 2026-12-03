@@ -138,6 +138,15 @@ final class MultiplexerControlTests: XCTestCase {
         XCTAssertTrue(nodes.isEmpty)
     }
 
+    func testDialMenuOmitsTmuxControlsWithoutSessionID() throws {
+        let nodes = CommandDialMultiplexerMenu.nodes(
+            tmuxSessionID: nil,
+            herdrWorkspaceID: nil,
+            capabilities: .tmux
+        )
+        XCTAssertTrue(nodes.isEmpty)
+    }
+
     func testDialMenuResolvesTmuxPaneControlsWithoutExplicitPaneTarget() throws {
         let session = try TmuxSessionID("$4")
         let nodes = CommandDialMultiplexerMenu.nodes(

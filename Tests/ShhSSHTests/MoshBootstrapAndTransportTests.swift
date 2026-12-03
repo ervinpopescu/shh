@@ -1,20 +1,61 @@
 import XCTest
+
 @testable import ShhCore
 @testable import ShhSSH
 
 final class MoshBootstrapAndTransportTests: XCTestCase {
 
-    private final class LockedBox<T>: @unchecked Sendable {
-        private let lock = NSLock()
-        private var value: T?
+    private func makeStartedConnection(
+        host: String = "192.168.1.50",
+        port: UInt16 = 60001,
+        sessionKey: String = "secretKey1234567890",
+        pid: Int = 2000,
+        initialRoamingState: NetworkRoamingState = NetworkRoamingState()
+    ) async throws -> (connection: MoshConnection, channel: MockMoshDatagramChannel) {
+        let channel = MockMoshDatagramChannel(remoteHost: host, remotePort: port)
+        let connection = try await makeStartedConnection(
+            host: host,
+            port: port,
+            sessionKey: sessionKey,
+            pid: pid,
+            channel: channel,
+            initialRoamingState: initialRoamingState
+        )
+        return (connection, channel)
+    }
 
-        func set(_ value: T) {
-            lock.withLock { self.value = value }
-        }
+    private func makeStartedConnection(
+        host: String = "192.168.1.50",
+        port: UInt16 = 60001,
+        sessionKey: String = "secretKey1234567890",
+        pid: Int = 2000,
+        channel: any MoshDatagramChannel,
+        initialRoamingState: NetworkRoamingState = NetworkRoamingState()
+    ) async throws -> MoshConnection {
+        let info = MoshSessionInfo(udpPort: port, sessionKey: sessionKey, pid: pid)
+        let connection = MoshConnection(
+            sessionInfo: info,
+            remoteHostname: host,
+            channel: channel,
+            initialRoamingState: initialRoamingState
+        )
+        try await connection.start()
+        return connection
+    }
 
-        func get() -> T? {
-            lock.withLock { self.value }
+    private func waitUntilDisconnected(
+        _ connection: MoshConnection,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws {
+        for _ in 0..<20 {
+            if await connection.moshState.isDisconnected {
+                return
+            }
+            try await Task.sleep(nanoseconds: 10_000_000)
         }
+        let isDisconnected = await connection.moshState.isDisconnected
+        XCTAssertTrue(isDisconnected, file: file, line: line)
     }
 
     // MARK: - MoshBootstrapper Command Generation Tests
@@ -44,7 +85,9 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
             options: options,
             remoteCommand: "tmux new-session -A -s dev"
         )
-        XCTAssertEqual(cmd, "'/opt/custom bin/mosh-server' new -s -c 256 -p 60020 -- tmux new-session -A -s dev")
+        XCTAssertEqual(
+            cmd,
+            "'/opt/custom bin/mosh-server' new -s -c 256 -p 60020 -- tmux new-session -A -s dev")
     }
 
     func testBuildCommandRejectsShellMetacharacters() {
@@ -54,7 +97,7 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
             "mosh-server`whoami`",
             "mosh-server|cat",
             "mosh-server&disown",
-            "mosh-server>file"
+            "mosh-server>file",
         ]
         for badCmd in maliciousCommands {
             let options = MoshOptions(serverCommand: badCmd)
@@ -72,11 +115,13 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
         let blockedCommands = [
             "rm -rf /",
             "tmux kill-server",
-            "dd if=/dev/zero of=/dev/sda"
+            "dd if=/dev/zero of=/dev/sda",
         ]
         for blocked in blockedCommands {
             let options = MoshOptions()
-            XCTAssertThrowsError(try MoshBootstrapper.buildCommand(options: options, remoteCommand: blocked)) { error in
+            XCTAssertThrowsError(
+                try MoshBootstrapper.buildCommand(options: options, remoteCommand: blocked)
+            ) { error in
                 guard case MoshBootstrapError.blockedRemoteCommand(let cmd) = error else {
                     XCTFail("Expected blockedRemoteCommand for '\(blocked)', got \(error)")
                     return
@@ -98,12 +143,12 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
 
     func testParseOutputWithMotdAndPid() throws {
         let output = """
-        Welcome to Ubuntu 22.04 LTS
-        System load: 0.12
+            Welcome to Ubuntu 22.04 LTS
+            System load: 0.12
 
-        MOSH CONNECT 60015 Key99ABCDef1234567890
-        MOSH PID 31415
-        """
+            MOSH CONNECT 60015 Key99ABCDef1234567890
+            MOSH PID 31415
+            """
         let info = try MoshBootstrapper.parseOutput(output)
         XCTAssertEqual(info.udpPort, 60015)
         XCTAssertEqual(info.sessionKey.base64String, "Key99ABCDef1234567890")
@@ -112,9 +157,9 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
 
     func testParseOutputWithDetachedPidPattern() throws {
         let output = """
-        MOSH CONNECT 60025 Key1234567890ABCDEF12
-        [mosh-server detached: pid 42100]
-        """
+            MOSH CONNECT 60025 Key1234567890ABCDEF12
+            [mosh-server detached: pid 42100]
+            """
         let info = try MoshBootstrapper.parseOutput(output)
         XCTAssertEqual(info.udpPort, 60025)
         XCTAssertEqual(info.sessionKey.base64String, "Key1234567890ABCDEF12")
@@ -155,18 +200,6 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
     }
 
     // MARK: - MoshBootstrapper Execution Tests
-
-    private struct MockCommandExecutor: SSHCommandExecuting {
-        let handler: @Sendable (String) throws -> SSHCommandResult
-
-        func executeCommand(_ command: String) async throws -> SSHCommandResult {
-            try handler(command)
-        }
-
-        func executeCommand(_ command: String, timeout: TimeInterval?, maxOutputBytes: Int?) async throws -> SSHCommandResult {
-            try handler(command)
-        }
-    }
 
     func testBootstrapHappyPath() async throws {
         let executor = MockCommandExecutor { cmd in
@@ -234,6 +267,28 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
         }
     }
 
+    func testBootstrapNonEmptyStdoutWithNonZeroExitThrowsExecutionError() async {
+        let executor = MockCommandExecutor { _ in
+            SSHCommandResult(
+                exitCode: 127,
+                stdout: "Welcome banner\n",
+                stderr: "bash: mosh-server: command not found\n"
+            )
+        }
+
+        let bootstrapper = MoshBootstrapper()
+        do {
+            _ = try await bootstrapper.bootstrap(executor: executor, options: MoshOptions())
+            XCTFail("Expected serverCommandNotFound")
+        } catch {
+            guard case MoshBootstrapError.serverCommandNotFound(let cmd) = error else {
+                XCTFail("Expected serverCommandNotFound, got \(error)")
+                return
+            }
+            XCTAssertEqual(cmd, "mosh-server")
+        }
+    }
+
     // MARK: - MoshDatagram Framing Tests
 
     func testMoshDatagramEncodeDecode() {
@@ -241,7 +296,7 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
         let original = MoshDatagram(
             kind: .data,
             sequenceNumber: 42,
-            timestamp: 1700000000000,
+            timestamp: 1_700_000_000_000,
             payload: payload
         )
 
@@ -252,12 +307,14 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
         XCTAssertNotNil(decoded)
         XCTAssertEqual(decoded?.kind, .data)
         XCTAssertEqual(decoded?.sequenceNumber, 42)
-        XCTAssertEqual(decoded?.timestamp, 1700000000000)
+        XCTAssertEqual(decoded?.timestamp, 1_700_000_000_000)
         XCTAssertEqual(decoded?.payload, payload)
     }
 
     func testMoshDatagramDecodeUnalignedMemory() {
-        let original = MoshDatagram(kind: .data, sequenceNumber: 123456789, timestamp: 987654321, payload: Data("unaligned test".utf8))
+        let original = MoshDatagram(
+            kind: .data, sequenceNumber: 123_456_789, timestamp: 987_654_321,
+            payload: Data("unaligned test".utf8))
         let encoded = original.encode()
 
         // Prepend an odd number of bytes to force unaligned buffer slice
@@ -267,9 +324,35 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
         let slice = unalignedBuffer.subdata(in: 1..<unalignedBuffer.count)
         let decoded = MoshDatagram.decode(from: slice)
         XCTAssertNotNil(decoded)
-        XCTAssertEqual(decoded?.sequenceNumber, 123456789)
-        XCTAssertEqual(decoded?.timestamp, 987654321)
+        XCTAssertEqual(decoded?.sequenceNumber, 123_456_789)
+        XCTAssertEqual(decoded?.timestamp, 987_654_321)
         XCTAssertEqual(decoded?.payload, Data("unaligned test".utf8))
+    }
+
+    func testMockMoshDatagramChannelBuffersUntilStreamStartsAndIgnoresSendsAfterClose()
+        async throws
+    {
+        let channel = MockMoshDatagramChannel(remoteHost: "old.example", remotePort: 60_001)
+        let first = Data("first".utf8)
+        let second = Data("second".utf8)
+        channel.simulateInboundDatagram(first)
+        channel.simulateInboundDatagram(second)
+
+        let stream = channel.incomingDatagrams()
+        var iterator = stream.makeAsyncIterator()
+        let receivedFirst = try await iterator.next()
+        let receivedSecond = try await iterator.next()
+        XCTAssertEqual(receivedFirst, first)
+        XCTAssertEqual(receivedSecond, second)
+
+        try await channel.updateEndpoint(host: "new.example", port: 60_002)
+        XCTAssertEqual(channel.currentHost, "new.example")
+        XCTAssertEqual(channel.currentPort, 60_002)
+        await channel.close()
+        await channel.close()
+        try await channel.send(datagram: Data("ignored".utf8))
+        XCTAssertTrue(channel.isClosed)
+        XCTAssertTrue(channel.sentDatagrams.isEmpty)
     }
 
     func testMoshDatagramDecodeTooShortReturnsNil() {
@@ -277,18 +360,62 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
         XCTAssertNil(MoshDatagram.decode(from: shortData))
     }
 
+    func testMoshDatagramDecodeRejectsUnknownKindAndAcceptsEmptyPayload() {
+        var invalidKind = Data(repeating: 0, count: 17)
+        invalidKind[0] = 0xFF
+        XCTAssertNil(MoshDatagram.decode(from: invalidKind))
+
+        let headerOnly = MoshDatagram(kind: .keepalive, sequenceNumber: 7, timestamp: 9).encode()
+        XCTAssertEqual(
+            MoshDatagram.decode(from: headerOnly),
+            MoshDatagram(kind: .keepalive, sequenceNumber: 7, timestamp: 9))
+    }
+
+    func testLiveMoshDatagramChannelRequiresStartedConnectionToSend() async throws {
+        let channel = LiveMoshDatagramChannel(remoteHost: "127.0.0.1", remotePort: 60_001)
+        let incoming = channel.incomingDatagrams()
+        let receiveTask = Task {
+            var iterator = incoming.makeAsyncIterator()
+            _ = try await iterator.next()
+        }
+
+        do {
+            try await channel.send(datagram: Data("before start".utf8))
+            XCTFail("Sending before start should fail")
+        } catch let error as TransportError {
+            XCTAssertEqual(error, .networkUnavailable)
+        }
+
+        try await channel.start()
+        try await channel.send(datagram: Data("after start".utf8))
+        await channel.close()
+        await channel.close()
+        receiveTask.cancel()
+        do {
+            try await channel.send(datagram: Data("after close".utf8))
+            XCTFail("Sending after close should fail")
+        } catch let error as TransportError {
+            XCTAssertEqual(error, .networkUnavailable)
+        }
+    }
+
+    func testLiveMoshDatagramChannelSkipsSameEndpointUpdate() async throws {
+        let channel = LiveMoshDatagramChannel(remoteHost: "127.0.0.1", remotePort: 60_001)
+        try await channel.updateEndpoint(host: "127.0.0.1", port: 60_001)
+        await channel.close()
+    }
+
+    func testLiveMoshDatagramChannelEndpointUpdate() async throws {
+        let channel = LiveMoshDatagramChannel(remoteHost: "127.0.0.1", remotePort: 60_001)
+        try await channel.start()
+        try await channel.updateEndpoint(host: "127.0.0.1", port: 60_002)
+        await channel.close()
+    }
+
     // MARK: - MoshConnection Lifecycle and State Machine Tests
 
     func testMoshConnectionSendAndReceiveLifecycle() async throws {
-        let channel = MockMoshDatagramChannel(remoteHost: "192.168.1.50", remotePort: 60001)
-        let info = MoshSessionInfo(udpPort: 60001, sessionKey: "secretKey1234567890", pid: 2000)
-        let connection = MoshConnection(
-            sessionInfo: info,
-            remoteHostname: "192.168.1.50",
-            channel: channel
-        )
-
-        try await connection.start()
+        let (connection, channel) = try await makeStartedConnection()
         XCTAssertTrue(channel.isStarted)
 
         let state = await connection.moshState
@@ -306,7 +433,8 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
         XCTAssertEqual(sentPacket?.payload, Data("ls -la\n".utf8))
 
         // Receive simulated incoming UDP packet
-        let incoming = MoshDatagram(kind: .data, sequenceNumber: 10, payload: Data("file.txt\n".utf8))
+        let incoming = MoshDatagram(
+            kind: .data, sequenceNumber: 10, payload: Data("file.txt\n".utf8))
         channel.simulateInboundDatagram(incoming.encode())
 
         let event = try await iterator.next()
@@ -337,14 +465,12 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
     }
 
     func testMoshConnectionNetworkRoamingRejectsThirdPartyAddress() async throws {
-        let channel = MockMoshDatagramChannel(remoteHost: "198.51.100.1", remotePort: 60010)
-        let info = MoshSessionInfo(udpPort: 60010, sessionKey: "secretRoamingKey123", pid: 3000)
-        let connection = MoshConnection(
-            sessionInfo: info,
-            remoteHostname: "198.51.100.1",
-            channel: channel
+        let (connection, _) = try await makeStartedConnection(
+            host: "198.51.100.1",
+            port: 60010,
+            sessionKey: "secretRoamingKey123",
+            pid: 3000
         )
-        try await connection.start()
 
         let unauthorizedRoaming = NetworkRoamingState(
             currentInterface: .cellular,
@@ -361,14 +487,7 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
     }
 
     func testMoshConnectionDiscardsRawUnauthenticatedDatagrams() async throws {
-        let channel = MockMoshDatagramChannel(remoteHost: "192.168.1.50", remotePort: 60001)
-        let info = MoshSessionInfo(udpPort: 60001, sessionKey: "secretKey1234567890", pid: 2000)
-        let connection = MoshConnection(
-            sessionInfo: info,
-            remoteHostname: "192.168.1.50",
-            channel: channel
-        )
-        try await connection.start()
+        let (connection, channel) = try await makeStartedConnection()
         let stream = await connection.events()
         var iterator = stream.makeAsyncIterator()
 
@@ -395,16 +514,13 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
     // MARK: - Network Roaming Recovery Tests
 
     func testMoshConnectionNetworkRoamingRecovery() async throws {
-        let channel = MockMoshDatagramChannel(remoteHost: "198.51.100.1", remotePort: 60010)
-        let info = MoshSessionInfo(udpPort: 60010, sessionKey: "secretRoamingKey123", pid: 3000)
-        let connection = MoshConnection(
-            sessionInfo: info,
-            remoteHostname: "198.51.100.1",
-            channel: channel,
+        let (connection, channel) = try await makeStartedConnection(
+            host: "198.51.100.1",
+            port: 60010,
+            sessionKey: "secretRoamingKey123",
+            pid: 3000,
             initialRoamingState: NetworkRoamingState(currentInterface: .wifi)
         )
-
-        try await connection.start()
 
         // Observe state updates stream
         let stateStream = await connection.moshStateUpdates()
@@ -428,7 +544,8 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
 
         // Roaming probe datagram should have been sent
         guard let probePacketData = channel.sentDatagrams.last,
-              let probePacket = MoshDatagram.decode(from: probePacketData) else {
+            let probePacket = MoshDatagram.decode(from: probePacketData)
+        else {
             XCTFail("Expected roaming probe packet")
             return
         }
@@ -452,18 +569,14 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
     }
 
     func testMoshStateUpdatesRemoveObserverWhenConsumerTerminates() async throws {
-        let channel = MockMoshDatagramChannel(remoteHost: "192.168.1.50", remotePort: 60001)
-        let info = MoshSessionInfo(udpPort: 60001, sessionKey: "stateObserverKey123", pid: 4000)
-        let connection = MoshConnection(
-            sessionInfo: info,
-            remoteHostname: "192.168.1.50",
-            channel: channel
+        let (connection, _) = try await makeStartedConnection(
+            sessionKey: "stateObserverKey123",
+            pid: 4000
         )
 
-        try await connection.start()
         let updates = await connection.moshStateUpdates()
         let consumer = Task {
-            for await _ in updates { }
+            for await _ in updates {}
         }
         consumer.cancel()
         await consumer.value
@@ -471,14 +584,7 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
         await connection.close()
     }
     func testMoshConnectionStateStreamLifecycleAndContinuationCleanup() async throws {
-        let channel = MockMoshDatagramChannel(remoteHost: "192.168.1.50", remotePort: 60001)
-        let info = MoshSessionInfo(udpPort: 60001, sessionKey: "secretKey1234567890", pid: 2000)
-        let connection = MoshConnection(
-            sessionInfo: info,
-            remoteHostname: "192.168.1.50",
-            channel: channel
-        )
-        try await connection.start()
+        let (connection, _) = try await makeStartedConnection()
 
         let stateStream = await connection.moshStateUpdates()
         var iterator = stateStream.makeAsyncIterator()
@@ -501,14 +607,7 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
     }
 
     func testMoshConnectionResponsivenessReflectsConnectionStatus() async throws {
-        let channel = MockMoshDatagramChannel(remoteHost: "192.168.1.50", remotePort: 60001)
-        let info = MoshSessionInfo(udpPort: 60001, sessionKey: "secretKey1234567890", pid: 2000)
-        let connection = MoshConnection(
-            sessionInfo: info,
-            remoteHostname: "192.168.1.50",
-            channel: channel
-        )
-        try await connection.start()
+        let (connection, _) = try await makeStartedConnection()
 
         let responsiveWhileConnected = await connection.testResponsiveness()
         XCTAssertTrue(responsiveWhileConnected)
@@ -520,14 +619,7 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
     }
 
     func testMoshConnectionSendAndResizeAfterCloseThrowNetworkUnavailable() async throws {
-        let channel = MockMoshDatagramChannel(remoteHost: "192.168.1.50", remotePort: 60001)
-        let info = MoshSessionInfo(udpPort: 60001, sessionKey: "secretKey1234567890", pid: 2000)
-        let connection = MoshConnection(
-            sessionInfo: info,
-            remoteHostname: "192.168.1.50",
-            channel: channel
-        )
-        try await connection.start()
+        let (connection, _) = try await makeStartedConnection()
         await connection.close()
 
         do {
@@ -546,16 +638,10 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
     }
 
     func testMoshConnectionBuffersInboundEventsBeforeEventsSubscription() async throws {
-        let channel = MockMoshDatagramChannel(remoteHost: "192.168.1.50", remotePort: 60001)
-        let info = MoshSessionInfo(udpPort: 60001, sessionKey: "secretKey1234567890", pid: 2000)
-        let connection = MoshConnection(
-            sessionInfo: info,
-            remoteHostname: "192.168.1.50",
-            channel: channel
-        )
-        try await connection.start()
+        let (connection, channel) = try await makeStartedConnection()
 
-        let incoming = MoshDatagram(kind: .data, sequenceNumber: 1, payload: Data("buffered\n".utf8))
+        let incoming = MoshDatagram(
+            kind: .data, sequenceNumber: 1, payload: Data("buffered\n".utf8))
         channel.simulateInboundDatagram(incoming.encode())
 
         for _ in 0..<5 {
@@ -575,14 +661,7 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
     }
 
     func testMoshConnectionInboundTeardownPacketTriggersClose() async throws {
-        let channel = MockMoshDatagramChannel(remoteHost: "192.168.1.50", remotePort: 60001)
-        let info = MoshSessionInfo(udpPort: 60001, sessionKey: "secretKey1234567890", pid: 2000)
-        let connection = MoshConnection(
-            sessionInfo: info,
-            remoteHostname: "192.168.1.50",
-            channel: channel
-        )
-        try await connection.start()
+        let (connection, channel) = try await makeStartedConnection()
         let stream = await connection.events()
         var iterator = stream.makeAsyncIterator()
 
@@ -594,23 +673,11 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
         let event = try await iterator.next()
         XCTAssertEqual(event, .closed)
 
-        for _ in 0..<10 {
-            if await connection.moshState.isDisconnected { break }
-            await Task.yield()
-        }
-        let isDisconnected = await connection.moshState.isDisconnected
-        XCTAssertTrue(isDisconnected)
+        try await waitUntilDisconnected(connection)
     }
 
     func testMoshConnectionIgnoresControlDatagrams() async throws {
-        let channel = MockMoshDatagramChannel(remoteHost: "192.168.1.50", remotePort: 60001)
-        let info = MoshSessionInfo(udpPort: 60001, sessionKey: "secretKey1234567890", pid: 2000)
-        let connection = MoshConnection(
-            sessionInfo: info,
-            remoteHostname: "192.168.1.50",
-            channel: channel
-        )
-        try await connection.start()
+        let (connection, channel) = try await makeStartedConnection()
         let stream = await connection.events()
         var iterator = stream.makeAsyncIterator()
 
@@ -618,8 +685,10 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
 
         channel.simulateInboundDatagram(MoshDatagram(kind: .keepalive, sequenceNumber: 1).encode())
         channel.simulateInboundDatagram(MoshDatagram(kind: .resize, sequenceNumber: 2).encode())
-        channel.simulateInboundDatagram(MoshDatagram(kind: .roamingProbe, sequenceNumber: 3).encode())
-        channel.simulateInboundDatagram(MoshDatagram(kind: .data, sequenceNumber: 4, payload: Data("live\n".utf8)).encode())
+        channel.simulateInboundDatagram(
+            MoshDatagram(kind: .roamingProbe, sequenceNumber: 3).encode())
+        channel.simulateInboundDatagram(
+            MoshDatagram(kind: .data, sequenceNumber: 4, payload: Data("live\n".utf8)).encode())
 
         let event = try await iterator.next()
         guard case .bytes(let bytes) = event else {
@@ -632,36 +701,30 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
     }
 
     func testMoshConnectionChannelErrorTriggersDisconnectedStateAndYieldsError() async throws {
-        let channel = FailingMoshDatagramChannel()
-        let info = MoshSessionInfo(udpPort: 60001, sessionKey: "secretKey1234567890", pid: 2000)
-        let connection = MoshConnection(
-            sessionInfo: info,
-            remoteHostname: "192.168.1.50",
-            channel: channel
-        )
-        try await connection.start()
+        let connection = try await makeStartedConnection(channel: FailingMoshDatagramChannel())
         let stream = await connection.events()
         var iterator = stream.makeAsyncIterator()
 
         let event = try await iterator.next()
         XCTAssertEqual(event, .error(.networkUnavailable))
 
-        for _ in 0..<10 {
-            if await connection.moshState.isDisconnected { break }
-            await Task.yield()
-        }
-        let isDisconnected = await connection.moshState.isDisconnected
-        XCTAssertTrue(isDisconnected)
+        try await waitUntilDisconnected(connection)
     }
 
     private struct MockChannelFailure: Error, Equatable {}
 
     private final class FailingMoshDatagramChannel: MoshDatagramChannel, @unchecked Sendable {
+        let errorToThrow: Error
+
+        init(errorToThrow: Error = MockChannelFailure()) {
+            self.errorToThrow = errorToThrow
+        }
+
         func start() async throws {}
         func send(datagram: Data) async throws {}
         func incomingDatagrams() -> AsyncThrowingStream<Data, Error> {
             AsyncThrowingStream { continuation in
-                continuation.finish(throwing: MockChannelFailure())
+                continuation.finish(throwing: self.errorToThrow)
             }
         }
         func updateEndpoint(host: String, port: UInt16) async throws {}
@@ -670,13 +733,13 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
 
     // MARK: - LiveMoshTransport Tests
 
-    private final class MockSSHConnectionWithExecutor: SSHConnection, SSHCommandExecuting, @unchecked Sendable {
-        private let continuation: AsyncThrowingStream<TerminalEvent, Error>.Continuation?
+    private final class MockSSHConnectionWithExecutor: SSHConnection, SSHCommandExecuting,
+        @unchecked Sendable
+    {
         let commandHandler: @Sendable (String) throws -> SSHCommandResult
         private(set) var isClosed: Bool = false
 
         init(commandHandler: @escaping @Sendable (String) throws -> SSHCommandResult) {
-            self.continuation = nil
             self.commandHandler = commandHandler
         }
 
@@ -694,7 +757,9 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
             try commandHandler(command)
         }
 
-        func executeCommand(_ command: String, timeout: TimeInterval?, maxOutputBytes: Int?) async throws -> SSHCommandResult {
+        func executeCommand(_ command: String, timeout: TimeInterval?, maxOutputBytes: Int?)
+            async throws -> SSHCommandResult
+        {
             try commandHandler(command)
         }
     }
@@ -723,7 +788,7 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
         }
 
         let mockSSHTransport = MockSSHTransport(connection: mockSSHConnection)
-        let channelBox = LockedBox<MockMoshDatagramChannel>()
+        let channelBox = AtomicBox<MockMoshDatagramChannel?>(nil)
 
         let moshTransport = LiveMoshTransport(
             sshTransport: mockSSHTransport,
@@ -745,7 +810,9 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
 
         struct AlwaysTrust: HostTrustEvaluator {
             func status(for challenge: HostKeyChallenge) async -> TrustStatus { .trusted }
-            func evaluate(_ challenge: HostKeyChallenge) async -> TrustDecision { .trustPermanently }
+            func evaluate(_ challenge: HostKeyChallenge) async -> TrustDecision {
+                .trustPermanently
+            }
         }
 
         let connection = try await moshTransport.connect(
@@ -777,34 +844,11 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
 
     // MARK: - Additional MoshConnection Behavioral Tests
 
-    private final class MockFailingMoshDatagramChannel: MoshDatagramChannel, @unchecked Sendable {
-        let errorToThrow: Error
-
-        init(errorToThrow: Error = TransportError.networkUnavailable) {
-            self.errorToThrow = errorToThrow
-        }
-
-        func start() async throws {}
-        func send(datagram: Data) async throws {}
-        func incomingDatagrams() -> AsyncThrowingStream<Data, Error> {
-            AsyncThrowingStream { cont in
-                cont.finish(throwing: self.errorToThrow)
-            }
-        }
-        func updateEndpoint(host: String, port: UInt16) async throws {}
-        func close() async {}
-    }
-
     func testMoshConnectionResponsivenessAndClosedErrorHandling() async throws {
-        let channel = MockMoshDatagramChannel(remoteHost: "192.168.1.50", remotePort: 60001)
-        let info = MoshSessionInfo(udpPort: 60001, sessionKey: "responsivenessTestKey", pid: 5000)
-        let connection = MoshConnection(
-            sessionInfo: info,
-            remoteHostname: "192.168.1.50",
-            channel: channel
+        let (connection, _) = try await makeStartedConnection(
+            sessionKey: "responsivenessTestKey",
+            pid: 5000
         )
-
-        try await connection.start()
         let isResponsive = await connection.testResponsiveness()
         XCTAssertTrue(isResponsive)
 
@@ -830,15 +874,10 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
     }
 
     func testMoshConnectionPendingEventsDrainedOnEventsCall() async throws {
-        let channel = MockMoshDatagramChannel(remoteHost: "192.168.1.50", remotePort: 60001)
-        let info = MoshSessionInfo(udpPort: 60001, sessionKey: "pendingEventsTestKey", pid: 5001)
-        let connection = MoshConnection(
-            sessionInfo: info,
-            remoteHostname: "192.168.1.50",
-            channel: channel
+        let (connection, channel) = try await makeStartedConnection(
+            sessionKey: "pendingEventsTestKey",
+            pid: 5001
         )
-
-        try await connection.start()
 
         let datagram = MoshDatagram(kind: .data, sequenceNumber: 1, payload: Data("buffered".utf8))
         channel.simulateInboundDatagram(datagram.encode())
@@ -860,18 +899,14 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
     }
 
     func testMoshConnectionAuxiliaryDatagramsAndTeardown() async throws {
-        let channel = MockMoshDatagramChannel(remoteHost: "192.168.1.50", remotePort: 60001)
-        let info = MoshSessionInfo(udpPort: 60001, sessionKey: "auxDatagramTestKey", pid: 5002)
-        let connection = MoshConnection(
-            sessionInfo: info,
-            remoteHostname: "192.168.1.50",
-            channel: channel
+        let (connection, channel) = try await makeStartedConnection(
+            sessionKey: "auxDatagramTestKey",
+            pid: 5002
         )
 
-        try await connection.start()
-
         channel.simulateInboundDatagram(MoshDatagram(kind: .keepalive, sequenceNumber: 2).encode())
-        channel.simulateInboundDatagram(MoshDatagram(kind: .roamingProbe, sequenceNumber: 3).encode())
+        channel.simulateInboundDatagram(
+            MoshDatagram(kind: .roamingProbe, sequenceNumber: 3).encode())
         channel.simulateInboundDatagram(MoshDatagram(kind: .resize, sequenceNumber: 4).encode())
 
         for _ in 0..<5 {
@@ -881,42 +916,18 @@ final class MoshBootstrapAndTransportTests: XCTestCase {
         XCTAssertEqual(activeState, .connected)
 
         channel.simulateInboundDatagram(MoshDatagram(kind: .teardown, sequenceNumber: 5).encode())
-
-        var observedDisconnected = false
-        for _ in 0..<20 {
-            let state = await connection.moshState
-            if case .disconnected = state {
-                observedDisconnected = true
-                break
-            }
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
-        XCTAssertTrue(observedDisconnected)
+        try await waitUntilDisconnected(connection)
 
         await connection.close()
     }
 
     func testMoshConnectionChannelErrorTriggersTeardown() async throws {
-        let channel = MockFailingMoshDatagramChannel(errorToThrow: TransportError.networkUnavailable)
-        let info = MoshSessionInfo(udpPort: 60001, sessionKey: "errorChannelTestKey", pid: 5003)
-        let connection = MoshConnection(
-            sessionInfo: info,
-            remoteHostname: "192.168.1.50",
-            channel: channel
+        let connection = try await makeStartedConnection(
+            sessionKey: "errorChannelTestKey",
+            pid: 5003,
+            channel: FailingMoshDatagramChannel(errorToThrow: TransportError.networkUnavailable)
         )
-
-        try await connection.start()
-
-        var observedDisconnected = false
-        for _ in 0..<20 {
-            let state = await connection.moshState
-            if case .disconnected = state {
-                observedDisconnected = true
-                break
-            }
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
-        XCTAssertTrue(observedDisconnected)
+        try await waitUntilDisconnected(connection)
 
         await connection.close()
     }

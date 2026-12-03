@@ -1,8 +1,9 @@
 import Foundation
+import ShhCore
+
 #if canImport(FileProvider)
 import FileProvider
 #endif
-import ShhCore
 
 /// Errors raised during File Provider domain management and shared catalog operations.
 public enum FileProviderManagerError: LocalizedError, Equatable {
@@ -15,9 +16,11 @@ public enum FileProviderManagerError: LocalizedError, Equatable {
     public var errorDescription: String? {
         switch self {
         case .unsupportedMoshHost(let hostName):
-            return "Host '\(hostName)' uses Mosh-only transport. File Provider requires SSH/SFTP and does not support Mosh."
+            return
+                "Host '\(hostName)' uses Mosh-only transport. File Provider requires SSH/SFTP and does not support Mosh."
         case .containerUnavailable(let group):
-            return "Shared App Group container '\(group)' is unavailable. Hosts remain available from local storage. Check App Group entitlements and code signing."
+            return
+                "Shared App Group container '\(group)' is unavailable. Hosts remain available from local storage. Check App Group entitlements and code signing."
         case .domainRegistrationFailed(let domain, let reason):
             return "Failed to register Files domain '\(domain)': \(reason)"
         case .domainRemovalFailed(let domain, let reason):
@@ -128,7 +131,9 @@ public final class FileProviderManagerHelper: @unchecked Sendable {
     public var localContainerURL: URL {
         if let customLocalContainerURL { return customLocalContainerURL }
         if let customContainerURL { return customContainerURL }
-        let applicationSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        let applicationSupport = FileManager.default.urls(
+            for: .applicationSupportDirectory, in: .userDomainMask
+        ).first!
         return applicationSupport.appendingPathComponent("Shh", isDirectory: true)
     }
 
@@ -159,7 +164,8 @@ public final class FileProviderManagerHelper: @unchecked Sendable {
             return CatalogPersistenceReadResult(state: .notFound)
         }
         guard let data = try? Data(contentsOf: url),
-              let snapshot = try? decoder.decode(CatalogSnapshot.self, from: data) else {
+            let snapshot = try? decoder.decode(CatalogSnapshot.self, from: data)
+        else {
             return CatalogPersistenceReadResult(state: .invalid)
         }
         return CatalogPersistenceReadResult(state: .valid, snapshot: snapshot)
@@ -190,7 +196,9 @@ public final class FileProviderManagerHelper: @unchecked Sendable {
     /// Synchronizes catalog snapshot and known hosts atomically into local and,
     /// when available, shared storage. No data is removed on access failure.
     @discardableResult
-    public func syncSharedState(snapshot: CatalogSnapshot, trustRecords: [TrustRecord] = []) throws -> Bool {
+    public func syncSharedState(snapshot: CatalogSnapshot, trustRecords: [TrustRecord] = []) throws
+        -> Bool
+    {
         let snapshotData = try encoder.encode(snapshot)
         let trustData = try encoder.encode(trustRecords)
         var didWrite = false
@@ -212,7 +220,9 @@ public final class FileProviderManagerHelper: @unchecked Sendable {
     /// Writes only the local fallback. Used after a shared decode/access error
     /// so an explicit user edit cannot overwrite an unreadable existing catalog.
     @discardableResult
-    public func syncLocalState(snapshot: CatalogSnapshot, trustRecords: [TrustRecord] = []) throws -> Bool {
+    public func syncLocalState(snapshot: CatalogSnapshot, trustRecords: [TrustRecord] = []) throws
+        -> Bool
+    {
         let snapshotData = try encoder.encode(snapshot)
         let trustData = try encoder.encode(trustRecords)
         try write(snapshotData: snapshotData, trustData: trustData, in: localContainerURL)
@@ -221,14 +231,19 @@ public final class FileProviderManagerHelper: @unchecked Sendable {
 
     private func write(snapshotData: Data, trustData: Data, in base: URL) throws {
         let catalogsDirectory = base.appendingPathComponent("catalogs", isDirectory: true)
-        try FileManager.default.createDirectory(at: catalogsDirectory, withIntermediateDirectories: true)
-        try snapshotData.write(to: catalogsDirectory.appendingPathComponent("snapshot.json"), options: .atomic)
-        try trustData.write(to: catalogsDirectory.appendingPathComponent("known_hosts.json"), options: .atomic)
+        try FileManager.default.createDirectory(
+            at: catalogsDirectory, withIntermediateDirectories: true)
+        try snapshotData.write(
+            to: catalogsDirectory.appendingPathComponent("snapshot.json"), options: .atomic)
+        try trustData.write(
+            to: catalogsDirectory.appendingPathComponent("known_hosts.json"), options: .atomic)
     }
 
     /// Returns true if either persistence location contains a snapshot file.
     public var hasPersistedSnapshot: Bool {
-        if let shared = containerURL, FileManager.default.fileExists(atPath: catalogURL(in: shared).path) {
+        if let shared = containerURL,
+            FileManager.default.fileExists(atPath: catalogURL(in: shared).path)
+        {
             return true
         }
         return FileManager.default.fileExists(atPath: catalogURL(in: localContainerURL).path)
@@ -242,7 +257,8 @@ public final class FileProviderManagerHelper: @unchecked Sendable {
     /// Loads trusted host keys from shared storage, then local fallback.
     public func loadSharedTrustRecords() -> [TrustRecord]? {
         if let shared = containerURL,
-           let records = readTrustRecords(in: shared) {
+            let records = readTrustRecords(in: shared)
+        {
             return records
         }
         return readTrustRecords(in: localContainerURL)
@@ -253,7 +269,9 @@ public final class FileProviderManagerHelper: @unchecked Sendable {
         return try? decoder.decode([TrustRecord].self, from: data)
     }
 
-    public func exportCatalogToSharedContainer(snapshot: CatalogSnapshot, trustRecords: [TrustRecord] = []) throws {
+    public func exportCatalogToSharedContainer(
+        snapshot: CatalogSnapshot, trustRecords: [TrustRecord] = []
+    ) throws {
         _ = try syncSharedState(snapshot: snapshot, trustRecords: trustRecords)
     }
 
@@ -263,15 +281,32 @@ public final class FileProviderManagerHelper: @unchecked Sendable {
     }
 
     #if canImport(FileProvider)
+    private func fileProviderDomain(for host: ShhCore.Host) -> NSFileProviderDomain {
+        NSFileProviderDomain(
+            identifier: NSFileProviderDomainIdentifier(host.id.uuidString),
+            displayName: host.name
+        )
+    }
+
+    private func isEntitlementOrSigningError(_ error: Error) -> Bool {
+        let errorText = error.localizedDescription
+        let nsError = error as NSError
+        let lower = errorText.lowercased()
+        return lower.contains("entitlement")
+            || lower.contains("code signing")
+            || lower.contains("provisioning")
+            || lower.contains("not permitted")
+            || (nsError.domain == NSCocoaErrorDomain
+                && (nsError.code == 4097 || nsError.code == 4099))
+            || errorText.contains("com.apple.developer.fileprovider")
+    }
+
     /// Registers an NSFileProviderDomain for a configured SSH Host.
     public func registerDomain(for host: ShhCore.Host) async throws {
         if case .mosh = host.connection {
             throw FileProviderManagerError.unsupportedMoshHost(host.name)
         }
-        let domain = NSFileProviderDomain(
-            identifier: NSFileProviderDomainIdentifier(host.id.uuidString),
-            displayName: host.name
-        )
+        let domain = fileProviderDomain(for: host)
         do {
             if let customAdder = customDomainAdder {
                 try await customAdder(domain)
@@ -280,25 +315,18 @@ public final class FileProviderManagerHelper: @unchecked Sendable {
             }
         } catch {
             let errorText = error.localizedDescription
-            let nsError = error as NSError
-            let lower = errorText.lowercased()
-            if lower.contains("entitlement") || lower.contains("code signing") ||
-                lower.contains("provisioning") || lower.contains("not permitted") ||
-                (nsError.domain == NSCocoaErrorDomain && (nsError.code == 4097 || nsError.code == 4099)) ||
-                errorText.contains("com.apple.developer.fileprovider") {
+            if isEntitlementOrSigningError(error) {
                 throw FileProviderManagerError.missingEntitlementOrSigning(
                     "Missing File Provider entitlement or valid provisioning profile: \(errorText)"
                 )
             }
-            throw FileProviderManagerError.domainRegistrationFailed(domain: host.name, reason: errorText)
+            throw FileProviderManagerError.domainRegistrationFailed(
+                domain: host.name, reason: errorText)
         }
     }
 
     public func unregisterDomain(for host: ShhCore.Host) async throws {
-        let domain = NSFileProviderDomain(
-            identifier: NSFileProviderDomainIdentifier(host.id.uuidString),
-            displayName: host.name
-        )
+        let domain = fileProviderDomain(for: host)
         do {
             if let customRemover = customDomainRemover {
                 try await customRemover(domain)
@@ -307,8 +335,7 @@ public final class FileProviderManagerHelper: @unchecked Sendable {
             }
         } catch {
             let errorText = error.localizedDescription
-            let lower = errorText.lowercased()
-            if lower.contains("entitlement") || lower.contains("code signing") || lower.contains("not permitted") {
+            if isEntitlementOrSigningError(error) {
                 throw FileProviderManagerError.missingEntitlementOrSigning(
                     "Missing entitlement to remove domain '\(host.name)': \(errorText)"
                 )

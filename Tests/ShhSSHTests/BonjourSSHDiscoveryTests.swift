@@ -72,27 +72,26 @@ final class MockBonjourBrowser: BonjourServiceBrowsing, @unchecked Sendable {
     }
 }
 
-final class LockedBonjourEndpoint: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: NWEndpoint?
-
-    func store(_ endpoint: NWEndpoint) {
-        lock.withLock {
-            value = endpoint
-        }
-    }
-
-    func load() -> NWEndpoint? {
-        lock.withLock { value }
-    }
-}
-
 final class MockBonjourBrowserStore: @unchecked Sendable {
     var browsers: [MockBonjourBrowser] = []
 }
 #endif
 
 final class BonjourSSHDiscoveryTests: XCTestCase {
+
+    @MainActor
+    private func assertState(
+        _ discovery: BonjourSSHDiscovery,
+        equals expected: BonjourDiscoveryState,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws {
+        for _ in 0..<20 {
+            if discovery.state == expected { break }
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(discovery.state, expected, file: file, line: line)
+    }
 
     @MainActor
     private func waitForResolvedPort(
@@ -111,7 +110,6 @@ final class BonjourSSHDiscoveryTests: XCTestCase {
     }
 
     func testDiscoveredSSHServiceModelCreation() throws {
-        // Basic init with defaults
         let pi = DiscoveredSSHService(name: "raspberrypi")
         XCTAssertEqual(pi.id, "raspberrypi")
         XCTAssertEqual(pi.name, "raspberrypi")
@@ -119,7 +117,6 @@ final class BonjourSSHDiscoveryTests: XCTestCase {
         XCTAssertEqual(pi.port, 22)
         XCTAssertEqual(pi.domain, "local.")
 
-        // Custom ID and port
         let server = DiscoveredSSHService(
             id: "server-custom-id",
             name: "ubuntu-server",
@@ -133,26 +130,20 @@ final class BonjourSSHDiscoveryTests: XCTestCase {
         XCTAssertEqual(server.port, 2222)
         XCTAssertEqual(server.domain, "internal.")
 
-        // Name with spaces sanitized for default hostname
         let mac = DiscoveredSSHService(name: "Mac mini")
         XCTAssertEqual(mac.name, "Mac mini")
         XCTAssertEqual(mac.hostname, "Mac-mini.local")
         XCTAssertEqual(mac.port, 22)
 
-        // Domain normalization without trailing dot
         let dom = DiscoveredSSHService(name: "homelab", domain: "local")
         XCTAssertEqual(dom.domain, "local.")
         XCTAssertEqual(dom.hostname, "homelab.local")
 
-        // Name already containing .local suffix
         let alreadyLocal = DiscoveredSSHService(name: "node.local")
         XCTAssertEqual(alreadyLocal.hostname, "node.local")
 
-        // Codable roundtrip
-        let encoder = JSONEncoder()
-        let data = try encoder.encode(server)
-        let decoder = JSONDecoder()
-        let decoded = try decoder.decode(DiscoveredSSHService.self, from: data)
+        let data = try JSONEncoder().encode(server)
+        let decoded = try JSONDecoder().decode(DiscoveredSSHService.self, from: data)
         XCTAssertEqual(decoded, server)
         XCTAssertEqual(decoded.hashValue, server.hashValue)
     }
@@ -230,17 +221,22 @@ final class BonjourSSHDiscoveryTests: XCTestCase {
         browser.start(
             queue: DispatchQueue(label: "com.ervinpopescu.shh.bonjour-test-browser")
         ) { endpoints in
-            guard let endpoint = endpoints.first(where: { endpoint in
-                guard case let .service(name, type, domain, _) = endpoint else { return false }
-                return name == serviceName && type == "_ssh._tcp" && domain == "local."
-            }) else { return }
+            guard
+                let endpoint = endpoints.first(where: { endpoint in
+                    guard case .service(let name, let type, let domain, _) = endpoint else {
+                        return false
+                    }
+                    return name == serviceName && type == "_ssh._tcp" && domain == "local."
+                })
+            else { return }
             let service = DiscoveredSSHService(endpoint: endpoint)
             XCTAssertEqual(service?.name, serviceName)
             XCTAssertEqual(service?.hostname, "\(serviceName).local")
             XCTAssertEqual(service?.port, 22)
             XCTAssertEqual(service?.domain, "local.")
             endpointForwarded.fulfill()
-        } onStateChanged: { _ in }
+        } onStateChanged: { _ in
+        }
         defer { browser.cancel() }
 
         await fulfillment(of: [endpointForwarded], timeout: 5.0)
@@ -259,8 +255,9 @@ final class BonjourSSHDiscoveryTests: XCTestCase {
         let resolutionApplied = expectation(description: "Bonjour resolution is applied")
         let observation = discovery.$discoveredServices.sink { services in
             guard let service = services.first,
-                  service.hostname == "schweiz.local",
-                  service.port == 2201 else { return }
+                service.hostname == "schweiz.local",
+                service.port == 2201
+            else { return }
             resolutionApplied.fulfill()
         }
         defer { observation.cancel() }
@@ -317,8 +314,10 @@ final class BonjourSSHDiscoveryTests: XCTestCase {
         XCTAssertEqual(discovery.discoveredServices[0].port, 2201)
 
         browser.simulateResults([
-            NWEndpoint.service(name: "schweiz", type: "_ssh._tcp", domain: "local.", interface: nil),
-            NWEndpoint.service(name: "another", type: "_ssh._tcp", domain: "local.", interface: nil)
+            NWEndpoint.service(
+                name: "schweiz", type: "_ssh._tcp", domain: "local.", interface: nil),
+            NWEndpoint.service(
+                name: "another", type: "_ssh._tcp", domain: "local.", interface: nil),
         ])
         try await Task.sleep(nanoseconds: 50_000_000)
 
@@ -339,8 +338,10 @@ final class BonjourSSHDiscoveryTests: XCTestCase {
         )
 
         discovery.startDiscovery()
-        let ep1 = NWEndpoint.service(name: "nas", type: "_ssh._tcp", domain: "local.", interface: nil)
-        let ep2 = NWEndpoint.service(name: "nas", type: "_ssh._tcp", domain: "local.", interface: nil)
+        let ep1 = NWEndpoint.service(
+            name: "nas", type: "_ssh._tcp", domain: "local.", interface: nil)
+        let ep2 = NWEndpoint.service(
+            name: "nas", type: "_ssh._tcp", domain: "local.", interface: nil)
         browser.simulateResults([ep1, ep2])
         try await Task.sleep(nanoseconds: 50_000_000)
 
@@ -351,10 +352,13 @@ final class BonjourSSHDiscoveryTests: XCTestCase {
     #endif
 
     func testDeduplication() {
-        let s1 = DiscoveredSSHService(id: "s1@en0", name: "raspberrypi", hostname: "raspberrypi.local", port: 22)
-        let s2 = DiscoveredSSHService(id: "s1@en1", name: "raspberrypi", hostname: "raspberrypi.local", port: 22)
+        let s1 = DiscoveredSSHService(
+            id: "s1@en0", name: "raspberrypi", hostname: "raspberrypi.local", port: 22)
+        let s2 = DiscoveredSSHService(
+            id: "s1@en1", name: "raspberrypi", hostname: "raspberrypi.local", port: 22)
         let s3 = DiscoveredSSHService(name: "macbook", hostname: "macbook.local", port: 22)
-        let s4 = DiscoveredSSHService(name: "raspberrypi", hostname: "raspberrypi.local", port: 2222) // Different port
+        let s4 = DiscoveredSSHService(
+            name: "raspberrypi", hostname: "raspberrypi.local", port: 2222)  // Different port
 
         let deduplicated = DiscoveredSSHService.deduplicate([s1, s2, s3, s4])
 
@@ -410,17 +414,15 @@ final class BonjourSSHDiscoveryTests: XCTestCase {
         XCTAssertEqual(discovery.state, .starting)
 
         browser.simulateState(.setup)
-        try await Task.sleep(nanoseconds: 10_000_000)
-        XCTAssertEqual(discovery.state, .starting)
+        try await assertState(discovery, equals: .starting)
 
         browser.simulateState(.ready)
-        try await Task.sleep(nanoseconds: 10_000_000)
-        XCTAssertEqual(discovery.state, .searching)
+        try await assertState(discovery, equals: .searching)
         XCTAssertTrue(discovery.isSearching)
 
         browser.simulateState(.waiting(.posix(.ENETDOWN)))
         try await Task.sleep(nanoseconds: 10_000_000)
-        if case let .waiting(message) = discovery.state {
+        if case .waiting(let message) = discovery.state {
             XCTAssertFalse(message.isEmpty)
         } else {
             XCTFail("Expected waiting state")
@@ -429,7 +431,7 @@ final class BonjourSSHDiscoveryTests: XCTestCase {
 
         browser.simulateState(.failed(.posix(.ECONNABORTED)))
         try await Task.sleep(nanoseconds: 10_000_000)
-        if case let .failed(message) = discovery.state {
+        if case .failed(let message) = discovery.state {
             XCTAssertFalse(message.isEmpty)
         } else {
             XCTFail("Expected failed state")
@@ -438,7 +440,7 @@ final class BonjourSSHDiscoveryTests: XCTestCase {
 
         browser.simulateState(.failed(.posix(.EPERM)))
         try await Task.sleep(nanoseconds: 10_000_000)
-        if case let .failed(message) = discovery.state {
+        if case .failed(let message) = discovery.state {
             XCTAssertTrue(message.contains("Local Network access is denied"))
         } else {
             XCTFail("Expected denied access state")
@@ -479,8 +481,7 @@ final class BonjourSSHDiscoveryTests: XCTestCase {
         XCTAssertEqual(discovery.state, .starting)
 
         browserStore.browsers[1].simulateState(.ready)
-        try await Task.sleep(nanoseconds: 10_000_000)
-        XCTAssertEqual(discovery.state, .searching)
+        try await assertState(discovery, equals: .searching)
         discovery.stopDiscovery()
     }
     #endif
@@ -490,11 +491,11 @@ final class BonjourSSHDiscoveryTests: XCTestCase {
     func testMockBrowserDiscoveryWorkflow() async throws {
         var createdBrowsers: [MockBonjourBrowser] = []
         let factory: @Sendable () -> any BonjourServiceBrowsing = {
-            let b = MockBonjourBrowser()
+            let browser = MockBonjourBrowser()
             Task { @MainActor in
-                createdBrowsers.append(b)
+                createdBrowsers.append(browser)
             }
-            return b
+            return browser
         }
 
         let discovery = BonjourSSHDiscovery(browserFactory: factory)
@@ -503,40 +504,35 @@ final class BonjourSSHDiscoveryTests: XCTestCase {
         discovery.startDiscovery()
         XCTAssertTrue(discovery.isSearching)
 
-        // Yield to allow browser creation on MainActor
         try await Task.sleep(nanoseconds: 50_000_000)
         XCTAssertEqual(createdBrowsers.count, 1)
         let mockBrowser = createdBrowsers[0]
         XCTAssertEqual(mockBrowser.startCallCount, 1)
 
-        // Simulate discovering endpoints (including a duplicate across interfaces)
-        let ep1 = NWEndpoint.service(name: "rpi", type: "_ssh._tcp", domain: "local.", interface: nil)
-        let ep2 = NWEndpoint.service(name: "rpi", type: "_ssh._tcp", domain: "local.", interface: nil)
-        let ep3 = NWEndpoint.service(name: "macmini", type: "_ssh._tcp", domain: "local.", interface: nil)
+        let ep1 = NWEndpoint.service(
+            name: "rpi", type: "_ssh._tcp", domain: "local.", interface: nil)
+        let ep2 = NWEndpoint.service(
+            name: "rpi", type: "_ssh._tcp", domain: "local.", interface: nil)
+        let ep3 = NWEndpoint.service(
+            name: "macmini", type: "_ssh._tcp", domain: "local.", interface: nil)
 
         mockBrowser.simulateResults([ep1, ep2, ep3])
-
-        // Yield to allow Task dispatch to MainActor
         try await Task.sleep(nanoseconds: 50_000_000)
 
         XCTAssertEqual(discovery.discoveredServices.count, 2)
         XCTAssertEqual(discovery.discoveredServices.map { $0.name }, ["macmini", "rpi"])
 
-        // Test browser cancellation via state update
         mockBrowser.simulateState(.cancelled)
         try await Task.sleep(nanoseconds: 50_000_000)
         XCTAssertFalse(discovery.isSearching)
 
-        // Stop discovery explicitly
         discovery.stopDiscovery()
         XCTAssertFalse(discovery.isSearching)
         XCTAssertEqual(mockBrowser.cancelCallCount, 1)
 
-        // Safe mock/stop calls: repeat stop
         discovery.stopDiscovery()
         XCTAssertEqual(mockBrowser.cancelCallCount, 1)
 
-        // Restart creates second browser instance
         discovery.startDiscovery()
         XCTAssertTrue(discovery.isSearching)
         try await Task.sleep(nanoseconds: 50_000_000)
@@ -633,8 +629,8 @@ final class BonjourSSHDiscoveryTests: XCTestCase {
         let discovery = BonjourSSHDiscovery()
         let services = [
             DiscoveredSSHService(name: "server1"),
-            DiscoveredSSHService(name: "server1"), // duplicate
-            DiscoveredSSHService(name: "alpha")
+            DiscoveredSSHService(name: "server1"),  // duplicate
+            DiscoveredSSHService(name: "alpha"),
         ]
 
         discovery.updateDiscoveredServices(services)

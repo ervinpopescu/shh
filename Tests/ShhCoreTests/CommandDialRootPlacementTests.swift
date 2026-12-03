@@ -29,8 +29,7 @@ final class CommandDialRootPlacementTests: XCTestCase {
         for placement in CommandDialPlacement.allCases {
             for (bounds, insets, center) in cases {
                 let root = DialRadialLayout.cornerFitting(
-                    center: placement == .trailing
-                        ? center : CGPoint(x: bounds.width - center.x, y: center.y),
+                    center: mirroredCenter(center, for: placement, in: bounds),
                     preferredRadius: 112, minimumRadius: 0, itemRadius: 35,
                     itemSize: CGSize(width: 44, height: 44), count: model.roots.count,
                     placement: placement, bounds: bounds, safeAreaInsets: insets,
@@ -74,8 +73,7 @@ final class CommandDialRootPlacementTests: XCTestCase {
         for placement in CommandDialPlacement.allCases {
             for count in nestedCounts {
                 let child = DialRadialLayout.inwardFan(
-                    center: placement == .trailing
-                        ? parent : CGPoint(x: bounds.width - parent.x, y: parent.y),
+                    center: mirroredCenter(parent, for: placement, in: bounds),
                     preferredRadius: 142, itemRadius: 35,
                     itemSize: CGSize(width: 44, height: 44), count: count,
                     placement: placement, bounds: bounds, safeAreaInsets: insets,
@@ -111,20 +109,17 @@ final class CommandDialRootPlacementTests: XCTestCase {
 
         for placement in CommandDialPlacement.allCases {
             for layoutCase in cases {
-                let bounds = layoutCase.bounds
-                let insets = layoutCase.insets
-                let center = layoutCase.center
-                let itemSize = layoutCase.itemSize
                 let root = DialRadialLayout.cornerFitting(
-                    center: placement == .trailing
-                        ? center : CGPoint(x: bounds.width - center.x, y: center.y),
+                    center: mirroredCenter(
+                        layoutCase.center, for: placement, in: layoutCase.bounds),
                     preferredRadius: 142, minimumRadius: 0, itemRadius: 35,
-                    itemSize: itemSize, count: model.roots.count,
-                    placement: placement, bounds: bounds, safeAreaInsets: insets,
+                    itemSize: layoutCase.itemSize, count: model.roots.count,
+                    placement: placement, bounds: layoutCase.bounds,
+                    safeAreaInsets: layoutCase.insets,
                     requireSeparatedTargets: true)
                 try assertValidHierarchy(
-                    nodes: model.roots, layout: root, itemSize: itemSize,
-                    placement: placement, bounds: bounds, insets: insets)
+                    nodes: model.roots, layout: root, itemSize: layoutCase.itemSize,
+                    placement: placement, bounds: layoutCase.bounds, insets: layoutCase.insets)
             }
         }
     }
@@ -235,6 +230,14 @@ final class CommandDialRootPlacementTests: XCTestCase {
         let insets: DialLayoutInsets
         let center: CGPoint
         let itemSize: CGSize
+    }
+
+    private func mirroredCenter(
+        _ center: CGPoint,
+        for placement: CommandDialPlacement,
+        in bounds: CGSize
+    ) -> CGPoint {
+        placement == .trailing ? center : CGPoint(x: bounds.width - center.x, y: center.y)
     }
 
     private func descendants(of nodes: [DialNode]) -> [DialNode] {

@@ -1,61 +1,73 @@
-import SwiftUI
-import XCTest
-@testable import Shh
 import ShhCore
 import ShhTerminal
+import SwiftUI
+import XCTest
 
-private actor LifecycleGate {
-    private var isOpen = false
-    private var waiters: [CheckedContinuation<Void, Never>] = []
-
-    func wait() async {
-        if isOpen { return }
-        await withCheckedContinuation { continuation in
-            waiters.append(continuation)
-        }
-    }
-
-    func open() {
-        isOpen = true
-        waiters.forEach { $0.resume() }
-        waiters.removeAll()
-    }
-}
-
-private final class ConnectionAttemptCounter: @unchecked Sendable {
-    private let lock = NSLock()
-    private var count = 0
-
-    var value: Int {
-        lock.withLock { count }
-    }
-
-    func incrementAndRead() -> Int {
-        lock.withLock {
-            count += 1
-            return count
-        }
-    }
-}
+@testable import Shh
 
 @MainActor
 final class RestorationAndReachabilityTests: XCTestCase {
 
+    private struct SequencedContainer {
+        let container: AppContainer
+        let connectCount: LockedValue<Int>
+        let reachability: MockReachabilityMonitor
+    }
+
+    private func makeIsolatedUserDefaults(
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) throws -> UserDefaults {
+        let suiteName = "com.ervinpopescu.shh.tests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName), file: file, line: line)
+        addTeardownBlock {
+            defaults.removePersistentDomain(forName: suiteName)
+        }
+        return defaults
+    }
+
+    private func makeSequencedContainer(
+        restorationStore: (any SessionRestorationStore)? = nil,
+        reachability: MockReachabilityMonitor = MockReachabilityMonitor(isReachable: true),
+        reconnectCoordinator: ReconnectCoordinator = ReconnectCoordinator(
+            clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter),
+        backgroundTaskManager: (any BackgroundTaskManaging)? = nil,
+        onConnectAttempt: @escaping @Sendable (Int) async throws -> any SSHConnection
+    ) -> SequencedContainer {
+        let connectCount = LockedValue(0)
+        let transport = ControllableTransport()
+        transport.onConnect = { _ in
+            let attempt = connectCount.increment()
+            return try await onConnectAttempt(attempt)
+        }
+        let container = AppContainer(
+            transport: transport,
+            restorationStore: restorationStore,
+            reachabilityMonitor: reachability,
+            reconnectCoordinator: reconnectCoordinator,
+            backgroundTaskManager: backgroundTaskManager
+        )
+        return SequencedContainer(
+            container: container,
+            connectCount: connectCount,
+            reachability: reachability
+        )
+    }
+
     // MARK: - Persistence & No Secrets Stored
 
     func testUserDefaultsSessionRestorationStoreRoundTrip() async throws {
-        let suiteName = "com.ervinpopescu.shh.tests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = try makeIsolatedUserDefaults()
 
-        let store = UserDefaultsSessionRestorationStore(userDefaults: defaults, storageKey: "test.restoration")
+        let store = UserDefaultsSessionRestorationStore(
+            userDefaults: defaults, storageKey: "test.restoration")
 
         let initial = try await store.load()
         XCTAssertNil(initial, "Empty store must return nil")
 
         let hostID = UUID()
         let sessionID = UUID()
-        let timestamp = Date(timeIntervalSince1970: 1700000000)
+        let timestamp = Date(timeIntervalSince1970: 1_700_000_000)
 
         let metadata = SessionRestorationMetadata(
             hostID: hostID,
@@ -79,11 +91,10 @@ final class RestorationAndReachabilityTests: XCTestCase {
     }
 
     func testUserDefaultsStoresNoSecretsOrTerminalBytes() async throws {
-        let suiteName = "com.ervinpopescu.shh.tests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = try makeIsolatedUserDefaults()
 
-        let store = UserDefaultsSessionRestorationStore(userDefaults: defaults, storageKey: "test.restoration")
+        let store = UserDefaultsSessionRestorationStore(
+            userDefaults: defaults, storageKey: "test.restoration")
 
         let hostID = UUID()
         let sessionID = UUID()
@@ -120,7 +131,7 @@ final class RestorationAndReachabilityTests: XCTestCase {
             "terminalText",
             "scrollback",
             "transcriptText",
-            "grid"
+            "grid",
         ]
 
         for pattern in forbiddenPatterns {
@@ -145,26 +156,16 @@ final class RestorationAndReachabilityTests: XCTestCase {
     // MARK: - Auto-Attach Tmux on Connect
 
     func testAppContainerAutoAttachTmuxOnConnect() async throws {
-        let mockConnection = MockSSHConnection()
-        let transport = ControllableTransport()
-        transport.onConnect = { (_: Host) async throws -> any SSHConnection in mockConnection }
-
-        let container = AppContainer(
-            transport: transport,
-            reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
-            reconnectCoordinator: ReconnectCoordinator(clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
+        let session = try await makeConnectedMockContainer(
+            host: Host(
+                name: "TmuxHost",
+                hostname: "tmux.invalid",
+                username: "dev",
+                defaultTmuxSession: "$1",
+                autoAttachTmux: true
+            )
         )
-
-        let host = try Host(
-            name: "TmuxHost",
-            hostname: "tmux.invalid",
-            username: "dev",
-            defaultTmuxSession: "$1",
-            autoAttachTmux: true
-        )
-
-        await container.connect(to: host)
-        XCTAssertEqual(container.activeSession?.state, .connected)
+        let mockConnection = session.connection
 
         // Verify auto-attach command was sent through connection
         let sentStrings = mockConnection.sentData.compactMap { String(data: $0, encoding: .utf8) }
@@ -173,26 +174,16 @@ final class RestorationAndReachabilityTests: XCTestCase {
     }
 
     func testAppContainerAutoAttachTmuxCreatesNewSessionIfNameProvided() async throws {
-        let mockConnection = MockSSHConnection()
-        let transport = ControllableTransport()
-        transport.onConnect = { (_: Host) async throws -> any SSHConnection in mockConnection }
-
-        let container = AppContainer(
-            transport: transport,
-            reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
-            reconnectCoordinator: ReconnectCoordinator(clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
+        let session = try await makeConnectedMockContainer(
+            host: Host(
+                name: "TmuxCreateHost",
+                hostname: "tmux.invalid",
+                username: "dev",
+                defaultTmuxSession: "my-work",
+                autoAttachTmux: true
+            )
         )
-
-        let host = try Host(
-            name: "TmuxCreateHost",
-            hostname: "tmux.invalid",
-            username: "dev",
-            defaultTmuxSession: "my-work",
-            autoAttachTmux: true
-        )
-
-        await container.connect(to: host)
-        XCTAssertEqual(container.activeSession?.state, .connected)
+        let mockConnection = session.connection
 
         let sentStrings = mockConnection.sentData.compactMap { String(data: $0, encoding: .utf8) }
         let hasNewSession = sentStrings.contains { $0.contains("new-session") }
@@ -211,15 +202,17 @@ final class RestorationAndReachabilityTests: XCTestCase {
         }
         let transport = ControllableTransport()
         transport.onConnect = { _ in mockConnection }
-        let store = InMemorySessionRestorationStore(initial: SessionRestorationMetadata(
-            hostID: hostID,
-            tmuxSessionID: "$7"
-        ))
+        let store = InMemorySessionRestorationStore(
+            initial: SessionRestorationMetadata(
+                hostID: hostID,
+                tmuxSessionID: "$7"
+            ))
         let container = AppContainer(
             transport: transport,
             restorationStore: store,
             reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
-            reconnectCoordinator: ReconnectCoordinator(clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
+            reconnectCoordinator: ReconnectCoordinator(
+                clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
         )
         let host = try Host(
             id: hostID,
@@ -241,24 +234,12 @@ final class RestorationAndReachabilityTests: XCTestCase {
     func testAppContainerNetworkReachabilityTriggerReconnect() async throws {
         let mockConnection1 = MockSSHConnection()
         let mockConnection2 = MockSSHConnection()
-        let transport = ControllableTransport()
-        let connectCount = ConnectionAttemptCounter()
-        transport.onConnect = { (_: Host) async throws -> any SSHConnection in
-            let attempt = connectCount.incrementAndRead()
-            return attempt == 1 ? mockConnection1 : mockConnection2
+        let setup = makeSequencedContainer { attempt in
+            attempt == 1 ? mockConnection1 : mockConnection2
         }
-
-        let reachability = MockReachabilityMonitor(isReachable: true)
-        let coordinator = ReconnectCoordinator(
-            clock: { _ in },
-            jitter: ReconnectCoordinator.zeroJitter
-        )
-
-        let container = AppContainer(
-            transport: transport,
-            reachabilityMonitor: reachability,
-            reconnectCoordinator: coordinator
-        )
+        let container = setup.container
+        let connectCount = setup.connectCount
+        let reachability = setup.reachability
 
         let host = try Host(name: "NetHost", hostname: "net.invalid", username: "dev")
 
@@ -281,26 +262,22 @@ final class RestorationAndReachabilityTests: XCTestCase {
         // Allow reconnect attempt to complete
         try await Task.sleep(nanoseconds: 80_000_000)
 
-        XCTAssertEqual(container.activeSession?.state, .connected, "Network recovery must trigger reconnect and succeed")
-        XCTAssertEqual(connectCount.value, 2, "A second connection attempt must have been performed")
+        XCTAssertEqual(
+            container.activeSession?.state, .connected,
+            "Network recovery must trigger reconnect and succeed")
+        XCTAssertEqual(
+            connectCount.value, 2, "A second connection attempt must have been performed")
     }
 
     func testAppContainerInterfaceTransitionTriggersReconnect() async throws {
         let firstConnection = MockSSHConnection()
         let secondConnection = MockSSHConnection()
-        let transport = ControllableTransport()
-        let connectCount = ConnectionAttemptCounter()
-        transport.onConnect = { _ in
-            let attempt = connectCount.incrementAndRead()
-            return attempt == 1 ? firstConnection : secondConnection
-        }
-
         let reachability = MockReachabilityMonitor(isReachable: true, initialInterface: .wifi)
-        let container = AppContainer(
-            transport: transport,
-            reachabilityMonitor: reachability,
-            reconnectCoordinator: ReconnectCoordinator(clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
-        )
+        let setup = makeSequencedContainer(reachability: reachability) { attempt in
+            attempt == 1 ? firstConnection : secondConnection
+        }
+        let container = setup.container
+        let connectCount = setup.connectCount
         let host = try Host(name: "RoamingHost", hostname: "roaming.invalid", username: "dev")
 
         await container.connect(to: host)
@@ -309,7 +286,8 @@ final class RestorationAndReachabilityTests: XCTestCase {
         reachability.transitionInterface(to: .cellular)
         try await Task.sleep(nanoseconds: 100_000_000)
 
-        XCTAssertEqual(connectCount.value, 2, "An interface transition must recover the SSH session")
+        XCTAssertEqual(
+            connectCount.value, 2, "An interface transition must recover the SSH session")
         XCTAssertEqual(container.activeSession?.state, .connected)
         XCTAssertTrue(firstConnection.isClosed)
         await container.disconnect()
@@ -318,24 +296,11 @@ final class RestorationAndReachabilityTests: XCTestCase {
     func testAppContainerScenePhaseForegroundTriggerReconnect() async throws {
         let mockConnection1 = MockSSHConnection()
         let mockConnection2 = MockSSHConnection()
-        let transport = ControllableTransport()
-        let connectCount = ConnectionAttemptCounter()
-        transport.onConnect = { (_: Host) async throws -> any SSHConnection in
-            let attempt = connectCount.incrementAndRead()
-            return attempt == 1 ? mockConnection1 : mockConnection2
+        let setup = makeSequencedContainer { attempt in
+            attempt == 1 ? mockConnection1 : mockConnection2
         }
-
-        let reachability = MockReachabilityMonitor(isReachable: true)
-        let coordinator = ReconnectCoordinator(
-            clock: { _ in },
-            jitter: ReconnectCoordinator.zeroJitter
-        )
-
-        let container = AppContainer(
-            transport: transport,
-            reachabilityMonitor: reachability,
-            reconnectCoordinator: coordinator
-        )
+        let container = setup.container
+        let connectCount = setup.connectCount
 
         let host = try Host(name: "ForeHost", hostname: "fore.invalid", username: "dev")
 
@@ -354,30 +319,18 @@ final class RestorationAndReachabilityTests: XCTestCase {
         // Allow reconnect attempt to complete
         try await Task.sleep(nanoseconds: 80_000_000)
 
-        XCTAssertEqual(container.activeSession?.state, .connected, "Foregrounding scene phase must trigger reconnect and succeed")
+        XCTAssertEqual(
+            container.activeSession?.state, .connected,
+            "Foregrounding scene phase must trigger reconnect and succeed")
         XCTAssertEqual(connectCount.value, 2)
     }
 
     func testAppContainerExplicitDisconnectDoesNotAutoReconnect() async throws {
         let mockConnection = MockSSHConnection()
-        let transport = ControllableTransport()
-        let connectCount = ConnectionAttemptCounter()
-        transport.onConnect = { (_: Host) async throws -> any SSHConnection in
-            _ = connectCount.incrementAndRead()
-            return mockConnection
-        }
-
-        let reachability = MockReachabilityMonitor(isReachable: true)
-        let coordinator = ReconnectCoordinator(
-            clock: { _ in },
-            jitter: ReconnectCoordinator.zeroJitter
-        )
-
-        let container = AppContainer(
-            transport: transport,
-            reachabilityMonitor: reachability,
-            reconnectCoordinator: coordinator
-        )
+        let setup = makeSequencedContainer { _ in mockConnection }
+        let container = setup.container
+        let connectCount = setup.connectCount
+        let reachability = setup.reachability
 
         let host = try Host(name: "ExplicitHost", hostname: "explicit.invalid", username: "dev")
 
@@ -400,26 +353,20 @@ final class RestorationAndReachabilityTests: XCTestCase {
         try await Task.sleep(nanoseconds: 50_000_000)
 
         // No new connection attempt must have occurred
-        XCTAssertEqual(connectCount.value, 1, "Explicit disconnect must prevent automatic reconnect triggers")
+        XCTAssertEqual(
+            connectCount.value, 1, "Explicit disconnect must prevent automatic reconnect triggers")
         XCTAssertEqual(container.activeSession?.state, .disconnected)
     }
 
     func testAppContainerBackgroundForegroundReconnectsAndReattachesSafeTarget() async throws {
         let firstConnection = MockSSHConnection()
         let secondConnection = MockSSHConnection()
-        let transport = ControllableTransport()
-        let connectCount = ConnectionAttemptCounter()
-        transport.onConnect = { _ in
-            let attempt = connectCount.incrementAndRead()
-            return attempt == 1 ? firstConnection : secondConnection
-        }
         let store = InMemorySessionRestorationStore()
-        let container = AppContainer(
-            transport: transport,
-            restorationStore: store,
-            reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
-            reconnectCoordinator: ReconnectCoordinator(clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
-        )
+        let setup = makeSequencedContainer(restorationStore: store) { attempt in
+            attempt == 1 ? firstConnection : secondConnection
+        }
+        let container = setup.container
+        let connectCount = setup.connectCount
         let host = try Host(
             name: "Lifecycle Host",
             hostname: "lifecycle.invalid",
@@ -436,8 +383,12 @@ final class RestorationAndReachabilityTests: XCTestCase {
         container.handleScenePhaseChange(.background)
         try await Task.sleep(nanoseconds: 50_000_000)
 
-        XCTAssertEqual(container.activeSession?.state, .connected, "Session must stay connected during background grace period")
-        XCTAssertFalse(firstConnection.isClosed, "Live transport must not be proactively closed on backgrounding")
+        XCTAssertEqual(
+            container.activeSession?.state, .connected,
+            "Session must stay connected during background grace period")
+        XCTAssertFalse(
+            firstConnection.isClosed,
+            "Live transport must not be proactively closed on backgrounding")
         let storedMetadata = try await store.load()
         let metadata = try XCTUnwrap(storedMetadata)
         XCTAssertEqual(metadata.hostID, host.id)
@@ -457,12 +408,15 @@ final class RestorationAndReachabilityTests: XCTestCase {
                 .contains { $0.contains("attach-session") && $0.contains("'$0'") }
         )
     }
+}
+
+extension RestorationAndReachabilityTests {
 
     // MARK: - Background Grace Period, Expiration & Responsiveness Lifecycle Tests
 
     func testForegroundProbeDoesNotMaskClosureOrClobberReplacementTransport() async throws {
-        let probeStarted = LifecycleGate()
-        let releaseProbe = LifecycleGate()
+        let probeStarted = TestGate()
+        let releaseProbe = TestGate()
         let firstConnection = MockSSHConnection()
         firstConnection.onTestResponsiveness = { _ in
             await probeStarted.open()
@@ -480,25 +434,22 @@ final class RestorationAndReachabilityTests: XCTestCase {
                 }
             }
         )
-        let transport = ControllableTransport()
-        let connectCount = ConnectionAttemptCounter()
-        transport.onConnect = { _ in
-            let attempt = connectCount.incrementAndRead()
-            return attempt == 1 ? firstConnection : recoveredConnection
+        let setup = makeSequencedContainer(reconnectCoordinator: coordinator) { attempt in
+            attempt == 1 ? firstConnection : recoveredConnection
         }
-        let container = AppContainer(
-            transport: transport,
-            reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
-            reconnectCoordinator: coordinator
-        )
-        let host = try Host(name: "Probe Ordering Host", hostname: "probe-ordering.invalid", username: "dev")
+        let container = setup.container
+        let connectCount = setup.connectCount
+        let host = try Host(
+            name: "Probe Ordering Host", hostname: "probe-ordering.invalid", username: "dev")
 
         await container.connect(to: host)
         container.handleScenePhaseChange(.background)
         container.handleScenePhaseChange(.active)
         await probeStarted.wait()
 
-        XCTAssertEqual(container.activeSession?.state, .connecting, "Foreground probe must not expose stale connected state")
+        XCTAssertEqual(
+            container.activeSession?.state, .connecting,
+            "Foreground probe must not expose stale connected state")
         XCTAssertTrue(container.isForegroundRecoveryInProgress)
 
         // A channel closure can arrive while the foreground probe is suspended.
@@ -517,20 +468,15 @@ final class RestorationAndReachabilityTests: XCTestCase {
         await container.disconnect()
     }
 
-    func testAppContainerRepeatedInactiveBackgroundForegroundTransitionsPreserveSession() async throws {
+    func testAppContainerRepeatedInactiveBackgroundForegroundTransitionsPreserveSession()
+        async throws
+    {
         let connection = MockSSHConnection()
-        let transport = ControllableTransport()
-        let connectCount = ConnectionAttemptCounter()
-        transport.onConnect = { _ in
-            _ = connectCount.incrementAndRead()
-            return connection
-        }
-        let container = AppContainer(
-            transport: transport,
-            reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
-            reconnectCoordinator: ReconnectCoordinator(clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
-        )
-        let host = try Host(name: "Repeated Lifecycle Host", hostname: "repeated.invalid", username: "dev")
+        let setup = makeSequencedContainer { _ in connection }
+        let container = setup.container
+        let connectCount = setup.connectCount
+        let host = try Host(
+            name: "Repeated Lifecycle Host", hostname: "repeated.invalid", username: "dev")
 
         await container.connect(to: host)
         XCTAssertEqual(container.activeSession?.state, .connected)
@@ -542,37 +488,27 @@ final class RestorationAndReachabilityTests: XCTestCase {
             XCTAssertFalse(connection.isClosed)
 
             container.handleScenePhaseChange(.active)
-            let deadline = DispatchTime.now().uptimeNanoseconds + 1_000_000_000
-            while DispatchTime.now().uptimeNanoseconds < deadline {
-                try await Task.sleep(nanoseconds: 10_000_000)
-                if container.activeSession?.state == .connected && !container.isForegroundRecoveryInProgress {
-                    break
-                }
+            try await eventually(timeout: 1.0, failOnTimeout: false) {
+                container.activeSession?.state == .connected
+                    && !container.isForegroundRecoveryInProgress
             }
             XCTAssertEqual(container.activeSession?.state, .connected)
-            XCTAssertEqual(connectCount.value, 1, "A responsive session must not reconnect across repeated transitions")
+            XCTAssertEqual(
+                connectCount.value, 1,
+                "A responsive session must not reconnect across repeated transitions")
         }
 
         await container.disconnect()
     }
 
-    func testAppContainerInFlightConnectIsInvalidatedByBackgroundAndRecoveredOnForeground() async throws {
-        let connectStarted = LifecycleGate()
-        let connectGate = LifecycleGate()
+    func testAppContainerInFlightConnectIsInvalidatedByBackgroundAndRecoveredOnForeground()
+        async throws
+    {
+        let connectStarted = TestGate()
+        let connectGate = TestGate()
         let initialConnection = MockSSHConnection()
         let recoveredConnection = MockSSHConnection()
         let recoveryExpectation = expectation(description: "foreground recovery connects")
-        let transport = ControllableTransport()
-        let connectCount = ConnectionAttemptCounter()
-        transport.onConnect = { _ in
-            let attempt = connectCount.incrementAndRead()
-            if attempt == 1 {
-                await connectStarted.open()
-                await connectGate.wait()
-                return initialConnection
-            }
-            return recoveredConnection
-        }
 
         let coordinator = ReconnectCoordinator(
             clock: { _ in },
@@ -583,12 +519,18 @@ final class RestorationAndReachabilityTests: XCTestCase {
                 }
             }
         )
-        let container = AppContainer(
-            transport: transport,
-            reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
-            reconnectCoordinator: coordinator
-        )
-        let host = try Host(name: "In Flight Lifecycle Host", hostname: "in-flight.invalid", username: "dev")
+        let setup = makeSequencedContainer(reconnectCoordinator: coordinator) { attempt in
+            if attempt == 1 {
+                await connectStarted.open()
+                await connectGate.wait()
+                return initialConnection
+            }
+            return recoveredConnection
+        }
+        let container = setup.container
+        let connectCount = setup.connectCount
+        let host = try Host(
+            name: "In Flight Lifecycle Host", hostname: "in-flight.invalid", username: "dev")
         let initialConnectTask = Task { @MainActor in
             await container.connect(to: host)
         }
@@ -601,7 +543,9 @@ final class RestorationAndReachabilityTests: XCTestCase {
         await connectGate.open()
         await initialConnectTask.value
         XCTAssertEqual(container.activeSession?.state, .disconnected)
-        XCTAssertTrue(initialConnection.isClosed, "A connection completing after backgrounding must be discarded")
+        XCTAssertTrue(
+            initialConnection.isClosed,
+            "A connection completing after backgrounding must be discarded")
 
         container.handleScenePhaseChange(.active)
         await fulfillment(of: [recoveryExpectation], timeout: 2.0)
@@ -613,21 +557,16 @@ final class RestorationAndReachabilityTests: XCTestCase {
 
     func testAppContainerBackgroundTaskAcquisitionAndInstantForegroundResume() async throws {
         let mockConnection = MockSSHConnection()
-        let transport = ControllableTransport()
-        let connectCount = ConnectionAttemptCounter()
-        transport.onConnect = { _ in
-            _ = connectCount.incrementAndRead()
-            return mockConnection
-        }
         let bgManager = MockBackgroundTaskManager()
         let store = InMemorySessionRestorationStore()
-        let container = AppContainer(
-            transport: transport,
+        let setup = makeSequencedContainer(
             restorationStore: store,
-            reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
-            reconnectCoordinator: ReconnectCoordinator(clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter),
             backgroundTaskManager: bgManager
-        )
+        ) { _ in
+            mockConnection
+        }
+        let container = setup.container
+        let connectCount = setup.connectCount
         let host = try Host(name: "GraceHost", hostname: "grace.invalid", username: "dev")
 
         // 1. Connect
@@ -643,34 +582,35 @@ final class RestorationAndReachabilityTests: XCTestCase {
         XCTAssertEqual(bgManager.beginTaskCallCount, 1)
         XCTAssertEqual(bgManager.registeredNames.first, "com.ervinpopescu.shh.keepalive")
         XCTAssertEqual(bgManager.activeIdentifiers.count, 1)
-        XCTAssertEqual(container.activeSession?.state, .connected, "Active session must survive without disconnect")
+        XCTAssertEqual(
+            container.activeSession?.state, .connected,
+            "Active session must survive without disconnect")
         XCTAssertFalse(mockConnection.isClosed, "Connection must remain open in background")
 
         // 3. Return to foreground while responsive before expiration: INSTANT resume, 0 delay, NO reconnect
         container.handleScenePhaseChange(.active)
         try await Task.sleep(nanoseconds: 50_000_000)
 
-        XCTAssertEqual(bgManager.endTaskCallCount, 1, "Background task must be ended upon returning to active")
-        XCTAssertEqual(connectCount.value, 1, "No reconnect cycle must occur when returning to foreground with responsive socket")
+        XCTAssertEqual(
+            bgManager.endTaskCallCount, 1, "Background task must be ended upon returning to active")
+        XCTAssertEqual(
+            connectCount.value, 1,
+            "No reconnect cycle must occur when returning to foreground with responsive socket")
         XCTAssertEqual(container.activeSession?.state, .connected)
     }
 
     func testAppContainerBackgroundTaskExpirationDoesNotProactivelyCloseSocket() async throws {
         let mockConnection = MockSSHConnection()
-        let transport = ControllableTransport()
-        let connectCount = ConnectionAttemptCounter()
-        transport.onConnect = { _ in
-            _ = connectCount.incrementAndRead()
-            return mockConnection
-        }
         let bgManager = MockBackgroundTaskManager()
         let store = InMemorySessionRestorationStore()
-        let container = AppContainer(
-            transport: transport,
+        let setup = makeSequencedContainer(
             restorationStore: store,
-            reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
             backgroundTaskManager: bgManager
-        )
+        ) { _ in
+            mockConnection
+        }
+        let container = setup.container
+        let connectCount = setup.connectCount
         let host = try Host(name: "ExpHost", hostname: "exp.invalid", username: "dev")
 
         await container.connect(to: host)
@@ -684,9 +624,12 @@ final class RestorationAndReachabilityTests: XCTestCase {
         try await Task.sleep(nanoseconds: 50_000_000)
 
         // Expiration MUST end background task
-        XCTAssertEqual(bgManager.endTaskCallCount, 1, "Expiration must immediately end the background task")
+        XCTAssertEqual(
+            bgManager.endTaskCallCount, 1, "Expiration must immediately end the background task")
         // But MUST NOT proactively close the socket!
-        XCTAssertFalse(mockConnection.isClosed, "Socket must not be proactively closed upon background task expiration")
+        XCTAssertFalse(
+            mockConnection.isClosed,
+            "Socket must not be proactively closed upon background task expiration")
 
         // Restoration metadata must be saved
         let metadata = try await store.load()
@@ -696,26 +639,20 @@ final class RestorationAndReachabilityTests: XCTestCase {
         container.handleScenePhaseChange(.active)
         try await Task.sleep(nanoseconds: 50_000_000)
 
-        XCTAssertEqual(connectCount.value, 1, "If socket survived in OS, session resumes without reconnect")
+        XCTAssertEqual(
+            connectCount.value, 1, "If socket survived in OS, session resumes without reconnect")
         XCTAssertEqual(container.activeSession?.state, .connected)
     }
 
     func testAppContainerForegroundReconnectsWhenConnectionSeveredDuringSleep() async throws {
         let firstConnection = MockSSHConnection()
         let secondConnection = MockSSHConnection()
-        let transport = ControllableTransport()
-        let connectCount = ConnectionAttemptCounter()
-        transport.onConnect = { _ in
-            let attempt = connectCount.incrementAndRead()
-            return attempt == 1 ? firstConnection : secondConnection
-        }
         let bgManager = MockBackgroundTaskManager()
-        let container = AppContainer(
-            transport: transport,
-            reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
-            reconnectCoordinator: ReconnectCoordinator(clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter),
-            backgroundTaskManager: bgManager
-        )
+        let setup = makeSequencedContainer(backgroundTaskManager: bgManager) { attempt in
+            attempt == 1 ? firstConnection : secondConnection
+        }
+        let container = setup.container
+        let connectCount = setup.connectCount
         let host = try Host(name: "SeverHost", hostname: "sever.invalid", username: "dev")
 
         await container.connect(to: host)
@@ -729,19 +666,19 @@ final class RestorationAndReachabilityTests: XCTestCase {
         try await Task.sleep(nanoseconds: 100_000_000)
 
         // Probing detected dead connection -> triggers reconnect
-        XCTAssertEqual(connectCount.value, 2, "Severed connection must trigger reconnect on active transition")
+        XCTAssertEqual(
+            connectCount.value, 2, "Severed connection must trigger reconnect on active transition")
         XCTAssertEqual(container.activeSession?.state, .connected)
     }
 
-    func testBackgroundDuringReconnectIsInvalidatedAndForegroundStartsOneFreshRecovery() async throws {
-        let reconnectGate = LifecycleGate()
+    func testBackgroundDuringReconnectIsInvalidatedAndForegroundStartsOneFreshRecovery()
+        async throws
+    {
+        let reconnectGate = TestGate()
         let firstConnection = MockSSHConnection()
         let staleConnection = MockSSHConnection()
         let recoveredConnection = MockSSHConnection()
-        let transport = ControllableTransport()
-        let connectCount = ConnectionAttemptCounter()
-        transport.onConnect = { _ in
-            let attempt = connectCount.incrementAndRead()
+        let setup = makeSequencedContainer { attempt in
             switch attempt {
             case 1:
                 return firstConnection
@@ -752,13 +689,11 @@ final class RestorationAndReachabilityTests: XCTestCase {
                 return recoveredConnection
             }
         }
-
-        let container = AppContainer(
-            transport: transport,
-            reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
-            reconnectCoordinator: ReconnectCoordinator(clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
-        )
-        let host = try Host(name: "Reconnect Lifecycle Host", hostname: "reconnect-lifecycle.invalid", username: "dev")
+        let container = setup.container
+        let connectCount = setup.connectCount
+        let host = try Host(
+            name: "Reconnect Lifecycle Host", hostname: "reconnect-lifecycle.invalid",
+            username: "dev")
 
         await container.connect(to: host)
         firstConnection.emit(.closed)
@@ -770,8 +705,10 @@ final class RestorationAndReachabilityTests: XCTestCase {
         await reconnectGate.open()
         try await Task.sleep(nanoseconds: 100_000_000)
 
-        XCTAssertEqual(connectCount.value, 3, "Foreground must replace the cancelled reconnect exactly once")
-        XCTAssertTrue(staleConnection.isClosed, "The stale pre-background connection must be closed")
+        XCTAssertEqual(
+            connectCount.value, 3, "Foreground must replace the cancelled reconnect exactly once")
+        XCTAssertTrue(
+            staleConnection.isClosed, "The stale pre-background connection must be closed")
         XCTAssertEqual(container.activeSession?.state, .connected)
         XCTAssertFalse(container.reconnectState.isReconnecting)
     }
@@ -779,19 +716,14 @@ final class RestorationAndReachabilityTests: XCTestCase {
     func testNetworkUnavailableDefersReconnectWithoutStormAndExplicitDisconnectWins() async throws {
         let firstConnection = MockSSHConnection()
         let recoveredConnection = MockSSHConnection()
-        let transport = ControllableTransport()
-        let connectCount = ConnectionAttemptCounter()
-        transport.onConnect = { _ in
-            let attempt = connectCount.incrementAndRead()
-            return attempt == 1 ? firstConnection : recoveredConnection
-        }
         let reachability = MockReachabilityMonitor(isReachable: true)
-        let container = AppContainer(
-            transport: transport,
-            reachabilityMonitor: reachability,
-            reconnectCoordinator: ReconnectCoordinator(clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
-        )
-        let host = try Host(name: "Offline Recovery Host", hostname: "offline-recovery.invalid", username: "dev")
+        let setup = makeSequencedContainer(reachability: reachability) { attempt in
+            attempt == 1 ? firstConnection : recoveredConnection
+        }
+        let container = setup.container
+        let connectCount = setup.connectCount
+        let host = try Host(
+            name: "Offline Recovery Host", hostname: "offline-recovery.invalid", username: "dev")
 
         await container.connect(to: host)
         reachability.setReachable(false)
@@ -802,7 +734,8 @@ final class RestorationAndReachabilityTests: XCTestCase {
                 && container.reconnectState == .failed(reason: "Network unavailable.")
         }
 
-        XCTAssertEqual(connectCount.value, 1, "Offline transport events must not spin reconnect attempts")
+        XCTAssertEqual(
+            connectCount.value, 1, "Offline transport events must not spin reconnect attempts")
         XCTAssertEqual(container.reconnectState, .failed(reason: "Network unavailable."))
         XCTAssertEqual(container.activeSession?.state, .disconnected)
 
@@ -818,7 +751,8 @@ final class RestorationAndReachabilityTests: XCTestCase {
         reachability.setReachable(true)
         container.handleScenePhaseChange(.active)
         try await Task.sleep(nanoseconds: 50_000_000)
-        XCTAssertEqual(connectCount.value, 2, "Explicit disconnect must block later reachability recovery")
+        XCTAssertEqual(
+            connectCount.value, 2, "Explicit disconnect must block later reachability recovery")
         XCTAssertEqual(container.activeSession?.state, .disconnected)
     }
 
@@ -833,7 +767,9 @@ final class RestorationAndReachabilityTests: XCTestCase {
         container.handleScenePhaseChange(.background)
         try await Task.sleep(nanoseconds: 30_000_000)
 
-        XCTAssertEqual(bgManager.beginTaskCallCount, 0, "No background task should be acquired without an active session")
+        XCTAssertEqual(
+            bgManager.beginTaskCallCount, 0,
+            "No background task should be acquired without an active session")
     }
 
     func testAppContainerExplicitDisconnectEndsActiveBackgroundTask() async throws {
@@ -855,26 +791,21 @@ final class RestorationAndReachabilityTests: XCTestCase {
         XCTAssertEqual(bgManager.beginTaskCallCount, 1)
 
         await container.disconnect()
-        XCTAssertEqual(bgManager.endTaskCallCount, 1, "Explicit disconnect must end active background task")
+        XCTAssertEqual(
+            bgManager.endTaskCallCount, 1, "Explicit disconnect must end active background task")
     }
 
     func testStaleForegroundReconnectCannotRestoreAfterExplicitDisconnect() async throws {
-        let gate = LifecycleGate()
+        let gate = TestGate()
         let firstConnection = MockSSHConnection()
         let lateConnection = MockSSHConnection()
-        let transport = ControllableTransport()
-        let connectCount = ConnectionAttemptCounter()
-        transport.onConnect = { _ in
-            let attempt = connectCount.incrementAndRead()
+        let setup = makeSequencedContainer { attempt in
             if attempt == 1 { return firstConnection }
             await gate.wait()
             return lateConnection
         }
-        let container = AppContainer(
-            transport: transport,
-            reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
-            reconnectCoordinator: ReconnectCoordinator(clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
-        )
+        let container = setup.container
+        let connectCount = setup.connectCount
         let host = try Host(name: "Stale Host", hostname: "stale.invalid", username: "dev")
 
         await container.connect(to: host)
@@ -892,29 +823,18 @@ final class RestorationAndReachabilityTests: XCTestCase {
     }
 
     func testAppContainerScenePhaseBackgroundSavesRestorationMetadata() async throws {
-        let suiteName = "com.ervinpopescu.shh.tests.\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = try makeIsolatedUserDefaults()
 
-        let store = UserDefaultsSessionRestorationStore(userDefaults: defaults, storageKey: "test.bg.restoration")
-        let mockConnection = MockSSHConnection()
-        let transport = ControllableTransport()
-        transport.onConnect = { (_: Host) async throws -> any SSHConnection in mockConnection }
-
-        let container = AppContainer(
-            transport: transport,
-            restorationStore: store,
-            reachabilityMonitor: MockReachabilityMonitor(isReachable: true)
-        )
-
-        let host = try Host(
-            name: "BgHost",
+        let store = UserDefaultsSessionRestorationStore(
+            userDefaults: defaults, storageKey: "test.bg.restoration")
+        let session = try await makeConnectedMockContainer(
+            hostName: "BgHost",
             hostname: "bg.invalid",
-            username: "dev"
+            username: "dev",
+            restorationStore: store
         )
-
-        await container.connect(to: host)
-        XCTAssertEqual(container.activeSession?.state, .connected)
+        let container = session.container
+        let host = session.host
         let attachSuccess = await container.attachTmuxSession(id: "$0")
         XCTAssertTrue(attachSuccess)
 

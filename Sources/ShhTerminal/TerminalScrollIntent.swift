@@ -111,10 +111,7 @@ public struct TerminalScrollIntentReducer: Sendable {
                 return [.copyModeFallback]
             }
             return context.surface == .primary && !context.mouseReporting ? [.native] : []
-        case .cancelled:
-            state = State()
-            return []
-        case .ended:
+        case .ended, .cancelled:
             state = State()
             return []
         case .changed:

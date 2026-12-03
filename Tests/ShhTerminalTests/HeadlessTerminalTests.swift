@@ -1,58 +1,48 @@
-import XCTest
-import SwiftTerm
 import ShhCore
+import SwiftTerm
+import XCTest
+
 @testable import ShhTerminal
 
 private final class TestTerminalDelegate: TerminalDelegate {
-    var sentData: [Data] = []
-    var titles: [String] = []
-    var bellCount = 0
-
     func showCursor(source: SwiftTerm.Terminal) {}
     func hideCursor(source: SwiftTerm.Terminal) {}
-
-    func setTerminalTitle(source: SwiftTerm.Terminal, title: String) {
-        titles.append(title)
-    }
-
+    func setTerminalTitle(source: SwiftTerm.Terminal, title: String) {}
     func setTerminalIconTitle(source: SwiftTerm.Terminal, title: String) {}
 
-    func windowCommand(source: SwiftTerm.Terminal, command: SwiftTerm.Terminal.WindowManipulationCommand) -> [UInt8]? {
+    func windowCommand(
+        source: SwiftTerm.Terminal, command: SwiftTerm.Terminal.WindowManipulationCommand
+    ) -> [UInt8]? {
         nil
     }
 
     func sizeChanged(source: SwiftTerm.Terminal) {}
-
-    func send(source: SwiftTerm.Terminal, data: ArraySlice<UInt8>) {
-        sentData.append(Data(data))
-    }
-
+    func send(source: SwiftTerm.Terminal, data: ArraySlice<UInt8>) {}
     func scrolled(source: SwiftTerm.Terminal, yDisp: Int) {}
     func linefeed(source: SwiftTerm.Terminal) {}
     func bufferActivated(source: SwiftTerm.Terminal) {}
     func synchronizedOutputChanged(source: SwiftTerm.Terminal, active: Bool) {}
-
-    func bell(source: SwiftTerm.Terminal) {
-        bellCount += 1
-    }
-
+    func bell(source: SwiftTerm.Terminal) {}
     func selectionChanged(source: SwiftTerm.Terminal) {}
     func isProcessTrusted(source: SwiftTerm.Terminal) -> Bool { true }
     func cellSizeInPixels(source: SwiftTerm.Terminal) -> (width: Int, height: Int)? { nil }
 }
 
 final class HeadlessTerminalTests: XCTestCase {
-    private func makeTerminal(cols: Int = 80, rows: Int = 24, scrollback: Int = 5000) -> (SwiftTerm.Terminal, TestTerminalDelegate) {
+    private func makeTerminal(
+        cols: Int = 80,
+        rows: Int = 24,
+        scrollback: Int = 5000
+    ) -> SwiftTerm.Terminal {
         let delegate = TestTerminalDelegate()
         let options = TerminalOptions(cols: cols, rows: rows, scrollback: scrollback)
-        let terminal = SwiftTerm.Terminal(delegate: delegate, options: options)
-        return (terminal, delegate)
+        return SwiftTerm.Terminal(delegate: delegate, options: options)
     }
 
     // MARK: - CSI / SGR Tests
 
     func testSgrTextStylesAndReset() {
-        let (terminal, _) = makeTerminal(cols: 80, rows: 24)
+        let terminal = makeTerminal(cols: 80, rows: 24)
 
         // SGR: 1 = bold, 3 = italic, 4 = underline, followed by text, then 0 = reset
         terminal.feed(text: "\u{1b}[1;3;4mStyled\u{1b}[0mPlain")
@@ -72,11 +62,12 @@ final class HeadlessTerminalTests: XCTestCase {
         }
         XCTAssertFalse(resetCell.attribute.style.contains(.bold), "Reset should clear bold")
         XCTAssertFalse(resetCell.attribute.style.contains(.italic), "Reset should clear italic")
-        XCTAssertFalse(resetCell.attribute.style.contains(.underline), "Reset should clear underline")
+        XCTAssertFalse(
+            resetCell.attribute.style.contains(.underline), "Reset should clear underline")
     }
 
     func testSgrColorAttributes() {
-        let (terminal, _) = makeTerminal(cols: 80, rows: 24)
+        let terminal = makeTerminal(cols: 80, rows: 24)
 
         // 16-color ANSI: 31 = red fg, 42 = green bg
         terminal.feed(text: "\u{1b}[31;42mA\u{1b}[0m")
@@ -109,7 +100,7 @@ final class HeadlessTerminalTests: XCTestCase {
     // MARK: - Alternate Screen Buffer Tests
 
     func testAlternateScreenBufferSwitchingAndPreservation() {
-        let (terminal, _) = makeTerminal(cols: 40, rows: 10)
+        let terminal = makeTerminal(cols: 40, rows: 10)
 
         // Starts on normal buffer
         XCTAssertFalse(terminal.isCurrentBufferAlternate)
@@ -137,7 +128,7 @@ final class HeadlessTerminalTests: XCTestCase {
     // MARK: - Unicode Width Tests
 
     func testUnicodeWidthHandling() {
-        let (terminal, _) = makeTerminal(cols: 40, rows: 10)
+        let terminal = makeTerminal(cols: 40, rows: 10)
 
         // Single-width ASCII
         terminal.feed(text: "A")
@@ -179,7 +170,7 @@ final class HeadlessTerminalTests: XCTestCase {
     // MARK: - Bracketed-Paste State and Encoding Tests
 
     func testBracketedPasteModeToggleAndEncoding() {
-        let (terminal, _) = makeTerminal(cols: 80, rows: 24)
+        let terminal = makeTerminal(cols: 80, rows: 24)
 
         // Default: bracketed paste mode is disabled
         XCTAssertFalse(terminal.bracketedPasteMode)
@@ -190,9 +181,10 @@ final class HeadlessTerminalTests: XCTestCase {
 
         // Encoding with bracketed paste enabled
         let textToPaste = "git commit -m 'feat: test'"
-        let encodedBracketed = TerminalKeyEncoder.encodePaste(textToPaste, bracketed: terminal.bracketedPasteMode)
-        let expectedStart = Data([0x1B, 0x5B, 0x32, 0x30, 0x30, 0x7E]) // ESC [ 200 ~
-        let expectedEnd = Data([0x1B, 0x5B, 0x32, 0x30, 0x31, 0x7E])   // ESC [ 201 ~
+        let encodedBracketed = TerminalKeyEncoder.encodePaste(
+            textToPaste, bracketed: terminal.bracketedPasteMode)
+        let expectedStart = Data([0x1B, 0x5B, 0x32, 0x30, 0x30, 0x7E])  // ESC [ 200 ~
+        let expectedEnd = Data([0x1B, 0x5B, 0x32, 0x30, 0x31, 0x7E])  // ESC [ 201 ~
         XCTAssertTrue(encodedBracketed.starts(with: expectedStart))
         XCTAssertEqual(encodedBracketed.suffix(expectedEnd.count), expectedEnd)
         XCTAssertEqual(encodedBracketed, expectedStart + Data(textToPaste.utf8) + expectedEnd)
@@ -202,7 +194,8 @@ final class HeadlessTerminalTests: XCTestCase {
         XCTAssertFalse(terminal.bracketedPasteMode)
 
         // Encoding with bracketed paste disabled
-        let encodedUnbracketed = TerminalKeyEncoder.encodePaste(textToPaste, bracketed: terminal.bracketedPasteMode)
+        let encodedUnbracketed = TerminalKeyEncoder.encodePaste(
+            textToPaste, bracketed: terminal.bracketedPasteMode)
         XCTAssertEqual(encodedUnbracketed, Data(textToPaste.utf8))
     }
 
@@ -211,14 +204,14 @@ final class HeadlessTerminalTests: XCTestCase {
     func testScrollbackBoundsConfigurationAndTrimming() {
         let rows = 10
         let scrollbackLimit = 5000
-        let (terminal, _) = makeTerminal(cols: 40, rows: rows, scrollback: scrollbackLimit)
+        let terminal = makeTerminal(cols: 40, rows: rows, scrollback: scrollbackLimit)
 
         XCTAssertEqual(terminal.options.scrollback, scrollbackLimit)
 
         // Feed more than 5,000 lines (5,050 lines)
         let linesToFeed = 5050
-        for i in 0..<linesToFeed {
-            terminal.feed(text: "Line \(i)\r\n")
+        for lineIndex in 0..<linesToFeed {
+            terminal.feed(text: "Line \(lineIndex)\r\n")
         }
 
         // Lines pushed beyond the 5,000 limit must be trimmed off the top

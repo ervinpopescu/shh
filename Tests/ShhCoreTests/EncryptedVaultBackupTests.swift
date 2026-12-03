@@ -1,4 +1,5 @@
 import XCTest
+
 @testable import ShhCore
 
 final class EncryptedVaultBackupTests: XCTestCase {
@@ -17,6 +18,52 @@ final class EncryptedVaultBackupTests: XCTestCase {
 
     private func fixtureMarker(labelWords: [String]) -> String {
         (["BEGIN"] + labelWords).joined(separator: " ")
+    }
+
+    private func makeExportedBackup(
+        passphrase: String? = nil
+    ) async throws -> (backup: EncryptedVaultBackup, passphrase: String) {
+        let snapshot = await InMemoryCatalog(seedDemoData: true).snapshot()
+        let resolvedPassphrase = passphrase ?? fixturePassphrase()
+        let backup = try service.exportBackup(
+            catalog: snapshot,
+            passphrase: resolvedPassphrase,
+            options: testOptions
+        )
+        return (backup, resolvedPassphrase)
+    }
+
+    private func assertRestoreFails(
+        backup: EncryptedVaultBackup,
+        passphrase: String,
+        expectedError: VaultBackupError,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        assertRestoreFails(backup: backup, passphrase: passphrase, file: file, line: line) {
+            error in
+            XCTAssertEqual(error, expectedError, file: file, line: line)
+        }
+    }
+
+    private func assertRestoreFails(
+        backup: EncryptedVaultBackup,
+        passphrase: String,
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        verify: (VaultBackupError) -> Void
+    ) {
+        XCTAssertThrowsError(
+            try service.restoreBackup(backup: backup, passphrase: passphrase),
+            file: file,
+            line: line
+        ) { error in
+            guard let vaultError = error as? VaultBackupError else {
+                XCTFail("Expected VaultBackupError, got \(error)", file: file, line: line)
+                return
+            }
+            verify(vaultError)
+        }
     }
 
     func testVaultRoundTripEncryptionAndDecryption() async throws {
@@ -64,8 +111,10 @@ final class EncryptedVaultBackupTests: XCTestCase {
         let snapshot = await catalog.snapshot()
         let passphrase = fixturePassphrase()
 
-        let backup1 = try service.exportBackup(catalog: snapshot, passphrase: passphrase, options: testOptions)
-        let backup2 = try service.exportBackup(catalog: snapshot, passphrase: passphrase, options: testOptions)
+        let backup1 = try service.exportBackup(
+            catalog: snapshot, passphrase: passphrase, options: testOptions)
+        let backup2 = try service.exportBackup(
+            catalog: snapshot, passphrase: passphrase, options: testOptions)
 
         XCTAssertNotEqual(backup1.kdf.salt, backup2.kdf.salt)
         XCTAssertNotEqual(backup1.cipher.nonce, backup2.cipher.nonce)
@@ -75,138 +124,115 @@ final class EncryptedVaultBackupTests: XCTestCase {
     }
 
     func testVaultWrongPassphraseRejection() async throws {
-        let catalog = InMemoryCatalog(seedDemoData: true)
-        let snapshot = await catalog.snapshot()
-        let correctPassphrase = fixturePassphrase()
+        let (backup, _) = try await makeExportedBackup()
         let wrongPassphrase = fixturePassphrase()
-        let backup = try service.exportBackup(catalog: snapshot, passphrase: correctPassphrase, options: testOptions)
 
-        XCTAssertThrowsError(try service.restoreBackup(backup: backup, passphrase: wrongPassphrase)) { error in
-            guard let vaultError = error as? VaultBackupError else {
-                XCTFail("Expected VaultBackupError, got \(error)")
-                return
-            }
-            XCTAssertEqual(vaultError, .authenticationFailed)
-        }
+        assertRestoreFails(
+            backup: backup,
+            passphrase: wrongPassphrase,
+            expectedError: .authenticationFailed
+        )
 
         XCTAssertFalse(service.verifyPassphrase(backup: backup, passphrase: wrongPassphrase))
     }
 
     func testVaultTamperDetectionCiphertext() async throws {
-        let catalog = InMemoryCatalog(seedDemoData: true)
-        let snapshot = await catalog.snapshot()
-        let passphrase = fixturePassphrase()
-        let backup = try service.exportBackup(catalog: snapshot, passphrase: passphrase, options: testOptions)
+        let (backup, passphrase) = try await makeExportedBackup()
 
         var tampered = backup
         var ciphertextBytes = Array(tampered.cipher.ciphertext)
         ciphertextBytes[0] ^= 0xFF
         tampered.cipher.ciphertext = Data(ciphertextBytes)
 
-        XCTAssertThrowsError(try service.restoreBackup(backup: tampered, passphrase: passphrase)) { error in
-            guard let vaultError = error as? VaultBackupError else {
-                XCTFail("Expected VaultBackupError, got \(error)")
-                return
-            }
-            XCTAssertEqual(vaultError, .authenticationFailed)
-        }
+        assertRestoreFails(
+            backup: tampered,
+            passphrase: passphrase,
+            expectedError: .authenticationFailed
+        )
     }
 
     func testVaultTamperDetectionTag() async throws {
-        let catalog = InMemoryCatalog(seedDemoData: true)
-        let snapshot = await catalog.snapshot()
-        let passphrase = fixturePassphrase()
-        let backup = try service.exportBackup(catalog: snapshot, passphrase: passphrase, options: testOptions)
+        let (backup, passphrase) = try await makeExportedBackup()
 
         var tampered = backup
         var tagBytes = Array(tampered.cipher.tag)
         tagBytes[0] ^= 0xAA
         tampered.cipher.tag = Data(tagBytes)
 
-        XCTAssertThrowsError(try service.restoreBackup(backup: tampered, passphrase: passphrase)) { error in
-            guard let vaultError = error as? VaultBackupError else {
-                XCTFail("Expected VaultBackupError, got \(error)")
-                return
-            }
-            XCTAssertEqual(vaultError, .authenticationFailed)
-        }
+        assertRestoreFails(
+            backup: tampered,
+            passphrase: passphrase,
+            expectedError: .authenticationFailed
+        )
     }
 
     func testVaultTamperDetectionSalt() async throws {
-        let catalog = InMemoryCatalog(seedDemoData: true)
-        let snapshot = await catalog.snapshot()
-        let passphrase = fixturePassphrase()
-        let backup = try service.exportBackup(catalog: snapshot, passphrase: passphrase, options: testOptions)
+        let (backup, passphrase) = try await makeExportedBackup()
 
         var tampered = backup
         var saltBytes = Array(tampered.kdf.salt)
         saltBytes[0] ^= 0x55
         tampered.kdf.salt = Data(saltBytes)
 
-        XCTAssertThrowsError(try service.restoreBackup(backup: tampered, passphrase: passphrase)) { error in
-            guard let vaultError = error as? VaultBackupError else {
-                XCTFail("Expected VaultBackupError, got \(error)")
-                return
-            }
-            XCTAssertEqual(vaultError, .authenticationFailed)
-        }
+        assertRestoreFails(
+            backup: tampered,
+            passphrase: passphrase,
+            expectedError: .authenticationFailed
+        )
     }
 
     func testVaultTamperDetectionChecksum() async throws {
-        let catalog = InMemoryCatalog(seedDemoData: true)
-        let snapshot = await catalog.snapshot()
-        let passphrase = fixturePassphrase()
-        let backup = try service.exportBackup(catalog: snapshot, passphrase: passphrase, options: testOptions)
+        let (backup, passphrase) = try await makeExportedBackup()
 
         var tampered = backup
         tampered.checksum = UUID().uuidString + UUID().uuidString
 
-        XCTAssertThrowsError(try service.restoreBackup(backup: tampered, passphrase: passphrase)) { error in
-            guard let vaultError = error as? VaultBackupError else {
-                XCTFail("Expected VaultBackupError, got \(error)")
-                return
-            }
-            XCTAssertEqual(vaultError, .authenticationFailed)
-        }
+        assertRestoreFails(
+            backup: tampered,
+            passphrase: passphrase,
+            expectedError: .authenticationFailed
+        )
     }
 
     func testVaultUnsupportedVersionAndFormatRejection() async throws {
-        let catalog = InMemoryCatalog(seedDemoData: true)
-        let snapshot = await catalog.snapshot()
-        let passphrase = fixturePassphrase()
-        let backup = try service.exportBackup(catalog: snapshot, passphrase: passphrase, options: testOptions)
+        let (backup, passphrase) = try await makeExportedBackup()
 
         var invalidVersion = backup
         invalidVersion.version = 999
-        XCTAssertThrowsError(try service.restoreBackup(backup: invalidVersion, passphrase: passphrase)) { error in
-            XCTAssertEqual(error as? VaultBackupError, .unsupportedVersion(999))
-        }
+        assertRestoreFails(
+            backup: invalidVersion,
+            passphrase: passphrase,
+            expectedError: .unsupportedVersion(999)
+        )
 
         var invalidFormat = backup
         invalidFormat.format = "unsupported-format-v9"
-        XCTAssertThrowsError(try service.restoreBackup(backup: invalidFormat, passphrase: passphrase)) { error in
-            XCTAssertEqual(error as? VaultBackupError, .unsupportedFormat("unsupported-format-v9"))
-        }
+        assertRestoreFails(
+            backup: invalidFormat,
+            passphrase: passphrase,
+            expectedError: .unsupportedFormat("unsupported-format-v9")
+        )
     }
 
     func testVaultInsufficientIterationsRejection() async throws {
-        let catalog = InMemoryCatalog(seedDemoData: true)
-        let snapshot = await catalog.snapshot()
-        let passphrase = fixturePassphrase()
-        let backup = try service.exportBackup(catalog: snapshot, passphrase: passphrase, options: testOptions)
+        let (backup, passphrase) = try await makeExportedBackup()
 
         var lowIterations = backup
         lowIterations.kdf.iterations = 500
-        XCTAssertThrowsError(try service.restoreBackup(backup: lowIterations, passphrase: passphrase)) { error in
-            XCTAssertEqual(error as? VaultBackupError, .insufficientIterations(500))
-        }
+        assertRestoreFails(
+            backup: lowIterations,
+            passphrase: passphrase,
+            expectedError: .insufficientIterations(500)
+        )
     }
 
     func testVaultEmptyPassphraseRejection() async throws {
         let catalog = InMemoryCatalog(seedDemoData: true)
         let snapshot = await catalog.snapshot()
 
-        XCTAssertThrowsError(try service.exportBackup(catalog: snapshot, passphrase: "   ", options: testOptions)) { error in
+        XCTAssertThrowsError(
+            try service.exportBackup(catalog: snapshot, passphrase: "   ", options: testOptions)
+        ) { error in
             XCTAssertEqual(error as? VaultBackupError, .emptyPassphrase)
         }
     }
@@ -215,12 +241,14 @@ final class EncryptedVaultBackupTests: XCTestCase {
         let catalog = InMemoryCatalog(seedDemoData: true)
         let snapshot = await catalog.snapshot()
         let passphrase = fixturePassphrase()
-        let backupData = try service.exportBackupData(catalog: snapshot, passphrase: passphrase, options: testOptions)
+        let backupData = try service.exportBackupData(
+            catalog: snapshot, passphrase: passphrase, options: testOptions)
 
         let jsonString = String(data: backupData, encoding: .utf8)!
-        XCTAssertFalse(jsonString.contains(fixtureMarker(labelWords: ["OPENSSH", "PRIVATE", "KEY"])))
+        XCTAssertFalse(
+            jsonString.contains(fixtureMarker(labelWords: ["OPENSSH", "PRIVATE", "KEY"])))
         XCTAssertFalse(jsonString.contains(fixtureMarker(labelWords: ["RSA", "PRIVATE", "KEY"])))
-        XCTAssertFalse(jsonString.contains(fixtureMarker(labelWords: ["EC", "PRIVATE", "KEY"] )))
+        XCTAssertFalse(jsonString.contains(fixtureMarker(labelWords: ["EC", "PRIVATE", "KEY"])))
 
         // Create an invalid snapshot containing a raw private key string in a snippet body
         var dirtySnapshot = snapshot
@@ -230,7 +258,10 @@ final class EncryptedVaultBackupTests: XCTestCase {
         )
         dirtySnapshot.snippets.append(leakedSnippet)
 
-        XCTAssertThrowsError(try service.exportBackup(catalog: dirtySnapshot, passphrase: passphrase, options: testOptions)) { error in
+        XCTAssertThrowsError(
+            try service.exportBackup(
+                catalog: dirtySnapshot, passphrase: passphrase, options: testOptions)
+        ) { error in
             guard let vaultError = error as? VaultBackupError else {
                 XCTFail("Expected VaultBackupError, got \(error)")
                 return
@@ -243,37 +274,42 @@ final class EncryptedVaultBackupTests: XCTestCase {
     }
 
     func testVaultMaximumIterationsRejection() async throws {
-        let catalog = InMemoryCatalog(seedDemoData: true)
-        let snapshot = await catalog.snapshot()
-        let passphrase = fixturePassphrase()
-        let backup = try service.exportBackup(catalog: snapshot, passphrase: passphrase, options: testOptions)
+        let (backup, passphrase) = try await makeExportedBackup()
 
         // Iterations above maximum (5_000_000)
         var highIterations = backup
         highIterations.kdf.iterations = 5_000_001
-        XCTAssertThrowsError(try service.restoreBackup(backup: highIterations, passphrase: passphrase)) { error in
-            XCTAssertEqual(error as? VaultBackupError, .insufficientIterations(5_000_001))
-        }
+        assertRestoreFails(
+            backup: highIterations,
+            passphrase: passphrase,
+            expectedError: .insufficientIterations(5_000_001)
+        )
 
         // Extremely large iterations (64-bit integer overflow guard)
         var overflowIterations = backup
         overflowIterations.kdf.iterations = Int.max
-        XCTAssertThrowsError(try service.restoreBackup(backup: overflowIterations, passphrase: passphrase)) { error in
-            XCTAssertEqual(error as? VaultBackupError, .insufficientIterations(Int.max))
-        }
+        assertRestoreFails(
+            backup: overflowIterations,
+            passphrase: passphrase,
+            expectedError: .insufficientIterations(Int.max)
+        )
 
         // Negative iterations
         var negativeIterations = backup
         negativeIterations.kdf.iterations = -100
-        XCTAssertThrowsError(try service.restoreBackup(backup: negativeIterations, passphrase: passphrase)) { error in
-            XCTAssertEqual(error as? VaultBackupError, .insufficientIterations(-100))
-        }
+        assertRestoreFails(
+            backup: negativeIterations,
+            passphrase: passphrase,
+            expectedError: .insufficientIterations(-100)
+        )
     }
 
     func testVaultMaximumDataSizeBound() async throws {
         // Construct simulated oversized payload exceeding 50 MB
         let oversizedData = Data(count: 51 * 1024 * 1024)
-        XCTAssertThrowsError(try service.restoreBackup(data: oversizedData, passphrase: fixturePassphrase())) { error in
+        XCTAssertThrowsError(
+            try service.restoreBackup(data: oversizedData, passphrase: fixturePassphrase())
+        ) { error in
             guard case .corruptedPayload(let details)? = error as? VaultBackupError else {
                 XCTFail("Expected corruptedPayload, got \(error)")
                 return
@@ -283,16 +319,13 @@ final class EncryptedVaultBackupTests: XCTestCase {
     }
 
     func testVaultPrematurePBKDF2PreventionOnMalformedSaltNonceTag() async throws {
-        let catalog = InMemoryCatalog(seedDemoData: true)
-        let snapshot = await catalog.snapshot()
-        let passphrase = fixturePassphrase()
-        let backup = try service.exportBackup(catalog: snapshot, passphrase: passphrase, options: testOptions)
+        let (backup, passphrase) = try await makeExportedBackup()
 
         // Short salt (< 16 bytes)
         var badSalt = backup
         badSalt.kdf.salt = Data(repeating: 1, count: 15)
-        XCTAssertThrowsError(try service.restoreBackup(backup: badSalt, passphrase: passphrase)) { error in
-            guard case .corruptedPayload(let details)? = error as? VaultBackupError else {
+        assertRestoreFails(backup: badSalt, passphrase: passphrase) { error in
+            guard case .corruptedPayload(let details) = error else {
                 XCTFail("Expected corruptedPayload for short salt, got \(error)")
                 return
             }
@@ -302,8 +335,8 @@ final class EncryptedVaultBackupTests: XCTestCase {
         // Invalid nonce (!= 12 bytes)
         var badNonce = backup
         badNonce.cipher.nonce = Data(repeating: 2, count: 16)
-        XCTAssertThrowsError(try service.restoreBackup(backup: badNonce, passphrase: passphrase)) { error in
-            guard case .corruptedPayload(let details)? = error as? VaultBackupError else {
+        assertRestoreFails(backup: badNonce, passphrase: passphrase) { error in
+            guard case .corruptedPayload(let details) = error else {
                 XCTFail("Expected corruptedPayload for invalid nonce, got \(error)")
                 return
             }
@@ -313,8 +346,8 @@ final class EncryptedVaultBackupTests: XCTestCase {
         // Invalid tag (!= 16 bytes)
         var badTag = backup
         badTag.cipher.tag = Data(repeating: 3, count: 8)
-        XCTAssertThrowsError(try service.restoreBackup(backup: badTag, passphrase: passphrase)) { error in
-            guard case .corruptedPayload(let details)? = error as? VaultBackupError else {
+        assertRestoreFails(backup: badTag, passphrase: passphrase) { error in
+            guard case .corruptedPayload(let details) = error else {
                 XCTFail("Expected corruptedPayload for invalid tag, got \(error)")
                 return
             }
@@ -328,39 +361,55 @@ final class EncryptedVaultBackupTests: XCTestCase {
 
         // Secret hidden in customSettings preferences
         var preferencesWithSecret = VaultPreferences()
-        preferencesWithSecret.customSettings["api_key"] = fixturePEM(labelWords: ["RSA", "PRIVATE", "KEY"])
-        XCTAssertThrowsError(try service.exportBackup(
-            catalog: snapshot,
-            preferences: preferencesWithSecret,
-            passphrase: fixturePassphrase(),
-            options: testOptions
-        )) { error in
-            XCTAssertEqual(error as? VaultBackupError, .credentialsDisallowed("Prohibited private key pattern detected in vault payload."))
+        preferencesWithSecret.customSettings["api_key"] = fixturePEM(labelWords: [
+            "RSA", "PRIVATE", "KEY",
+        ])
+        XCTAssertThrowsError(
+            try service.exportBackup(
+                catalog: snapshot,
+                preferences: preferencesWithSecret,
+                passphrase: fixturePassphrase(),
+                options: testOptions
+            )
+        ) { error in
+            XCTAssertEqual(
+                error as? VaultBackupError,
+                .credentialsDisallowed("Prohibited private key pattern detected in vault payload."))
         }
 
         // PKCS#8 encrypted private key
         var preferencesWithPKCS8 = VaultPreferences()
-        preferencesWithPKCS8.customSettings["key"] = fixturePEM(labelWords: ["ENCRYPTED", "PRIVATE", "KEY"])
-        XCTAssertThrowsError(try service.exportBackup(
-            catalog: snapshot,
-            preferences: preferencesWithPKCS8,
-            passphrase: fixturePassphrase(),
-            options: testOptions
-        )) { error in
-            XCTAssertEqual(error as? VaultBackupError, .credentialsDisallowed("Prohibited private key pattern detected in vault payload."))
+        preferencesWithPKCS8.customSettings["key"] = fixturePEM(labelWords: [
+            "ENCRYPTED", "PRIVATE", "KEY",
+        ])
+        XCTAssertThrowsError(
+            try service.exportBackup(
+                catalog: snapshot,
+                preferences: preferencesWithPKCS8,
+                passphrase: fixturePassphrase(),
+                options: testOptions
+            )
+        ) { error in
+            XCTAssertEqual(
+                error as? VaultBackupError,
+                .credentialsDisallowed("Prohibited private key pattern detected in vault payload."))
         }
 
         // PuTTY private key format
         var preferencesWithPuTTY = VaultPreferences()
         let puttyPrefix = "PuTTY" + "-User-Key-File-2: ssh-rsa" + "\nEncryption:"
         preferencesWithPuTTY.customSettings["putty"] = puttyPrefix + UUID().uuidString
-        XCTAssertThrowsError(try service.exportBackup(
-            catalog: snapshot,
-            preferences: preferencesWithPuTTY,
-            passphrase: fixturePassphrase(),
-            options: testOptions
-        )) { error in
-            XCTAssertEqual(error as? VaultBackupError, .credentialsDisallowed("Prohibited private key pattern detected in vault payload."))
+        XCTAssertThrowsError(
+            try service.exportBackup(
+                catalog: snapshot,
+                preferences: preferencesWithPuTTY,
+                passphrase: fixturePassphrase(),
+                options: testOptions
+            )
+        ) { error in
+            XCTAssertEqual(
+                error as? VaultBackupError,
+                .credentialsDisallowed("Prohibited private key pattern detected in vault payload."))
         }
     }
 

@@ -1,38 +1,58 @@
-import XCTest
-@testable import Shh
 import ShhCore
 import ShhSSH
+import XCTest
+
+@testable import Shh
 
 @MainActor
 final class HetznerConnectionIntegrationTests: XCTestCase {
-    func testSavedHetznerHostLoadsAndConnectsSuccessfully() async throws {
-        // 1. Verify shared snapshot exists and contains Hetzner
+    private struct HetznerFixture {
+        let host: Host
+        let identity: IdentityDescriptor
+        let trustStore: InMemoryTrustStore
+        let credentialStore: KeychainCredentialStore
+    }
+
+    private func loadHetznerFixture() throws -> HetznerFixture {
         let helper = FileProviderManagerHelper.shared
         guard let snapshot = helper.loadSharedSnapshot(),
-              let hetznerHost = snapshot.hosts.first(where: { $0.name == "Hetzner" }),
-              let idID = hetznerHost.identityID,
-              let hetznerIdentity = snapshot.identities.first(where: { $0.id == idID }) else {
+            let hetznerHost = snapshot.hosts.first(where: { $0.name == "Hetzner" }),
+            let idID = hetznerHost.identityID,
+            let hetznerIdentity = snapshot.identities.first(where: { $0.id == idID })
+        else {
             throw XCTSkip("No saved Hetzner host found in simulator shared container")
         }
 
-        // 2. Initialize AppContainer with production transport and real keychain
-        let ag = KeychainCredentialStore.defaultSharedAccessGroup
-        let credentialStore = KeychainCredentialStore(accessGroup: ag)
+        let credentialStore = KeychainCredentialStore(
+            accessGroup: KeychainCredentialStore.defaultSharedAccessGroup)
         let trustStore = InMemoryTrustStore(records: helper.loadSharedTrustRecords() ?? [])
+        return HetznerFixture(
+            host: hetznerHost,
+            identity: hetznerIdentity,
+            trustStore: trustStore,
+            credentialStore: credentialStore
+        )
+    }
+
+    func testSavedHetznerHostLoadsAndConnectsSuccessfully() async throws {
+        // 1. Verify shared snapshot exists and contains Hetzner
+        let fixture = try loadHetznerFixture()
+
+        // 2. Initialize AppContainer with production transport and real keychain
 
         let testCatalog = InMemoryCatalog(seedDemoData: false)
-        try await testCatalog.save(hetznerIdentity)
-        try await testCatalog.save(hetznerHost)
+        try await testCatalog.save(fixture.identity)
+        try await testCatalog.save(fixture.host)
 
         let container = AppContainer(
             catalog: testCatalog,
-            trustStore: trustStore,
-            credentialStore: credentialStore,
-            transport: LiveSSHTransport(credentialStore: credentialStore)
+            trustStore: fixture.trustStore,
+            credentialStore: fixture.credentialStore,
+            transport: LiveSSHTransport(credentialStore: fixture.credentialStore)
         )
 
         // 3. First connection attempt: should encounter TOFU host key challenge if untrusted
-        await container.connect(to: hetznerHost)
+        await container.connect(to: fixture.host)
 
         if let challenge = container.pendingTrustChallenge {
             XCTAssertEqual(challenge.algorithm, "ssh-ed25519")
@@ -47,72 +67,56 @@ final class HetznerConnectionIntegrationTests: XCTestCase {
             return XCTFail("Expected active session for host")
         }
 
-        XCTAssertEqual(session.hostID, hetznerHost.id)
+        XCTAssertEqual(session.hostID, fixture.host.id)
         XCTAssertEqual(session.state, .connected)
         XCTAssertNil(container.lastConnectionFailure)
 
         // Wait for SFTP setup to complete
-        for _ in 0..<50 {
-            if container.sftpRepository != nil || container.sftpErrorMessage != nil {
-                break
-            }
-            try await Task.sleep(nanoseconds: 100_000_000)
+        try await eventually(
+            timeout: 5.0,
+            pollIntervalNanoseconds: 100_000_000,
+            failOnTimeout: false
+        ) {
+            container.sftpRepository != nil || container.sftpErrorMessage != nil
         }
-        XNilOrEmpty: do {
-            XCTAssertNil(container.sftpErrorMessage)
-            XCTAssertNotNil(container.sftpRepository)
-        }
+        XCTAssertNil(container.sftpErrorMessage)
+        XCTAssertNotNil(container.sftpRepository)
 
         // Clean up connection
         await container.disconnect()
     }
 
     func testSavedHetznerHostSFTPConnectAndListDirectory() async throws {
-        let helper = FileProviderManagerHelper.shared
-        guard let snapshot = helper.loadSharedSnapshot(),
-              let hetznerHost = snapshot.hosts.first(where: { $0.name == "Hetzner" }),
-              let idID = hetznerHost.identityID,
-              let hetznerIdentity = snapshot.identities.first(where: { $0.id == idID }) else {
-            throw XCTSkip("No saved Hetzner host found in simulator shared container")
-        }
-
-        let ag = KeychainCredentialStore.defaultSharedAccessGroup
-        let credentialStore = KeychainCredentialStore(accessGroup: ag)
-        let trustStore = InMemoryTrustStore(records: helper.loadSharedTrustRecords() ?? [])
+        let fixture = try loadHetznerFixture()
 
         let sftp = try await LiveSFTPRepository.connect(
-            host: hetznerHost,
-            identity: hetznerIdentity,
-            trustEvaluator: trustStore,
-            credentialStore: credentialStore
+            host: fixture.host,
+            identity: fixture.identity,
+            trustEvaluator: fixture.trustStore,
+            credentialStore: fixture.credentialStore
         )
         defer {
             Task { await sftp.close() }
         }
 
         let contents = try await sftp.listDirectory(at: RemotePath("/"))
-        XCTAssertFalse(contents.isEmpty, "SFTP initial directory listing should contain root entries")
-        XCTAssertTrue(contents.contains(where: { $0.name == "etc" || $0.name == "var" || $0.name == "home" || $0.name == "usr" || $0.name == "bin" }))
+        XCTAssertFalse(
+            contents.isEmpty, "SFTP initial directory listing should contain root entries")
+        XCTAssertTrue(
+            contents.contains(where: {
+                $0.name == "etc" || $0.name == "var" || $0.name == "home" || $0.name == "usr"
+                    || $0.name == "bin"
+            }))
     }
 
     func testSavedHetznerHostTmuxProbeAndParseSessions() async throws {
-        let helper = FileProviderManagerHelper.shared
-        guard let snapshot = helper.loadSharedSnapshot(),
-              let hetznerHost = snapshot.hosts.first(where: { $0.name == "Hetzner" }),
-              let idID = hetznerHost.identityID,
-              let hetznerIdentity = snapshot.identities.first(where: { $0.id == idID }) else {
-            throw XCTSkip("No saved Hetzner host found in simulator shared container")
-        }
+        let fixture = try loadHetznerFixture()
 
-        let ag = KeychainCredentialStore.defaultSharedAccessGroup
-        let credentialStore = KeychainCredentialStore(accessGroup: ag)
-        let trustStore = InMemoryTrustStore(records: helper.loadSharedTrustRecords() ?? [])
-
-        let transport = LiveSSHTransport(credentialStore: credentialStore)
+        let transport = LiveSSHTransport(credentialStore: fixture.credentialStore)
         let connection = try await transport.connect(
-            host: hetznerHost,
-            identity: hetznerIdentity,
-            trustEvaluator: trustStore
+            host: fixture.host,
+            identity: fixture.identity,
+            trustEvaluator: fixture.trustStore
         )
         defer {
             Task { await connection.close() }

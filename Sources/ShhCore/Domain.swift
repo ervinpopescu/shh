@@ -662,18 +662,13 @@ public struct PortForwardingRule: Identifiable, Codable, Hashable, Sendable {
         guard !localHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw ShhValidationError.invalidBindAddress
         }
-        if type == .local {
-            guard let rHost = remoteHost?.trimmingCharacters(in: .whitespacesAndNewlines), !rHost.isEmpty else {
-                throw ShhValidationError.invalidDestination
-            }
-            guard let rPort = remotePort, rPort > 0 else {
-                throw ShhValidationError.invalidDestination
-            }
-        } else if type == .remote {
-            guard let rHost = remoteHost?.trimmingCharacters(in: .whitespacesAndNewlines), !rHost.isEmpty else {
-                throw ShhValidationError.invalidDestination
-            }
-            guard remotePort != nil else {
+        if type == .local || type == .remote {
+            guard
+                let rHost = remoteHost?.trimmingCharacters(in: .whitespacesAndNewlines),
+                !rHost.isEmpty,
+                let rPort = remotePort,
+                type == .remote || rPort > 0
+            else {
                 throw ShhValidationError.invalidDestination
             }
         }
@@ -827,22 +822,24 @@ public enum LastUsedMultiplexerTarget: Codable, Equatable, Hashable, Sendable {
         }
     }
 
-    public static func tmuxTarget(_ value: String) -> LastUsedMultiplexerTarget? {
-        let value = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty, value.count <= 256,
-              !value.unicodeScalars.contains(where: { $0.properties.isWhitespace || $0.value < 0x20 }) else {
+    private static func validatedIdentifier(_ value: String) -> String? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 256,
+            !trimmed.unicodeScalars.contains(where: {
+                $0.properties.isWhitespace || $0.value < 0x20
+            })
+        else {
             return nil
         }
-        return .tmux(sessionID: value)
+        return trimmed
+    }
+
+    public static func tmuxTarget(_ value: String) -> LastUsedMultiplexerTarget? {
+        validatedIdentifier(value).map { .tmux(sessionID: $0) }
     }
 
     public static func herdrTarget(_ value: String) -> LastUsedMultiplexerTarget? {
-        let value = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty, value.count <= 256,
-              !value.unicodeScalars.contains(where: { $0.properties.isWhitespace || $0.value < 0x20 }) else {
-            return nil
-        }
-        return .herdr(workspaceID: value)
+        validatedIdentifier(value).map { .herdr(workspaceID: $0) }
     }
 }
 
@@ -1098,7 +1095,7 @@ public struct ConnectionFailure: Codable, Sendable, Equatable, Identifiable {
                 return ConnectionFailure(
                     stage: .sshNegotiation,
                     reason: "SSH negotiation failed.",
-                    technicalDetail: "Remote failure during protocol handshake: \(Redactor().redact(message))",
+                    technicalDetail: "Remote failure during protocol handshake: \(message)",
                     recoveryAction: "Verify remote SSH server health, algorithm compatibility, and logs."
                 )
             }
@@ -1126,7 +1123,7 @@ public struct ConnectionFailure: Codable, Sendable, Equatable, Identifiable {
         return ConnectionFailure(
             stage: .sshNegotiation,
             reason: "Connection failed.",
-            technicalDetail: "An unexpected error occurred: \(Redactor().redact(desc))",
+            technicalDetail: "An unexpected error occurred: \(desc)",
             recoveryAction: "Check network settings and try connecting again."
         )
     }
@@ -1358,22 +1355,14 @@ public struct ServerTelemetryParser: Sendable {
         stat: String? = nil,
         uptime: String? = nil
     ) -> ServerTelemetry {
-        var combined = ""
-        if let loadavg { combined += loadavg + "\n" }
-        if let meminfo { combined += meminfo + "\n" }
-        if let stat { combined += stat + "\n" }
-        if let uptime { combined += uptime + "\n" }
-        return parse(combined)
+        parse([loadavg, meminfo, stat, uptime].compactMap { $0 }.joined(separator: "\n"))
     }
 
     public func parseMacOS(
         vmStat: String? = nil,
         uptime: String? = nil
     ) -> ServerTelemetry {
-        var combined = ""
-        if let vmStat { combined += vmStat + "\n" }
-        if let uptime { combined += uptime + "\n" }
-        return parse(combined)
+        parse([vmStat, uptime].compactMap { $0 }.joined(separator: "\n"))
     }
 
     // MARK: - Linux /proc Parsers
@@ -1575,29 +1564,20 @@ public struct ServerTelemetryParser: Sendable {
         // Check if string contains comma-separated chunks like "3 days, 4:15" or "10 days, 23 min"
         let parts = cleaned.components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespaces) }
 
+        let unitMultipliers: [(tokens: [String], multiplier: TimeInterval)] = [
+            (["day"], 86400),
+            (["min"], 60),
+            (["hr", "hour"], 3600),
+            (["sec"], 1),
+        ]
+
         for part in parts {
-            if part.contains("day") {
+            if let unit = unitMultipliers.first(where: { entry in
+                entry.tokens.contains { part.contains($0) }
+            }) {
                 let digits = part.prefix(while: \.isNumber)
-                if let days = Double(digits) {
-                    totalSeconds += days * 86400
-                    matched = true
-                }
-            } else if part.contains("min") {
-                let digits = part.prefix(while: \.isNumber)
-                if let mins = Double(digits) {
-                    totalSeconds += mins * 60
-                    matched = true
-                }
-            } else if part.contains("hr") || part.contains("hour") {
-                let digits = part.prefix(while: \.isNumber)
-                if let hrs = Double(digits) {
-                    totalSeconds += hrs * 3600
-                    matched = true
-                }
-            } else if part.contains("sec") {
-                let digits = part.prefix(while: \.isNumber)
-                if let secs = Double(digits) {
-                    totalSeconds += secs
+                if let value = Double(digits) {
+                    totalSeconds += value * unit.multiplier
                     matched = true
                 }
             } else if part.contains(":") {

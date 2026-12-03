@@ -31,19 +31,11 @@ public actor DemoSFTPRepository: SFTPRepository, SFTPRestrictedUploader, RemoteF
     public var simulateTransferChunkDelay: TimeInterval = 0
 
     public init(seedDemoData: Bool = true) {
-        if seedDemoData {
-            self.nodes = Self.makeDefaultHierarchy()
-        } else {
-            self.nodes = Self.makeMinimalHierarchy()
-        }
+        self.nodes = seedDemoData ? Self.makeDefaultHierarchy() : Self.makeMinimalHierarchy()
     }
 
     public func reset(seedDemoData: Bool = true) {
-        if seedDemoData {
-            self.nodes = Self.makeDefaultHierarchy()
-        } else {
-            self.nodes = Self.makeMinimalHierarchy()
-        }
+        self.nodes = seedDemoData ? Self.makeDefaultHierarchy() : Self.makeMinimalHierarchy()
     }
 
     public func seedDefaultHierarchy() {
@@ -213,21 +205,28 @@ public actor DemoSFTPRepository: SFTPRepository, SFTPRestrictedUploader, RemoteF
 
     // MARK: - SFTPRepository & RemoteFileRepository Implementation
 
-    public func listDirectory(at path: RemotePath) async throws -> [RemoteFile] {
-        try Task.checkCancellation()
-        guard let parentNode = nodes[path.description] else {
+    private func resolveNode(at path: RemotePath, throwOnDanglingSymlink: Bool) throws -> DemoNode {
+        guard var targetNode = nodes[path.description] else {
             throw SFTPRepositoryError.notFound(path: path.description)
         }
-        var targetNode = parentNode
         var depth = 0
         while targetNode.entryType == .symlink, let target = targetNode.symlinkTarget, depth < 10 {
             let targetPath = target.hasPrefix("/") ? RemotePath(target) : targetNode.path.parent.appending(target)
             guard let resolved = nodes[targetPath.description] else {
-                throw SFTPRepositoryError.notFound(path: target)
+                if throwOnDanglingSymlink {
+                    throw SFTPRepositoryError.notFound(path: target)
+                }
+                break
             }
             targetNode = resolved
             depth += 1
         }
+        return targetNode
+    }
+
+    public func listDirectory(at path: RemotePath) async throws -> [RemoteFile] {
+        try Task.checkCancellation()
+        let targetNode = try resolveNode(at: path, throwOnDanglingSymlink: true)
         guard targetNode.entryType == .directory else {
             throw SFTPRepositoryError.notADirectory(path: path.description)
         }
@@ -246,37 +245,12 @@ public actor DemoSFTPRepository: SFTPRepository, SFTPRestrictedUploader, RemoteF
 
     public func fetchAttributes(at path: RemotePath) async throws -> RemoteFile {
         try Task.checkCancellation()
-        guard let node = nodes[path.description] else {
-            throw SFTPRepositoryError.notFound(path: path.description)
-        }
-        var targetNode = node
-        var depth = 0
-        while targetNode.entryType == .symlink, let target = targetNode.symlinkTarget, depth < 10 {
-            let targetPath = target.hasPrefix("/") ? RemotePath(target) : targetNode.path.parent.appending(target)
-            guard let resolved = nodes[targetPath.description] else {
-                break
-            }
-            targetNode = resolved
-            depth += 1
-        }
-        return targetNode.toRemoteFile()
+        return try resolveNode(at: path, throwOnDanglingSymlink: false).toRemoteFile()
     }
 
     public func readFile(at path: RemotePath) async throws -> Data {
         try Task.checkCancellation()
-        guard let node = nodes[path.description] else {
-            throw SFTPRepositoryError.notFound(path: path.description)
-        }
-        var targetNode = node
-        var depth = 0
-        while targetNode.entryType == .symlink, let target = targetNode.symlinkTarget, depth < 10 {
-            let targetPath = target.hasPrefix("/") ? RemotePath(target) : targetNode.path.parent.appending(target)
-            guard let resolved = nodes[targetPath.description] else {
-                throw SFTPRepositoryError.notFound(path: target)
-            }
-            targetNode = resolved
-            depth += 1
-        }
+        let targetNode = try resolveNode(at: path, throwOnDanglingSymlink: true)
         guard targetNode.entryType != .directory else {
             throw SFTPRepositoryError.isDirectory(path: path.description)
         }

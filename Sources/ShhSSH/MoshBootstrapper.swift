@@ -18,7 +18,8 @@ public enum MoshBootstrapError: Error, Equatable, LocalizedError, Sendable {
         case .executionFailed(let exitStatus, let stderr):
             return "mosh-server failed with exit status \(exitStatus): \(stderr)"
         case .invalidHandshake(let output):
-            return "Failed to parse MOSH CONNECT handshake from output: \(MoshBootstrapper.redactKeyTokens(in: output))"
+            return
+                "Failed to parse MOSH CONNECT handshake from output: \(MoshBootstrapper.redactKeyTokens(in: output))"
         case .missingPortOrKey:
             return "mosh-server output did not contain valid UDP port and session key"
         case .timeout:
@@ -37,11 +38,13 @@ public struct MoshBootstrapper: Sendable {
     public init() {}
 
     public static func redactKeyTokens(in text: String) -> String {
-        guard let regex = try? NSRegularExpression(pattern: "MOSH CONNECT\\s+(\\S+)\\s+(\\S+)") else {
+        guard let regex = try? NSRegularExpression(pattern: "MOSH CONNECT\\s+(\\S+)\\s+(\\S+)")
+        else {
             return text
         }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
-        return regex.stringByReplacingMatches(in: text, range: range, withTemplate: "MOSH CONNECT $1 [REDACTED]")
+        return regex.stringByReplacingMatches(
+            in: text, range: range, withTemplate: "MOSH CONNECT $1 [REDACTED]")
     }
 
     public static func buildCommand(
@@ -53,7 +56,8 @@ public struct MoshBootstrapper: Sendable {
         let rawCmd = options.serverCommand.trimmingCharacters(in: .whitespaces)
         let serverCmd = rawCmd.isEmpty ? "mosh-server" : rawCmd
 
-        let allowedCharacterSet = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/.-_ ")
+        let allowedCharacterSet = CharacterSet(
+            charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/.-_ ")
         guard serverCmd.unicodeScalars.allSatisfy({ allowedCharacterSet.contains($0) }) else {
             throw MoshBootstrapError.invalidServerCommand(serverCmd)
         }
@@ -100,7 +104,8 @@ public struct MoshBootstrapper: Sendable {
 
             // Match "MOSH CONNECT <port> <key>"
             if let connectRange = trimmed.range(of: "MOSH CONNECT") {
-                let remainder = trimmed[connectRange.upperBound...].trimmingCharacters(in: .whitespaces)
+                let remainder = trimmed[connectRange.upperBound...].trimmingCharacters(
+                    in: .whitespaces)
                 let tokens = remainder.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
                 if tokens.count >= 2 {
                     if let port = UInt16(tokens[0]) {
@@ -113,8 +118,11 @@ public struct MoshBootstrapper: Sendable {
             // Match optional PID pattern
             if parsedPid == nil {
                 if let pidRange = trimmed.range(of: "MOSH PID") {
-                    let remainder = trimmed[pidRange.upperBound...].trimmingCharacters(in: .whitespaces)
-                    let tokens = remainder.components(separatedBy: .whitespaces).filter { !$0.isEmpty }
+                    let remainder = trimmed[pidRange.upperBound...].trimmingCharacters(
+                        in: .whitespaces)
+                    let tokens = remainder.components(separatedBy: .whitespaces).filter {
+                        !$0.isEmpty
+                    }
                     if let first = tokens.first, let pidVal = Int(first) {
                         parsedPid = pidVal
                     }
@@ -145,6 +153,18 @@ public struct MoshBootstrapper: Sendable {
         return nil
     }
 
+    private static func executionError(
+        exitCode: Int32,
+        stderr: String,
+        serverCommand: String
+    ) -> MoshBootstrapError {
+        let trimmedStderr = stderr.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+        if trimmedStderr.contains("command not found") || trimmedStderr.contains("not found") {
+            return .serverCommandNotFound(serverCommand)
+        }
+        return .executionFailed(exitStatus: exitCode, stderr: trimmedStderr)
+    }
+
     public func bootstrap(
         executor: any SSHCommandExecuting,
         options: MoshOptions,
@@ -152,18 +172,20 @@ public struct MoshBootstrapper: Sendable {
         remoteCommand: String? = nil,
         timeout: TimeInterval? = 15.0
     ) async throws -> MoshSessionInfo {
-        let command = try Self.buildCommand(options: options, initialSize: initialSize, remoteCommand: remoteCommand)
-        let result = try await executor.executeCommand(command, timeout: timeout, maxOutputBytes: 65536)
+        let command = try Self.buildCommand(
+            options: options, initialSize: initialSize, remoteCommand: remoteCommand)
+        let result = try await executor.executeCommand(
+            command, timeout: timeout, maxOutputBytes: 65536)
 
         let stdoutStr = result.stdout
         let stderrStr = result.stderr
 
         if result.exitCode != 0 && stdoutStr.isEmpty {
-            let trimmedStderr = stderrStr.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
-            if trimmedStderr.contains("command not found") || trimmedStderr.contains("not found") {
-                throw MoshBootstrapError.serverCommandNotFound(options.serverCommand)
-            }
-            throw MoshBootstrapError.executionFailed(exitStatus: result.exitCode, stderr: trimmedStderr)
+            throw Self.executionError(
+                exitCode: result.exitCode,
+                stderr: stderrStr,
+                serverCommand: options.serverCommand
+            )
         }
 
         let combined = stdoutStr + "\n" + stderrStr
@@ -171,11 +193,11 @@ public struct MoshBootstrapper: Sendable {
             return try Self.parseOutput(combined)
         } catch {
             if result.exitCode != 0 {
-                let trimmedStderr = stderrStr.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
-                if trimmedStderr.contains("command not found") || trimmedStderr.contains("not found") {
-                    throw MoshBootstrapError.serverCommandNotFound(options.serverCommand)
-                }
-                throw MoshBootstrapError.executionFailed(exitStatus: result.exitCode, stderr: trimmedStderr)
+                throw Self.executionError(
+                    exitCode: result.exitCode,
+                    stderr: stderrStr,
+                    serverCommand: options.serverCommand
+                )
             }
             throw error
         }

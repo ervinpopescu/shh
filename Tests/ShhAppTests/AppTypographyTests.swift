@@ -2,6 +2,7 @@ import ShhCore
 import SwiftUI
 import UIKit
 import XCTest
+
 @testable import Shh
 
 final class AppTypographyTests: XCTestCase {
@@ -172,24 +173,20 @@ final class AppTypographyTests: XCTestCase {
         .appDynamicTypeRange()
 
         // Compact environment
-        let compactController = UIHostingController(
-            rootView: sampleView.environment(
+        assertViewLoads(
+            sampleView.environment(
                 \.horizontalSizeClass,
                 Optional(UserInterfaceSizeClass.compact)
             )
         )
-        compactController.loadViewIfNeeded()
-        XCTAssertNotNil(compactController.view)
 
         // Regular environment
-        let regularController = UIHostingController(
-            rootView: sampleView.environment(
+        assertViewLoads(
+            sampleView.environment(
                 \.horizontalSizeClass,
                 Optional(UserInterfaceSizeClass.regular)
             )
         )
-        regularController.loadViewIfNeeded()
-        XCTAssertNotNil(regularController.view)
     }
 
     @MainActor
@@ -231,7 +228,9 @@ final class AppTypographyTests: XCTestCase {
         unconstrainedController.view.bounds = CGRect(x: 0, y: 0, width: 320, height: 600)
         unconstrainedController.loadViewIfNeeded()
         unconstrainedController.view.layoutIfNeeded()
-        let unconstrainedHeight = unconstrainedController.sizeThatFits(in: CGSize(width: 320, height: 600)).height
+        let unconstrainedHeight = unconstrainedController.sizeThatFits(
+            in: CGSize(width: 320, height: 600)
+        ).height
 
         let clampedController = UIHostingController(
             rootView: HostRow(host: host)
@@ -241,7 +240,8 @@ final class AppTypographyTests: XCTestCase {
         clampedController.view.bounds = CGRect(x: 0, y: 0, width: 320, height: 600)
         clampedController.loadViewIfNeeded()
         clampedController.view.layoutIfNeeded()
-        let clampedHeight = clampedController.sizeThatFits(in: CGSize(width: 320, height: 600)).height
+        let clampedHeight = clampedController.sizeThatFits(in: CGSize(width: 320, height: 600))
+            .height
 
         XCTAssertGreaterThan(clampedHeight, 44)
         XCTAssertLessThanOrEqual(clampedHeight, unconstrainedHeight)
@@ -268,27 +268,21 @@ final class AppTypographyTests: XCTestCase {
         for host in [normalHost, longAddressHost] {
             let rowView = HostRow(host: host)
 
-            let compactController = UIHostingController(
-                rootView: rowView.environment(
+            assertViewLoads(
+                rowView.environment(
                     \.horizontalSizeClass,
                     Optional(UserInterfaceSizeClass.compact)
-                )
+                ),
+                size: CGSize(width: 320, height: 60)
             )
-            compactController.loadViewIfNeeded()
-            compactController.view.bounds = CGRect(x: 0, y: 0, width: 320, height: 60)
-            compactController.view.layoutIfNeeded()
-            XCTAssertNotNil(compactController.view)
 
-            let regularController = UIHostingController(
-                rootView: rowView.environment(
+            assertViewLoads(
+                rowView.environment(
                     \.horizontalSizeClass,
                     Optional(UserInterfaceSizeClass.regular)
-                )
+                ),
+                size: CGSize(width: 768, height: 60)
             )
-            regularController.loadViewIfNeeded()
-            regularController.view.bounds = CGRect(x: 0, y: 0, width: 768, height: 60)
-            regularController.view.layoutIfNeeded()
-            XCTAssertNotNil(regularController.view)
         }
     }
 }

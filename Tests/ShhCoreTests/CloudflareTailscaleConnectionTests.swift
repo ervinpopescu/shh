@@ -1,4 +1,5 @@
 import XCTest
+
 @testable import ShhCore
 
 final class CloudflareTailscaleConnectionTests: XCTestCase {
@@ -15,11 +16,13 @@ final class CloudflareTailscaleConnectionTests: XCTestCase {
         XCTAssertEqual(options.clientID, clientID)
         XCTAssertEqual(options.clientSecretKeychainRef, keychainReference)
         XCTAssertEqual(options.tunnelDomain, "ssh.company.internal")
-        XCTAssertEqual(options, CloudflareAccessOptions(
-            clientID: clientID,
-            clientSecretKeychainRef: keychainReference,
-            tunnelDomain: "ssh.company.internal"
-        ))
+        XCTAssertEqual(
+            options,
+            CloudflareAccessOptions(
+                clientID: clientID,
+                clientSecretKeychainRef: keychainReference,
+                tunnelDomain: "ssh.company.internal"
+            ))
     }
 
     func testTailscaleOptionsInitAndProperties() {
@@ -51,11 +54,8 @@ final class CloudflareTailscaleConnectionTests: XCTestCase {
             connection: .cloudflareAccess(cfOpts)
         )
 
-        let encoder = JSONEncoder()
-        let data = try encoder.encode(host)
-
-        let decoder = JSONDecoder()
-        let decoded = try decoder.decode(Host.self, from: data)
+        let data = try JSONEncoder().encode(host)
+        let decoded = try JSONDecoder().decode(Host.self, from: data)
 
         XCTAssertEqual(decoded.id, host.id)
         XCTAssertEqual(decoded.name, "Cloudflare Bastion")
@@ -83,11 +83,8 @@ final class CloudflareTailscaleConnectionTests: XCTestCase {
             connection: .tailscale(tsOpts)
         )
 
-        let encoder = JSONEncoder()
-        let data = try encoder.encode(host)
-
-        let decoder = JSONDecoder()
-        let decoded = try decoder.decode(Host.self, from: data)
+        let data = try JSONEncoder().encode(host)
+        let decoded = try JSONDecoder().decode(Host.self, from: data)
 
         XCTAssertEqual(decoded.id, host.id)
         XCTAssertEqual(decoded.name, "Tailscale Server")
@@ -103,46 +100,30 @@ final class CloudflareTailscaleConnectionTests: XCTestCase {
     }
 
     func testBackwardCompatibilityWithLegacyHostWithoutConnectionField() throws {
-        let legacyJSON = """
-        {
-            "id": "\(UUID().uuidString)",
-            "name": "Legacy Server",
-            "hostname": "192.168.1.50",
-            "port": 22,
-            "username": "admin",
-            "tagIDs": [],
-            "health": "healthy",
-            "voicePolicy": {"isEnabled": false, "allowedModes": []},
-            "forwardingRules": []
-        }
-        """
-
-        let decoded = try JSONDecoder().decode(Host.self, from: Data(legacyJSON.utf8))
+        let decoded = try decodeLegacyHost(
+            name: "Legacy Server",
+            hostname: "192.168.1.50",
+            username: "admin",
+            health: "healthy"
+        )
         XCTAssertEqual(decoded.name, "Legacy Server")
         if case .ssh(let opts) = decoded.connection {
             XCTAssertEqual(opts.strictHostKeyChecking, .prompt)
         } else {
-            XCTFail("Expected default .ssh connection profile for legacy payload without connection field")
+            XCTFail(
+                "Expected default .ssh connection profile for legacy payload without connection field"
+            )
         }
     }
 
     func testBackwardCompatibilityWithLegacyStandardStringConnectionField() throws {
-        let legacyJSON = """
-        {
-            "id": "\(UUID().uuidString)",
-            "name": "Legacy Standard String Host",
-            "hostname": "legacy.standard.net",
-            "port": 22,
-            "username": "root",
-            "connection": "standard",
-            "tagIDs": [],
-            "health": "healthy",
-            "voicePolicy": {"isEnabled": false, "allowedModes": []},
-            "forwardingRules": []
-        }
-        """
-
-        let decoded = try JSONDecoder().decode(Host.self, from: Data(legacyJSON.utf8))
+        let decoded = try decodeLegacyHost(
+            name: "Legacy Standard String Host",
+            hostname: "legacy.standard.net",
+            username: "root",
+            health: "healthy",
+            connectionFragment: "\"standard\""
+        )
         XCTAssertEqual(decoded.name, "Legacy Standard String Host")
         if case .ssh = decoded.connection {
             // Expected
@@ -152,27 +133,19 @@ final class CloudflareTailscaleConnectionTests: XCTestCase {
     }
 
     func testBackwardCompatibilityWithLegacyStandardObjectConnectionField() throws {
-        let legacyJSON = """
-        {
-            "id": "\(UUID().uuidString)",
-            "name": "Legacy Standard Object Host",
-            "hostname": "standard.object.net",
-            "port": 22,
-            "username": "ubuntu",
-            "connection": {
-                "standard": {
-                    "strictHostKeyChecking": "trustedOnly",
-                    "connectTimeoutSeconds": 10
+        let decoded = try decodeLegacyHost(
+            name: "Legacy Standard Object Host",
+            hostname: "standard.object.net",
+            username: "ubuntu",
+            connectionFragment: """
+                {
+                    "standard": {
+                        "strictHostKeyChecking": "trustedOnly",
+                        "connectTimeoutSeconds": 10
+                    }
                 }
-            },
-            "tagIDs": [],
-            "health": "unknown",
-            "voicePolicy": {"isEnabled": false, "allowedModes": []},
-            "forwardingRules": []
-        }
-        """
-
-        let decoded = try JSONDecoder().decode(Host.self, from: Data(legacyJSON.utf8))
+                """
+        )
         XCTAssertEqual(decoded.name, "Legacy Standard Object Host")
         if case .ssh(let opts) = decoded.connection {
             XCTAssertEqual(opts.strictHostKeyChecking, .trustedOnly)
@@ -184,61 +157,70 @@ final class CloudflareTailscaleConnectionTests: XCTestCase {
 
     func testBackwardCompatibilityWithLegacyProxyJumpAndMosh() throws {
         let jumpHostID = UUID()
-        let proxyJumpJSON = """
-        {
-            "id": "\(UUID().uuidString)",
-            "name": "Legacy Bastion Target",
-            "hostname": "internal.lan",
-            "port": 22,
-            "username": "deploy",
-            "connection": {
-                "proxyJump": {
-                    "hopHostIDs": ["\(jumpHostID.uuidString)"],
-                    "sshOptions": {"strictHostKeyChecking": "prompt"}
+        let decodedJump = try decodeLegacyHost(
+            name: "Legacy Bastion Target",
+            hostname: "internal.lan",
+            username: "deploy",
+            connectionFragment: """
+                {
+                    "proxyJump": {
+                        "hopHostIDs": ["\(jumpHostID.uuidString)"],
+                        "sshOptions": {"strictHostKeyChecking": "prompt"}
+                    }
                 }
-            },
-            "tagIDs": [],
-            "health": "unknown",
-            "voicePolicy": {"isEnabled": false, "allowedModes": []},
-            "forwardingRules": []
-        }
-        """
-
-        let decodedJump = try JSONDecoder().decode(Host.self, from: Data(proxyJumpJSON.utf8))
+                """
+        )
         if case .proxyJump(let jumpOpts) = decodedJump.connection {
             XCTAssertEqual(jumpOpts.hopHostIDs, [jumpHostID])
         } else {
             XCTFail("Expected .proxyJump connection")
         }
 
-        let moshJSON = """
-        {
-            "id": "\(UUID().uuidString)",
-            "name": "Legacy Mosh Target",
-            "hostname": "mosh.lan",
-            "port": 22,
-            "username": "dev",
-            "connection": {
-                "mosh": {
-                    "serverCommand": "mosh-server",
-                    "predictionMode": "adaptive",
-                    "sshOptions": {"strictHostKeyChecking": "prompt"}
+        let decodedMosh = try decodeLegacyHost(
+            name: "Legacy Mosh Target",
+            hostname: "mosh.lan",
+            username: "dev",
+            connectionFragment: """
+                {
+                    "mosh": {
+                        "serverCommand": "mosh-server",
+                        "predictionMode": "adaptive",
+                        "sshOptions": {"strictHostKeyChecking": "prompt"}
+                    }
                 }
-            },
-            "tagIDs": [],
-            "health": "unknown",
-            "voicePolicy": {"isEnabled": false, "allowedModes": []},
-            "forwardingRules": []
-        }
-        """
-
-        let decodedMosh = try JSONDecoder().decode(Host.self, from: Data(moshJSON.utf8))
+                """
+        )
         if case .mosh(let moshOpts) = decodedMosh.connection {
             XCTAssertEqual(moshOpts.serverCommand, "mosh-server")
             XCTAssertEqual(moshOpts.predictionMode, .adaptive)
         } else {
             XCTFail("Expected .mosh connection")
         }
+    }
+
+    private func decodeLegacyHost(
+        name: String,
+        hostname: String,
+        username: String,
+        health: String = "unknown",
+        connectionFragment: String? = nil
+    ) throws -> ShhCore.Host {
+        let connectionLine = connectionFragment.map { "\"connection\": \($0)," } ?? ""
+        let legacyJSON = """
+            {
+                "id": "\(UUID().uuidString)",
+                "name": "\(name)",
+                "hostname": "\(hostname)",
+                "port": 22,
+                "username": "\(username)",
+                \(connectionLine)
+                "tagIDs": [],
+                "health": "\(health)",
+                "voicePolicy": {"isEnabled": false, "allowedModes": []},
+                "forwardingRules": []
+            }
+            """
+        return try JSONDecoder().decode(ShhCore.Host.self, from: Data(legacyJSON.utf8))
     }
 
     func testHostConnectionTypeAliasAndStandardFactory() {

@@ -7,14 +7,7 @@ extension CommandDialKeyboardUITests {
         enableGenuineReduceMotionInSettings(
             XCUIApplication(bundleIdentifier: "com.apple.Preferences"))
 
-        let app = XCUIApplication()
-        app.launchArguments = ["--demo"]
-        app.launchEnvironment["SHH_DEMO_MODE"] = "1"
-        addTeardownBlock { [weak self] in
-            guard let self, app.state != .notRunning else { return }
-            self.captureReduceMotionState(app, named: "genuine-reduce-motion-teardown")
-        }
-        app.launch()
+        let app = launchDemoApp(teardownCaptureName: "genuine-reduce-motion-teardown")
         completeDemoSessionSetup(app)
         let portrait = openRotationCursor(app)
         let landscape = verifyRotationLandscape(app, portrait: portrait)
@@ -23,10 +16,20 @@ extension CommandDialKeyboardUITests {
 
     private func enableGenuineReduceMotionInSettings(_ settings: XCUIApplication) {
         settings.launch()
-        captureReduceMotionState(settings, named: "genuine-reduce-motion-settings-home")
-        tapSettingsRow("Accessibility", in: settings)
-        captureReduceMotionState(settings, named: "genuine-reduce-motion-accessibility")
-        tapSettingsRow("Motion", in: settings)
+        capture(settings, named: "genuine-reduce-motion-settings-home")
+        revealElement(
+            settings.staticTexts["Accessibility"].firstMatch,
+            in: settings.scrollViews.firstMatch,
+            app: settings,
+            named: "Accessibility"
+        ).tap()
+        capture(settings, named: "genuine-reduce-motion-accessibility")
+        revealElement(
+            settings.staticTexts["Motion"].firstMatch,
+            in: settings.scrollViews.firstMatch,
+            app: settings,
+            named: "Motion"
+        ).tap()
 
         XCTAssertTrue(
             settings.navigationBars["Motion"].exists || settings.staticTexts["Motion"].exists,
@@ -87,22 +90,18 @@ extension CommandDialKeyboardUITests {
         print(
             "native Motion before toggle rowFrame=\(rowFrame) rowValue=\(reduceMotionRow.value ?? "nil") "
                 + "leafFrame=\(leafFrame) leafValue=\(initialLeafValue)")
-        captureReduceMotionState(settings, named: "genuine-reduce-motion-motion-before-toggle")
+        capture(settings, named: "genuine-reduce-motion-motion-before-toggle")
         if initialLeafValue == "0" {
             reduceMotionLeaf.tap()
         }
 
-        let enabledExpectation = XCTNSPredicateExpectation(
-            predicate: NSPredicate { _, _ in
-                reduceMotionRow.value as? String == "1"
-                    && reduceMotionLeaf.value as? String == "1"
-            },
-            object: nil)
-        let enabledResult = XCTWaiter.wait(for: [enabledExpectation], timeout: 20)
-        XCTAssertEqual(
-            enabledResult, .completed,
-            "Native Settings did not enable the actual Reduce Motion toggle\n"
-                + settings.debugDescription)
+        waitUntil(
+            message:
+                "Native Settings did not enable the actual Reduce Motion toggle\n\(settings.debugDescription)"
+        ) {
+            reduceMotionRow.value as? String == "1"
+                && reduceMotionLeaf.value as? String == "1"
+        }
         XCTAssertEqual(
             reduceMotionLeaf.value as? String, "1",
             "Native Settings leaf toggle is not on\n\(settings.debugDescription)")
@@ -118,37 +117,6 @@ extension CommandDialKeyboardUITests {
                 + "rowValue=\(reduceMotionRow.value ?? "nil") "
                 + "leafFrame=\(reduceMotionLeaf.frame) "
                 + "leafValue=\(reduceMotionLeaf.value ?? "nil")")
-        captureReduceMotionState(settings, named: "genuine-reduce-motion-settings-enabled-proof")
-    }
-
-    private func tapSettingsRow(_ label: String, in settings: XCUIApplication) {
-        let target = settings.staticTexts[label].firstMatch
-        let scrollView = settings.scrollViews.firstMatch
-        for _ in 0..<8 {
-            if target.exists && target.isHittable {
-                target.tap()
-                return
-            }
-            if scrollView.exists && scrollView.isHittable {
-                scrollView.swipeUp()
-            } else {
-                break
-            }
-        }
-        XCTFail(
-            "Native Settings row \(label) did not become visible and hittable\n\(settings.debugDescription)"
-        )
-    }
-
-    private func captureReduceMotionState(_ app: XCUIApplication, named name: String) {
-        let screenshot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
-        screenshot.name = "\(name)-screenshot"
-        screenshot.lifetime = .keepAlways
-        add(screenshot)
-
-        let hierarchy = XCTAttachment(string: app.debugDescription)
-        hierarchy.name = "\(name)-hierarchy"
-        hierarchy.lifetime = .keepAlways
-        add(hierarchy)
+        capture(settings, named: "genuine-reduce-motion-settings-enabled-proof")
     }
 }

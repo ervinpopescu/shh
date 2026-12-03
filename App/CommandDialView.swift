@@ -7,14 +7,11 @@ private enum ShhDialPalette {
     static let base = Color(red: 0x1E / 255, green: 0x1E / 255, blue: 0x2E / 255)
     static let mantle = Color(red: 0x18 / 255, green: 0x18 / 255, blue: 0x25 / 255)
     static let surface = Color(red: 0x31 / 255, green: 0x32 / 255, blue: 0x44 / 255)
-    static let overlay = Color(red: 0x45 / 255, green: 0x47 / 255, blue: 0x5A / 255)
     static let text = Color(red: 0xCD / 255, green: 0xD6 / 255, blue: 0xF4 / 255)
     static let quiet = Color(red: 0xA6 / 255, green: 0xAD / 255, blue: 0xC8 / 255)
     static let lavender = Color(red: 0xB4 / 255, green: 0xBE / 255, blue: 0xFE / 255)
     static let blue = Color(red: 0x89 / 255, green: 0xB4 / 255, blue: 0xFA / 255)
-    static let teal = Color(red: 0x94 / 255, green: 0xE2 / 255, blue: 0xD5 / 255)
     static let green = Color(red: 0xA6 / 255, green: 0xE3 / 255, blue: 0xA1 / 255)
-    static let red = Color(red: 0xF3 / 255, green: 0x8B / 255, blue: 0xA8 / 255)
 }
 
 struct SystemDialHaptics: DialHaptics {
@@ -170,11 +167,11 @@ struct CommandDialSurface: View {
             // The parent owns the coordinate-space conversion. This value is already
             // local to the dial surface and is shared by every geometry calculation.
             let surfaceSafeAreaInsets = surfaceLocalSafeAreaInsets
-            let center = Self.baseCenter(
-                size: size, placement: placement,
+            let isListLayout = Self.usesListLayout(
+                dynamicTypeSize: dynamicTypeSize, size: size,
                 containerSize: proxy.size, safeAreaInsets: surfaceSafeAreaInsets)
             let layout = radialLayout(
-                center: center, containerSize: proxy.size,
+                containerSize: proxy.size,
                 safeAreaInsets: surfaceSafeAreaInsets)
             ZStack {
                 ShhDialPalette.mantle
@@ -194,14 +191,11 @@ struct CommandDialSurface: View {
                     .allowsHitTesting(false)
                     .zIndex(1)
 
-                if Self.usesListLayout(
-                    dynamicTypeSize: dynamicTypeSize, size: size,
-                    containerSize: proxy.size, safeAreaInsets: surfaceSafeAreaInsets
-                ) {
+                if isListLayout {
                     accessibilityLayout(safeAreaInsets: surfaceSafeAreaInsets)
                         .zIndex(4)
                 } else {
-                    wheel(layout: layout, baseCenter: center).zIndex(2)
+                    wheel(layout: layout).zIndex(2)
                 }
             }
             .animation(
@@ -213,16 +207,11 @@ struct CommandDialSurface: View {
                 value: navigation.path
             )
             .onChange(of: triggerDrag) { _, event in
-                guard let event,
-                    !Self.usesListLayout(
-                        dynamicTypeSize: dynamicTypeSize, size: size,
-                        containerSize: proxy.size, safeAreaInsets: surfaceSafeAreaInsets
-                    )
-                else { return }
+                guard let event, !isListLayout else { return }
                 let frame = proxy.frame(in: .global)
                 let point = CGPoint(
                     x: event.location.x - frame.minX, y: event.location.y - frame.minY)
-                handlePointer(at: point, ended: event.ended, layout: layout, baseCenter: center)
+                handlePointer(at: point, ended: event.ended, layout: layout)
             }
         }
         .accessibilityElement(children: .contain)
@@ -581,7 +570,7 @@ extension CommandDialSurface {
     }
 
     private func radialLayout(
-        center: CGPoint, containerSize: CGSize, safeAreaInsets: EdgeInsets
+        containerSize: CGSize, safeAreaInsets: EdgeInsets
     ) -> DialRadialLayout {
         if navigation.path.isEmpty {
             return Self.computeRadialLayout(
@@ -660,7 +649,7 @@ extension CommandDialSurface {
 
     private func accessibilityNodeButton(_ node: DialNode) -> some View {
         Button {
-            activate(node, point: nil, baseCenter: nil)
+            activate(node)
         } label: {
             HStack(spacing: 12) {
                 Image(systemName: node.systemImage ?? "circle")
@@ -713,18 +702,17 @@ extension CommandDialSurface {
         .accessibilityIdentifier("command-dial-home")
     }
 
-    private func wheel(layout: DialRadialLayout, baseCenter: CGPoint) -> some View {
+    private func wheel(layout: DialRadialLayout) -> some View {
         ZStack {
             ForEach(Array(currentNodes.enumerated()), id: \.element.id) { index, node in
                 if let point = layout.point(at: index) {
-                    radialNodeButton(
-                        node, point: point, layout: layout, baseCenter: baseCenter)
+                    radialNodeButton(node, point: point, layout: layout)
                 }
             }
             centralPuck(at: layout.center)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .highPriorityGesture(radialGesture(layout: layout, baseCenter: baseCenter))
+        .highPriorityGesture(radialGesture(layout: layout))
         .accessibilityAddTraits(.isModal)
         .accessibilityHint(
             "Swipe over an action and lift to choose it. Move outward through a group to open it."
@@ -766,13 +754,13 @@ extension CommandDialSurface {
     }
 
     private func radialNodeButton(
-        _ node: DialNode, point: CGPoint, layout: DialRadialLayout, baseCenter: CGPoint
+        _ node: DialNode, point: CGPoint, layout: DialRadialLayout
     ) -> some View {
         let highlighted = highlightedNodeID == node.id || navigation.selectedNodeID == node.id
         let width = layout.itemSize.width
         let height = layout.itemSize.height
         return Button {
-            activate(node, point: point, baseCenter: baseCenter)
+            activate(node)
         } label: {
             VStack(spacing: 5) {
                 Image(systemName: node.systemImage ?? "circle")
@@ -809,25 +797,17 @@ extension CommandDialSurface {
             "command-dial-node-\(node.id.replacingOccurrences(of: ".", with: "-"))")
     }
 
-    private func radialGesture(
-        layout: DialRadialLayout, baseCenter: CGPoint
-    ) -> some Gesture {
+    private func radialGesture(layout: DialRadialLayout) -> some Gesture {
         DragGesture(minimumDistance: 8)
             .onChanged { value in
-                handlePointer(
-                    at: value.location, ended: false, layout: layout,
-                    baseCenter: baseCenter)
+                handlePointer(at: value.location, ended: false, layout: layout)
             }
             .onEnded { value in
-                handlePointer(
-                    at: value.location, ended: true, layout: layout,
-                    baseCenter: baseCenter)
+                handlePointer(at: value.location, ended: true, layout: layout)
             }
     }
 
-    private func handlePointer(
-        at point: CGPoint, ended: Bool, layout: DialRadialLayout, baseCenter: CGPoint
-    ) {
+    private func handlePointer(at point: CGPoint, ended: Bool, layout: DialRadialLayout) {
         let previous = gesturePreviousLocation ?? point
         gesturePreviousLocation = point
         let selectedGroup = currentNodes.first { $0.id == highlightedNodeID }
@@ -839,9 +819,9 @@ extension CommandDialSurface {
         switch transition {
         case .enter:
             guard let selectedGroup,
-                let index = currentNodes.firstIndex(where: { $0.id == selectedGroup.id })
+                currentNodes.contains(where: { $0.id == selectedGroup.id })
             else { return }
-            activate(selectedGroup, point: layout.point(at: index), baseCenter: baseCenter)
+            activate(selectedGroup)
             gestureChangedLevel = true
             highlightedNodeID = nil
             if ended { resetGesture() }
@@ -876,23 +856,16 @@ extension CommandDialSurface {
             let index = layout.index(at: point), currentNodes.indices.contains(index),
             highlightedNodeID == currentNodes[index].id
         else { return }
-        activate(currentNodes[index], point: layout.point(at: index), baseCenter: baseCenter)
+        activate(currentNodes[index])
     }
 
-    private func activate(_ node: DialNode, point: CGPoint?, baseCenter: CGPoint?) {
-        guard node.isEnabled else {
+    private func activate(_ node: DialNode) {
+        switch navigation.activate(node) {
+        case .ignored:
             haptics.emit(.boundary)
-            return
-        }
-        if !node.children.isEmpty {
-            _ = navigation.activate(node)
+        case .navigated:
             highlightedNodeID = nil
             haptics.emit(.commit)
-            return
-        }
-        switch navigation.activate(node) {
-        case .ignored: haptics.emit(.boundary)
-        case .navigated: haptics.emit(.commit)
         case .dispatch:
             haptics.emit(.commit)
             onAction(node.action)

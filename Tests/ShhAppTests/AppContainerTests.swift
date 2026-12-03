@@ -1258,10 +1258,12 @@ final class AppContainerTests: XCTestCase {
             container.terminalController.onOutput?(Data(char.utf8))
         }
 
-        // Allow async serialized task queue to drain
-        try await Task.sleep(nanoseconds: 80_000_000)
+        let deadline = ContinuousClock.now + .seconds(2)
+        while mockConnection.sentDataSnapshot.count < inputChars.count, ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
 
-        let sentStrings = mockConnection.sentData.map { String(decoding: $0, as: UTF8.self) }
+        let sentStrings = mockConnection.sentDataSnapshot.map { String(decoding: $0, as: UTF8.self) }
         XCTAssertEqual(sentStrings, inputChars, "Rapid interactive keystrokes must be delivered in strict FIFO order")
     }
 
@@ -1950,7 +1952,13 @@ final class MockSSHConnection: SSHConnection, SSHCommandExecuting, @unchecked Se
     private(set) var closeCallCount = 0
     var isResponsive: Bool = true
     var onTestResponsiveness: (@Sendable (TimeInterval) async -> Bool)?
-    private(set) var sentData: [Data] = []
+    private var sentDataStorage: [Data] = []
+    var sentData: [Data] {
+        lock.withLock { sentDataStorage }
+    }
+    var sentDataSnapshot: [Data] {
+        sentData
+    }
     private(set) var resizeCalls: [TerminalSize] = []
     private var streamContinuation: AsyncThrowingStream<TerminalEvent, Error>.Continuation?
     var onExecuteCommand: (@Sendable (String) async throws -> SSHCommandResult)?
@@ -1979,7 +1987,7 @@ final class MockSSHConnection: SSHConnection, SSHCommandExecuting, @unchecked Se
             return
         }
         lock.withLock {
-            sentData.append(data)
+            sentDataStorage.append(data)
         }
     }
 

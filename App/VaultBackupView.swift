@@ -1,6 +1,6 @@
+import ShhCore
 import SwiftUI
 import UniformTypeIdentifiers
-import ShhCore
 
 /// Settings view providing zero-knowledge encrypted vault backup export, import, preview, and restore.
 struct VaultBackupView: View {
@@ -28,7 +28,6 @@ struct VaultBackupView: View {
     @State private var importPassphrase = ""
     @State private var importErrorMessage: String? = nil
     @State private var isDecrypting = false
-    @State private var previewPayload: VaultPayload? = nil
     @State private var showReplaceConfirmation = false
     @State private var importSuccessMessage: String? = nil
 
@@ -40,9 +39,11 @@ struct VaultBackupView: View {
                     Label("Zero-Knowledge Vault Backup", systemImage: "lock.shield.fill")
                         .font(.headline)
                         .foregroundStyle(.tint)
-                    Text("Backups are encrypted using AES-256-GCM and PBKDF2-HMAC-SHA256 (600,000 iterations). Private keys, passwords, and Keychain credential secrets are never included in backups. Only you hold the decryption key.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
+                    Text(
+                        "Backups are encrypted using AES-256-GCM and PBKDF2-HMAC-SHA256 (600,000 iterations). Private keys, passwords, and Keychain credential secrets are never included in backups. Only you hold the decryption key."
+                    )
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
                 }
             } header: {
                 Text("Security Guarantee")
@@ -90,7 +91,9 @@ struct VaultBackupView: View {
                         }
                     }
                 }
-                .disabled(exportPassphrase.isEmpty || exportConfirmPassphrase.isEmpty || isExporting)
+                .disabled(
+                    exportPassphrase.isEmpty || exportConfirmPassphrase.isEmpty || isExporting
+                )
                 .accessibilityIdentifier("vault-export-button")
 
                 if let exportedFileURL {
@@ -116,7 +119,9 @@ struct VaultBackupView: View {
             } header: {
                 Text("Restore Backup")
             } footer: {
-                Text("Restoring allows you to preview the backup schema and record counts before choosing whether to merge or replace existing records.")
+                Text(
+                    "Restoring allows you to preview the backup schema and record counts before choosing whether to merge or replace existing records."
+                )
             }
         }
         .navigationTitle("Vault Backup & Sync")
@@ -126,15 +131,18 @@ struct VaultBackupView: View {
             allowedContentTypes: [
                 UTType(filenameExtension: "shhbackup") ?? .data,
                 UTType.data,
-                UTType.json
+                UTType.json,
             ],
             allowsMultipleSelection: false
         ) { result in
             handleFileImport(result: result)
         }
-        .sheet(isPresented: $showImportModal, onDismiss: {
-            clearImportState()
-        }) {
+        .sheet(
+            isPresented: $showImportModal,
+            onDismiss: {
+                clearImportState()
+            }
+        ) {
             importModalSheet
         }
         .onDisappear {
@@ -179,11 +187,13 @@ struct VaultBackupView: View {
                 formatter.dateFormat = "yyyy-MM-dd-HHmmss"
                 let dateStr = formatter.string(from: Date())
                 let fileName = "ShhVault-\(dateStr).shhbackup"
-                let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
+                let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent(
+                    fileName)
 
                 try data.write(to: tempURL, options: .atomic)
                 self.exportedFileURL = tempURL
-                self.exportSuccessMessage = "Encrypted backup created successfully (\(data.count) bytes)."
+                self.exportSuccessMessage =
+                    "Encrypted backup created successfully (\(data.count) bytes)."
             } catch {
                 self.exportErrorMessage = error.localizedDescription
             }
@@ -214,8 +224,10 @@ struct VaultBackupView: View {
                 }
             }
 
-            let stagingDir = FileManager.default.temporaryDirectory.appendingPathComponent("VaultImportStaging", isDirectory: true)
-            try? FileManager.default.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+            let stagingDir = FileManager.default.temporaryDirectory.appendingPathComponent(
+                "VaultImportStaging", isDirectory: true)
+            try? FileManager.default.createDirectory(
+                at: stagingDir, withIntermediateDirectories: true)
             let stagedFile = stagingDir.appendingPathComponent(UUID().uuidString + ".shhbackup")
 
             do {
@@ -231,7 +243,8 @@ struct VaultBackupView: View {
                 self.importStep = .passphrase
                 self.showImportModal = true
             } catch {
-                self.importErrorMessage = "Failed to stage import file: \(error.localizedDescription)"
+                self.importErrorMessage =
+                    "Failed to stage import file: \(error.localizedDescription)"
                 clearImportState()
             }
 
@@ -266,7 +279,6 @@ struct VaultBackupView: View {
 
             do {
                 let payload = try container.previewVaultBackup(data: data, passphrase: pass)
-                self.previewPayload = payload
                 self.importStep = .preview(payload)
             } catch let vaultErr as VaultBackupError {
                 self.importErrorMessage = vaultErr.errorDescription
@@ -276,9 +288,7 @@ struct VaultBackupView: View {
         }
     }
 
-    private func performRestore(mode: RestoreMode) {
-        guard let payload = previewPayload else { return }
-
+    private func performRestore(payload: VaultPayload, mode: RestoreMode) {
         Task {
             do {
                 try await container.restoreCatalog(
@@ -287,7 +297,8 @@ struct VaultBackupView: View {
                     preferences: payload.preferences
                 )
                 let modeName = mode == .merge ? "merged" : "replaced"
-                self.importSuccessMessage = "Successfully \(modeName) catalog (\(payload.catalog.hosts.count) hosts restored)."
+                self.importSuccessMessage =
+                    "Successfully \(modeName) catalog (\(payload.catalog.hosts.count) hosts restored)."
                 self.showImportModal = false
                 clearImportState()
             } catch {
@@ -303,18 +314,29 @@ struct VaultBackupView: View {
         stagedImportURL = nil
         stagedImportData = nil
         importPassphrase = ""
-        previewPayload = nil
     }
 
     // MARK: - Import Modal Sheet
 
     private var importModalSheet: some View {
         NavigationStack {
-            switch importStep {
-            case .passphrase:
-                passphrasePromptSheet
-            case .preview(let payload):
-                backupPreviewSheet(payload: payload)
+            Group {
+                switch importStep {
+                case .passphrase:
+                    passphrasePromptSheet
+                case .preview(let payload):
+                    backupPreviewSheet(payload: payload)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") {
+                        showImportModal = false
+                        clearImportState()
+                    }
+                }
             }
         }
         .editorSheetPresentation()
@@ -359,17 +381,7 @@ struct VaultBackupView: View {
                 .accessibilityIdentifier("vault-import-decrypt-button")
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .navigationTitle("Decrypt Backup")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .cancellationAction) {
-                Button("Cancel") {
-                    showImportModal = false
-                    clearImportState()
-                }
-            }
-        }
     }
 
     // MARK: - Preview Sheet
@@ -377,8 +389,11 @@ struct VaultBackupView: View {
     private func backupPreviewSheet(payload: VaultPayload) -> some View {
         Form {
             Section {
-                LabeledContent("Schema Version", value: "v\(payload.catalog.metadata.schemaVersion)")
-                LabeledContent("Exported Date", value: formattedDate(payload.exportedAt))
+                LabeledContent(
+                    "Schema Version", value: "v\(payload.catalog.metadata.schemaVersion)")
+                LabeledContent(
+                    "Exported Date",
+                    value: payload.exportedAt.formatted(date: .abbreviated, time: .shortened))
             } header: {
                 Text("Backup Envelope")
             }
@@ -395,7 +410,7 @@ struct VaultBackupView: View {
 
             Section {
                 Button {
-                    performRestore(mode: .merge)
+                    performRestore(payload: payload, mode: .merge)
                 } label: {
                     Label("Merge into Existing Catalog", systemImage: "arrow.triangle.merge")
                 }
@@ -404,40 +419,29 @@ struct VaultBackupView: View {
                 Button(role: .destructive) {
                     showReplaceConfirmation = true
                 } label: {
-                    Label("Replace Entire Catalog", systemImage: "exclamationmark.arrow.triangle.2.circlepath")
+                    Label(
+                        "Replace Entire Catalog",
+                        systemImage: "exclamationmark.arrow.triangle.2.circlepath")
                 }
                 .accessibilityIdentifier("vault-restore-replace-button")
             } header: {
                 Text("Restore Options")
             } footer: {
-                Text("• Merge adds new records and updates matching records while preserving other existing items.\n• Replace completely overwrites your existing catalog with the backup.")
+                Text(
+                    "• Merge adds new records and updates matching records while preserving other existing items.\n• Replace completely overwrites your existing catalog with the backup."
+                )
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .navigationTitle("Backup Preview")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .cancellationAction) {
-                Button("Cancel") {
-                    showImportModal = false
-                    clearImportState()
-                }
-            }
-        }
         .alert("Confirm Catalog Replacement", isPresented: $showReplaceConfirmation) {
             Button("Replace Entire Catalog", role: .destructive) {
-                performRestore(mode: .replace)
+                performRestore(payload: payload, mode: .replace)
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("This action is destructive and will replace all current hosts, identities, groups, tags, and snippets with the contents of this backup.")
+            Text(
+                "This action is destructive and will replace all current hosts, identities, groups, tags, and snippets with the contents of this backup."
+            )
         }
-    }
-
-    private func formattedDate(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.dateStyle = .medium
-        formatter.timeStyle = .short
-        return formatter.string(from: date)
     }
 }

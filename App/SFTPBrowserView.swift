@@ -40,11 +40,12 @@ struct FilesView: View {
     @State private var showingFileImporter = false
     @State private var showingHostEditor = false
     @State private var errorMessage: String? = nil
-    @State private var showingErrorAlert = false
 
     var body: some View {
         mainContent
-            .navigationTitle(container.currentPath.isRoot ? "Files" : container.currentPath.lastComponent)
+            .navigationTitle(
+                container.currentPath.isRoot ? "Files" : container.currentPath.lastComponent
+            )
             .navigationBarTitleDisplayMode(.inline)
             .searchable(
                 text: $container.fileSearchQuery,
@@ -63,8 +64,7 @@ struct FilesView: View {
                 fileToDelete: $fileToDelete,
                 fileToMove: $fileToMove,
                 showingFileImporter: $showingFileImporter,
-                errorMessage: $errorMessage,
-                showingErrorAlert: $showingErrorAlert
+                errorMessage: $errorMessage
             )
     }
 
@@ -115,7 +115,9 @@ struct FilesView: View {
                     ProgressView("Loading directory...")
                         .accessibilityLabel("Loading directory")
                     Spacer()
-                } else if let error = container.directoryErrorMessage, container.currentDirectoryFiles.isEmpty {
+                } else if let error = container.directoryErrorMessage,
+                    container.currentDirectoryFiles.isEmpty
+                {
                     ContentUnavailableView(
                         "Directory Unavailable",
                         systemImage: "exclamationmark.triangle",
@@ -179,7 +181,6 @@ struct FilesView: View {
                                         try await container.openEditor(for: file)
                                     } catch {
                                         errorMessage = error.localizedDescription
-                                        showingErrorAlert = true
                                     }
                                 }
                             }
@@ -237,7 +238,9 @@ struct FilesView: View {
         Button {
             container.isTransferQueueOpen = true
         } label: {
-            let activeCount = container.transferQueueState.activeTasks.count + container.transferQueueState.queuedTasks.count
+            let activeCount =
+                container.transferQueueState.activeTasks.count
+                + container.transferQueueState.queuedTasks.count
             ZStack(alignment: .topTrailing) {
                 Image(systemName: activeCount > 0 ? "arrow.left.arrow.right.circle.fill" : "tray")
                     .imageScale(.medium)
@@ -308,8 +311,8 @@ struct FilesView: View {
 
 // MARK: - File Modals View Modifier
 
-private extension View {
-    func fileModals(
+extension View {
+    fileprivate func fileModals(
         showingCreateFolder: Binding<Bool>,
         newFolderName: Binding<String>,
         showingCreateFile: Binding<Bool>,
@@ -320,23 +323,22 @@ private extension View {
         fileToDelete: Binding<RemoteFile?>,
         fileToMove: Binding<RemoteFile?>,
         showingFileImporter: Binding<Bool>,
-        errorMessage: Binding<String?>,
-        showingErrorAlert: Binding<Bool>
+        errorMessage: Binding<String?>
     ) -> some View {
-        modifier(FileModalsModifier(
-            showingCreateFolder: showingCreateFolder,
-            newFolderName: newFolderName,
-            showingCreateFile: showingCreateFile,
-            newFileName: newFileName,
-            showingRename: showingRename,
-            fileToRename: fileToRename,
-            renameNewName: renameNewName,
-            fileToDelete: fileToDelete,
-            fileToMove: fileToMove,
-            showingFileImporter: showingFileImporter,
-            errorMessage: errorMessage,
-            showingErrorAlert: showingErrorAlert
-        ))
+        modifier(
+            FileModalsModifier(
+                showingCreateFolder: showingCreateFolder,
+                newFolderName: newFolderName,
+                showingCreateFile: showingCreateFile,
+                newFileName: newFileName,
+                showingRename: showingRename,
+                fileToRename: fileToRename,
+                renameNewName: renameNewName,
+                fileToDelete: fileToDelete,
+                fileToMove: fileToMove,
+                showingFileImporter: showingFileImporter,
+                errorMessage: errorMessage
+            ))
     }
 }
 
@@ -354,32 +356,40 @@ private struct FileModalsModifier: ViewModifier {
     @Binding var fileToMove: RemoteFile?
     @Binding var showingFileImporter: Bool
     @Binding var errorMessage: String?
-    @Binding var showingErrorAlert: Bool
+
+    private func runFileAction(_ action: @escaping () async throws -> Void) {
+        Task {
+            do {
+                try await action()
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
 
     func body(content: Content) -> some View {
         content
-            .sheet(isPresented: Binding(
-                get: { container.previewFile != nil },
-                set: { if !$0 { container.closePreview() } }
-            )) {
+            .sheet(
+                isPresented: Binding(
+                    get: { container.previewFile != nil },
+                    set: { if !$0 { container.closePreview() } }
+                )
+            ) {
                 FilePreviewSheet(onEdit: { file in
                     container.closePreview()
-                    Task {
+                    runFileAction {
                         try? await Task.sleep(nanoseconds: 350_000_000)
-                        do {
-                            try await container.openEditor(for: file)
-                        } catch {
-                            errorMessage = error.localizedDescription
-                            showingErrorAlert = true
-                        }
+                        try await container.openEditor(for: file)
                     }
                 })
                 .environmentObject(container)
             }
-            .sheet(isPresented: Binding(
-                get: { container.activeEditingFile != nil },
-                set: { if !$0 { container.closeEditor() } }
-            )) {
+            .sheet(
+                isPresented: Binding(
+                    get: { container.activeEditingFile != nil },
+                    set: { if !$0 { container.closeEditor() } }
+                )
+            ) {
                 FileEditorSheet()
                     .environmentObject(container)
             }
@@ -398,13 +408,8 @@ private struct FileModalsModifier: ViewModifier {
                 Button("Create") {
                     let name = newFolderName
                     newFolderName = ""
-                    Task {
-                        do {
-                            try await container.createDirectory(named: name)
-                        } catch {
-                            errorMessage = error.localizedDescription
-                            showingErrorAlert = true
-                        }
+                    runFileAction {
+                        try await container.createDirectory(named: name)
                     }
                 }
                 Button("Cancel", role: .cancel) { newFolderName = "" }
@@ -418,13 +423,8 @@ private struct FileModalsModifier: ViewModifier {
                 Button("Create") {
                     let name = newFileName
                     newFileName = ""
-                    Task {
-                        do {
-                            try await container.createFile(named: name)
-                        } catch {
-                            errorMessage = error.localizedDescription
-                            showingErrorAlert = true
-                        }
+                    runFileAction {
+                        try await container.createFile(named: name)
                     }
                 }
                 Button("Cancel", role: .cancel) { newFileName = "" }
@@ -440,13 +440,8 @@ private struct FileModalsModifier: ViewModifier {
                     let newName = renameNewName
                     fileToRename = nil
                     renameNewName = ""
-                    Task {
-                        do {
-                            try await container.renameFile(file, to: newName)
-                        } catch {
-                            errorMessage = error.localizedDescription
-                            showingErrorAlert = true
-                        }
+                    runFileAction {
+                        try await container.renameFile(file, to: newName)
                     }
                 }
                 Button("Cancel", role: .cancel) {
@@ -458,7 +453,13 @@ private struct FileModalsModifier: ViewModifier {
                     Text("Enter a new name for '\(file.name)'.")
                 }
             }
-            .alert("Error", isPresented: $showingErrorAlert) {
+            .alert(
+                "Error",
+                isPresented: Binding(
+                    get: { errorMessage != nil },
+                    set: { if !$0 { errorMessage = nil } }
+                )
+            ) {
                 Button("OK", role: .cancel) { errorMessage = nil }
             } message: {
                 Text(errorMessage ?? "An unexpected error occurred.")
@@ -473,18 +474,14 @@ private struct FileModalsModifier: ViewModifier {
                 presenting: fileToDelete
             ) { file in
                 Button("Delete '\(file.name)'", role: .destructive) {
-                    Task {
-                        do {
-                            try await container.deleteFile(file)
-                        } catch {
-                            errorMessage = error.localizedDescription
-                            showingErrorAlert = true
-                        }
+                    runFileAction {
+                        try await container.deleteFile(file)
                     }
                 }
                 Button("Cancel", role: .cancel) {}
             } message: { file in
-                Text("Are you sure you want to delete '\(file.name)'? This action cannot be undone.")
+                Text(
+                    "Are you sure you want to delete '\(file.name)'? This action cannot be undone.")
             }
             .confirmationDialog(
                 "File Conflict",
@@ -494,7 +491,7 @@ private struct FileModalsModifier: ViewModifier {
                 ),
                 titleVisibility: .visible,
                 presenting: container.pendingConflict
-            ) { conflict in
+            ) { _ in
                 Button("Overwrite", role: .destructive) {
                     container.resolvePendingConflict(overwrite: true)
                 }
@@ -502,7 +499,9 @@ private struct FileModalsModifier: ViewModifier {
                     container.resolvePendingConflict(overwrite: false)
                 }
             } message: { conflict in
-                Text("A file named '\(conflict.existingItemName)' already exists at the destination (\(conflict.destinationDescription)). Do you want to overwrite it?")
+                Text(
+                    "A file named '\(conflict.existingItemName)' already exists at the destination (\(conflict.destinationDescription)). Do you want to overwrite it?"
+                )
             }
             .fileImporter(
                 isPresented: $showingFileImporter,
@@ -511,34 +510,32 @@ private struct FileModalsModifier: ViewModifier {
             ) { result in
                 switch result {
                 case .success(let urls):
-                    let uploadBaseDir = FileManager.default.temporaryDirectory.appendingPathComponent("ShhUploads", isDirectory: true)
-                    try? FileManager.default.createDirectory(at: uploadBaseDir, withIntermediateDirectories: true)
+                    let uploadBaseDir = FileManager.default.temporaryDirectory
+                        .appendingPathComponent("ShhUploads", isDirectory: true)
+                    try? FileManager.default.createDirectory(
+                        at: uploadBaseDir, withIntermediateDirectories: true)
 
                     for url in urls {
                         guard url.startAccessingSecurityScopedResource() else { continue }
-                        let stagedFolder = uploadBaseDir.appendingPathComponent(UUID().uuidString, isDirectory: true)
-                        try? FileManager.default.createDirectory(at: stagedFolder, withIntermediateDirectories: true)
+                        defer { url.stopAccessingSecurityScopedResource() }
+                        let stagedFolder = uploadBaseDir.appendingPathComponent(
+                            UUID().uuidString, isDirectory: true)
+                        try? FileManager.default.createDirectory(
+                            at: stagedFolder, withIntermediateDirectories: true)
                         let stagedURL = stagedFolder.appendingPathComponent(url.lastPathComponent)
 
                         do {
-                            if FileManager.default.fileExists(atPath: stagedURL.path) {
-                                try? FileManager.default.removeItem(at: stagedURL)
-                            }
                             try FileManager.default.copyItem(at: url, to: stagedURL)
-                            url.stopAccessingSecurityScopedResource()
-
                             Task {
                                 _ = await container.enqueueUpload(localURL: stagedURL)
                             }
                         } catch {
-                            url.stopAccessingSecurityScopedResource()
-                            errorMessage = "Failed to prepare '\(url.lastPathComponent)' for upload: \(error.localizedDescription)"
-                            showingErrorAlert = true
+                            errorMessage =
+                                "Failed to prepare '\(url.lastPathComponent)' for upload: \(error.localizedDescription)"
                         }
                     }
                 case .failure(let error):
                     errorMessage = error.localizedDescription
-                    showingErrorAlert = true
                 }
             }
     }
@@ -567,56 +564,34 @@ struct BreadcrumbsBarView: View {
                 Divider()
                     .frame(height: 16)
 
-                if container.currentPath.isRoot {
-                    Button {
-                        Task { await container.navigateTo(.root) }
-                    } label: {
-                        rootButtonLabel
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .accessibilityLabel("Root directory")
-                } else {
-                    Button {
-                        Task { await container.navigateTo(.root) }
-                    } label: {
-                        rootButtonLabel
-                    }
-                    .buttonStyle(.borderless)
-                    .accessibilityLabel("Root directory")
+                breadcrumbButton(
+                    path: .root,
+                    isActive: container.currentPath.isRoot,
+                    accessibilityLabel: "Root directory"
+                ) {
+                    rootButtonLabel
                 }
 
-                ForEach(Array(container.currentPath.components.enumerated()), id: \.offset) { index, component in
+                ForEach(Array(container.currentPath.components.enumerated()), id: \.offset) {
+                    index, component in
                     Image(systemName: "chevron.right")
                         .font(.caption2)
                         .foregroundColor(.secondary)
 
                     let isLast = index == container.currentPath.components.count - 1
-                    let targetPath = RemotePath(components: Array(container.currentPath.components.prefix(index + 1)))
+                    let targetPath = RemotePath(
+                        components: Array(container.currentPath.components.prefix(index + 1)))
 
-                    if isLast {
-                        Button {
-                            Task { await container.navigateTo(targetPath) }
-                        } label: {
-                            Text(component)
-                                .font(.subheadline)
-                                .lineLimit(1)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 4)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .accessibilityLabel("Navigate to \(component)")
-                    } else {
-                        Button {
-                            Task { await container.navigateTo(targetPath) }
-                        } label: {
-                            Text(component)
-                                .font(.subheadline)
-                                .lineLimit(1)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 4)
-                        }
-                        .buttonStyle(.borderless)
-                        .accessibilityLabel("Navigate to \(component)")
+                    breadcrumbButton(
+                        path: targetPath,
+                        isActive: isLast,
+                        accessibilityLabel: "Navigate to \(component)"
+                    ) {
+                        Text(component)
+                            .font(.subheadline)
+                            .lineLimit(1)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 4)
                     }
                 }
             }
@@ -624,6 +599,27 @@ struct BreadcrumbsBarView: View {
             .padding(.vertical, 6)
         }
         .background(Color(uiColor: .secondarySystemBackground))
+    }
+
+    @ViewBuilder
+    private func breadcrumbButton<Label: View>(
+        path: RemotePath,
+        isActive: Bool,
+        accessibilityLabel: String,
+        @ViewBuilder label: () -> Label
+    ) -> some View {
+        let button = Button {
+            Task { await container.navigateTo(path) }
+        } label: {
+            label()
+        }
+        .accessibilityLabel(accessibilityLabel)
+
+        if isActive {
+            button.buttonStyle(.borderedProminent)
+        } else {
+            button.buttonStyle(.borderless)
+        }
     }
 
     private var rootButtonLabel: some View {
@@ -697,7 +693,11 @@ struct RemoteFileRowView: View {
         .accessibilityElement(children: .combine)
         .accessibilityLabel(accessibilityDescription)
         .accessibilityAddTraits(.isButton)
-        .accessibilityHint(file.isDirectory ? "Double tap to open folder" : (file.isSymlink ? "Double tap to open folder or preview file" : "Double tap to preview file"))
+        .accessibilityHint(
+            file.isDirectory
+                ? "Double tap to open folder"
+                : (file.isSymlink
+                    ? "Double tap to open folder or preview file" : "Double tap to preview file"))
     }
 
     @ViewBuilder
@@ -786,7 +786,8 @@ struct FilePreviewSheet: View {
                                         do {
                                             try await container.openEditor(for: file)
                                         } catch {
-                                            container.editorErrorMessage = error.localizedDescription
+                                            container.editorErrorMessage =
+                                                error.localizedDescription
                                         }
                                     }
                                 }
@@ -799,7 +800,9 @@ struct FilePreviewSheet: View {
                             }
                         }
 
-                        if let data = container.previewData, let text = String(data: data, encoding: .utf8) {
+                        if let data = container.previewData,
+                            let text = String(data: data, encoding: .utf8)
+                        {
                             ShareLink(item: text) {
                                 Image(systemName: "square.and.arrow.up")
                             }
@@ -815,7 +818,9 @@ struct FilePreviewSheet: View {
     private func previewContent(for file: RemoteFile, data: Data) -> some View {
         if isImageFile(file), let image = UIImage(data: data) {
             ImagePreviewView(image: image, file: file)
-        } else if let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .ascii) {
+        } else if let text = String(data: data, encoding: .utf8)
+            ?? String(data: data, encoding: .ascii)
+        {
             CodePreviewView(text: text, file: file)
         } else {
             BinaryHexPreviewView(data: data, file: file)
@@ -873,11 +878,7 @@ struct CodePreviewView: View {
             Text(file.permissions?.symbolicString ?? "unknown")
             Spacer()
         }
-        .font(.caption.monospaced())
-        .foregroundColor(.secondary)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(Color(uiColor: .secondarySystemBackground))
+        .previewMetadataBarStyle()
     }
 
     private func formatSyntaxLine(_ line: String) -> AttributedString {
@@ -892,7 +893,7 @@ struct CodePreviewView: View {
             "func", "import", "let", "var", "class", "struct", "enum", "if", "else",
             "return", "for", "while", "guard", "switch", "case", "break", "public",
             "private", "static", "init", "self", "true", "false", "nil", "async",
-            "await", "throws", "try", "def", "echo", "export", "alias", "cd", "ls"
+            "await", "throws", "try", "def", "echo", "export", "alias", "cd", "ls",
         ]
 
         var attributed = AttributedString()
@@ -937,11 +938,7 @@ struct ImagePreviewView: View {
                 Text(file.formattedSize)
                 Spacer()
             }
-            .font(.caption.monospaced())
-            .foregroundColor(.secondary)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(Color(uiColor: .secondarySystemBackground))
+            .previewMetadataBarStyle()
 
             Divider()
 
@@ -968,7 +965,8 @@ struct BinaryHexPreviewView: View {
         for i in stride(from: 0, to: maxBytes, by: 16) {
             let chunk = data.subdata(in: i..<min(i + 16, maxBytes))
             let hex = chunk.map { String(format: "%02x", $0) }.joined(separator: " ")
-            let ascii = chunk.map { (32...126).contains($0) ? String(UnicodeScalar($0)) : "." }.joined()
+            let ascii = chunk.map { (32...126).contains($0) ? String(UnicodeScalar($0)) : "." }
+                .joined()
             let paddedHex = hex.padding(toLength: 48, withPad: " ", startingAt: 0)
             lines.append(String(format: "%04x: %@  |%@|", i, paddedHex, ascii))
         }
@@ -986,11 +984,7 @@ struct BinaryHexPreviewView: View {
                 Text(file.formattedSize)
                 Spacer()
             }
-            .font(.caption.monospaced())
-            .foregroundColor(.secondary)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(Color(uiColor: .secondarySystemBackground))
+            .previewMetadataBarStyle()
 
             Divider()
 
@@ -1000,6 +994,17 @@ struct BinaryHexPreviewView: View {
                     .padding()
             }
         }
+    }
+}
+
+extension View {
+    fileprivate func previewMetadataBarStyle() -> some View {
+        self
+            .font(.caption.monospaced())
+            .foregroundColor(.secondary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Color(uiColor: .secondarySystemBackground))
     }
 }
 
@@ -1069,7 +1074,9 @@ struct FileEditorSheet: View {
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
                     Button {
-                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                        UIApplication.shared.sendAction(
+                            #selector(UIResponder.resignFirstResponder), to: nil, from: nil,
+                            for: nil)
                     } label: {
                         Label("Dismiss Keyboard", systemImage: "keyboard.chevron.compact.down")
                     }
@@ -1099,9 +1106,14 @@ struct TransferQueueDrawerView: View {
                     )
                 } else {
                     List {
-                        if !container.transferQueueState.activeTasks.isEmpty || !container.transferQueueState.queuedTasks.isEmpty {
+                        if !container.transferQueueState.activeTasks.isEmpty
+                            || !container.transferQueueState.queuedTasks.isEmpty
+                        {
                             Section("Active Transfers") {
-                                ForEach(container.transferQueueState.activeTasks + container.transferQueueState.queuedTasks) { task in
+                                ForEach(
+                                    container.transferQueueState.activeTasks
+                                        + container.transferQueueState.queuedTasks
+                                ) { task in
                                     ActiveTransferRow(task: task)
                                 }
                             }
@@ -1118,7 +1130,7 @@ struct TransferQueueDrawerView: View {
                         if !container.transferQueueState.failedTasks.isEmpty {
                             Section("Failed") {
                                 ForEach(container.transferQueueState.failedTasks) { task in
-                                    FailedTransferRow(task: task)
+                                    RetryableTransferRow(task: task, isCancelled: false)
                                 }
                             }
                         }
@@ -1126,7 +1138,7 @@ struct TransferQueueDrawerView: View {
                         if !container.transferQueueState.cancelledTasks.isEmpty {
                             Section("Cancelled") {
                                 ForEach(container.transferQueueState.cancelledTasks) { task in
-                                    CancelledTransferRow(task: task)
+                                    RetryableTransferRow(task: task, isCancelled: true)
                                 }
                             }
                         }
@@ -1147,9 +1159,9 @@ struct TransferQueueDrawerView: View {
                         Task { await container.clearCompletedTransfers() }
                     }
                     .disabled(
-                        container.transferQueueState.completedTasks.isEmpty &&
-                        container.transferQueueState.failedTasks.isEmpty &&
-                        container.transferQueueState.cancelledTasks.isEmpty
+                        container.transferQueueState.completedTasks.isEmpty
+                            && container.transferQueueState.failedTasks.isEmpty
+                            && container.transferQueueState.cancelledTasks.isEmpty
                     )
                 }
             }
@@ -1167,9 +1179,12 @@ private struct ActiveTransferRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Image(systemName: task.direction == .download ? "arrow.down.circle.fill" : "arrow.up.circle.fill")
-                    .foregroundColor(.blue)
-                    .accessibilityHidden(true)
+                Image(
+                    systemName: task.direction == .download
+                        ? "arrow.down.circle.fill" : "arrow.up.circle.fill"
+                )
+                .foregroundColor(.blue)
+                .accessibilityHidden(true)
 
                 Text(task.remotePath.lastComponent)
                     .font(.subheadline.bold())
@@ -1192,7 +1207,9 @@ private struct ActiveTransferRow: View {
             HStack {
                 Text(task.direction == .download ? "Downloading" : "Uploading")
                 Spacer()
-                Text("\(ByteCountFormatter.string(fromByteCount: task.bytesTransferred, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: task.totalBytes, countStyle: .file)) (\(Int(task.fractionCompleted * 100))%)")
+                Text(
+                    "\(ByteCountFormatter.string(fromByteCount: task.bytesTransferred, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: task.totalBytes, countStyle: .file)) (\(Int(task.fractionCompleted * 100))%)"
+                )
             }
             .font(.caption2.monospaced())
             .foregroundColor(.secondary)
@@ -1229,56 +1246,25 @@ private struct CompletedTransferRow: View {
     }
 }
 
-private struct FailedTransferRow: View {
+private struct RetryableTransferRow: View {
     let task: TransferTask
+    let isCancelled: Bool
     @EnvironmentObject private var container: AppContainer
 
     var body: some View {
         HStack {
-            Image(systemName: "exclamationmark.circle.fill")
-                .foregroundColor(.red)
+            Image(systemName: isCancelled ? "slash.circle.fill" : "exclamationmark.circle.fill")
+                .foregroundColor(isCancelled ? .orange : .red)
                 .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(task.remotePath.lastComponent)
                     .font(.subheadline)
                     .lineLimit(1)
-                Text(task.errorMessage ?? "Transfer failed")
+                Text(isCancelled ? "Transfer cancelled" : (task.errorMessage ?? "Transfer failed"))
                     .font(.caption2)
-                    .foregroundColor(.red)
+                    .foregroundColor(isCancelled ? .secondary : .red)
                     .lineLimit(2)
-            }
-
-            Spacer()
-
-            Button("Retry") {
-                Task { await container.retryTransfer(id: task.id) }
-            }
-            .buttonStyle(.bordered)
-            .font(.caption)
-            .accessibilityLabel("Retry transfer \(task.remotePath.lastComponent)")
-        }
-        .padding(.vertical, 2)
-    }
-}
-
-private struct CancelledTransferRow: View {
-    let task: TransferTask
-    @EnvironmentObject private var container: AppContainer
-
-    var body: some View {
-        HStack {
-            Image(systemName: "slash.circle.fill")
-                .foregroundColor(.orange)
-                .accessibilityHidden(true)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(task.remotePath.lastComponent)
-                    .font(.subheadline)
-                    .lineLimit(1)
-                Text("Transfer cancelled")
-                    .font(.caption2)
-                    .foregroundColor(.secondary)
             }
 
             Spacer()
@@ -1303,7 +1289,6 @@ struct FileMovePickerSheet: View {
 
     @State private var selectedDestination: RemotePath = .root
     @State private var directories: [RemoteFile] = []
-    @State private var isLoading = false
     @State private var errorMessage: String? = nil
 
     var body: some View {
@@ -1318,9 +1303,13 @@ struct FileMovePickerSheet: View {
                         }
                     }
 
-                    ForEach(directories.filter {
-                        $0.isDirectory && $0.name != file.name && (!file.isDirectory || !$0.path.isDescendantOrEqual(to: file.path))
-                    }) { dir in
+                    ForEach(
+                        directories.filter {
+                            $0.isDirectory && $0.name != file.name
+                                && (!file.isDirectory
+                                    || !$0.path.isDescendantOrEqual(to: file.path))
+                        }
+                    ) { dir in
                         Button {
                             navigateToDestination(dir.path)
                         } label: {
@@ -1347,13 +1336,17 @@ struct FileMovePickerSheet: View {
                         }
                     }
                     .bold()
-                    .disabled(file.isDirectory && selectedDestination.isDescendantOrEqual(to: file.path))
+                    .disabled(
+                        file.isDirectory && selectedDestination.isDescendantOrEqual(to: file.path))
                 }
             }
-            .alert("Move Failed", isPresented: Binding(
-                get: { errorMessage != nil },
-                set: { if !$0 { errorMessage = nil } }
-            )) {
+            .alert(
+                "Move Failed",
+                isPresented: Binding(
+                    get: { errorMessage != nil },
+                    set: { if !$0 { errorMessage = nil } }
+                )
+            ) {
                 Button("OK", role: .cancel) { errorMessage = nil }
             } message: {
                 Text(errorMessage ?? "An unexpected error occurred.")
@@ -1375,13 +1368,10 @@ struct FileMovePickerSheet: View {
 
     private func loadDirectories(at path: RemotePath) async {
         guard let repo = container.sftpRepository else { return }
-        isLoading = true
         do {
             let files = try await repo.listDirectory(at: path)
             directories = files.filter { $0.isDirectory }
-            isLoading = false
         } catch {
-            isLoading = false
             errorMessage = error.localizedDescription
         }
     }
@@ -1462,8 +1452,11 @@ struct SFTPFailureCard: View {
 
                 #if canImport(UIKit)
                 Button(action: copyDiagnostics) {
-                    Label(copied ? "Copied" : "Copy Diagnostics", systemImage: copied ? "checkmark" : "doc.on.doc")
-                        .font(.caption2)
+                    Label(
+                        copied ? "Copied" : "Copy Diagnostics",
+                        systemImage: copied ? "checkmark" : "doc.on.doc"
+                    )
+                    .font(.caption2)
                 }
                 .buttonStyle(.borderless)
                 .foregroundStyle(.secondary)

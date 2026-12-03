@@ -44,8 +44,12 @@ public struct MoshDatagram: Equatable, Sendable {
     public static func decode(from data: Data) -> MoshDatagram? {
         guard data.count >= 17 else { return nil }
         guard let kind = Kind(rawValue: data[0]) else { return nil }
-        let seq = data.subdata(in: 1..<9).withUnsafeBytes { $0.loadUnaligned(as: UInt64.self).bigEndian }
-        let ts = data.subdata(in: 9..<17).withUnsafeBytes { $0.loadUnaligned(as: UInt64.self).bigEndian }
+        let seq = data.subdata(in: 1..<9).withUnsafeBytes {
+            $0.loadUnaligned(as: UInt64.self).bigEndian
+        }
+        let ts = data.subdata(in: 9..<17).withUnsafeBytes {
+            $0.loadUnaligned(as: UInt64.self).bigEndian
+        }
         let payload = data.count > 17 ? data.subdata(in: 17..<data.count) : Data()
         return MoshDatagram(kind: kind, sequenceNumber: seq, timestamp: ts, payload: payload)
     }
@@ -154,7 +158,9 @@ private final class ContinuationResumeGuard: @unchecked Sendable {
     private let lock = NSLock()
     private var didResume = false
 
-    func resumeOnce(using continuation: CheckedContinuation<Void, Error>, throwing error: Error? = nil) {
+    func resumeOnce(
+        using continuation: CheckedContinuation<Void, Error>, throwing error: Error? = nil
+    ) {
         lock.withLock {
             guard !didResume else { return }
             didResume = true
@@ -182,40 +188,58 @@ public final class LiveMoshDatagramChannel: MoshDatagramChannel, @unchecked Send
     }
 
     public func start() async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            let resumeGuard = ContinuationResumeGuard()
-
+        try await withCheckedThrowingContinuation {
+            (continuation: CheckedContinuation<Void, Error>) in
             lock.withLock {
-                let host = NWEndpoint.Host(currentHost)
-                guard let port = NWEndpoint.Port(rawValue: currentPort) else {
-                    resumeGuard.resumeOnce(using: continuation, throwing: TransportError.invalidConfiguration)
-                    return
-                }
-
-                let nwConnection = NWConnection(host: host, port: port, using: .udp)
-                self.connection = nwConnection
-
-                nwConnection.stateUpdateHandler = { [weak self] state in
-                    guard let self else { return }
-                    switch state {
-                    case .ready:
-                        resumeGuard.resumeOnce(using: continuation)
-                        self.receiveNext()
-                    case .failed(let error):
-                        resumeGuard.resumeOnce(using: continuation, throwing: error)
-                        self.lock.withLock {
-                            self.streamContinuation?.finish(throwing: error)
-                        }
-                    case .cancelled:
-                        resumeGuard.resumeOnce(using: continuation, throwing: TransportError.cancelled)
-                    default:
-                        break
-                    }
-                }
-
-                nwConnection.start(queue: queue)
+                openConnection(
+                    host: currentHost,
+                    port: currentPort,
+                    finishStreamOnFailure: true,
+                    continuation: continuation
+                )
             }
         }
+    }
+
+    // Must be called while holding `lock`.
+    private func openConnection(
+        host: String,
+        port: UInt16,
+        finishStreamOnFailure: Bool,
+        continuation: CheckedContinuation<Void, Error>
+    ) {
+        let resumeGuard = ContinuationResumeGuard()
+        let nwHost = NWEndpoint.Host(host)
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else {
+            resumeGuard.resumeOnce(
+                using: continuation, throwing: TransportError.invalidConfiguration)
+            return
+        }
+
+        let nwConnection = NWConnection(host: nwHost, port: nwPort, using: .udp)
+        self.connection = nwConnection
+
+        nwConnection.stateUpdateHandler = { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case .ready:
+                resumeGuard.resumeOnce(using: continuation)
+                self.receiveNext()
+            case .failed(let error):
+                resumeGuard.resumeOnce(using: continuation, throwing: error)
+                if finishStreamOnFailure {
+                    self.lock.withLock {
+                        self.streamContinuation?.finish(throwing: error)
+                    }
+                }
+            case .cancelled:
+                resumeGuard.resumeOnce(using: continuation, throwing: TransportError.cancelled)
+            default:
+                break
+            }
+        }
+
+        nwConnection.start(queue: queue)
     }
 
     private func receiveNext() {
@@ -259,14 +283,17 @@ public final class LiveMoshDatagramChannel: MoshDatagramChannel, @unchecked Send
             throw TransportError.networkUnavailable
         }
 
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            conn.send(content: datagram, completion: .contentProcessed { error in
-                if let error {
-                    continuation.resume(throwing: error)
-                } else {
-                    continuation.resume()
-                }
-            })
+        try await withCheckedThrowingContinuation {
+            (continuation: CheckedContinuation<Void, Error>) in
+            conn.send(
+                content: datagram,
+                completion: .contentProcessed { error in
+                    if let error {
+                        continuation.resume(throwing: error)
+                    } else {
+                        continuation.resume()
+                    }
+                })
         }
     }
 
@@ -279,46 +306,24 @@ public final class LiveMoshDatagramChannel: MoshDatagramChannel, @unchecked Send
     }
 
     public func updateEndpoint(host: String, port: UInt16) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            let resumeGuard = ContinuationResumeGuard()
-
+        try await withCheckedThrowingContinuation {
+            (continuation: CheckedContinuation<Void, Error>) in
             lock.withLock {
                 guard host != currentHost || port != currentPort else {
-                    resumeGuard.resumeOnce(using: continuation)
+                    continuation.resume()
                     return
                 }
 
                 self.currentHost = host
                 self.currentPort = port
-
-                // Re-bind connection to new endpoint
                 self.connection?.cancel()
 
-                let newHost = NWEndpoint.Host(host)
-                guard let newPort = NWEndpoint.Port(rawValue: port) else {
-                    resumeGuard.resumeOnce(using: continuation, throwing: TransportError.invalidConfiguration)
-                    return
-                }
-
-                let nwConnection = NWConnection(host: newHost, port: newPort, using: .udp)
-                self.connection = nwConnection
-
-                nwConnection.stateUpdateHandler = { [weak self] state in
-                    guard let self else { return }
-                    switch state {
-                    case .ready:
-                        resumeGuard.resumeOnce(using: continuation)
-                        self.receiveNext()
-                    case .failed(let error):
-                        resumeGuard.resumeOnce(using: continuation, throwing: error)
-                    case .cancelled:
-                        resumeGuard.resumeOnce(using: continuation, throwing: TransportError.cancelled)
-                    default:
-                        break
-                    }
-                }
-
-                nwConnection.start(queue: queue)
+                openConnection(
+                    host: host,
+                    port: port,
+                    finishStreamOnFailure: false,
+                    continuation: continuation
+                )
             }
         }
     }

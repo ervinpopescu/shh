@@ -1,6 +1,6 @@
 import Foundation
-import Speech
 import ShhCore
+import Speech
 
 // MARK: - CLI Contextual Strings
 
@@ -13,7 +13,7 @@ public enum CLIContextualStrings {
         "df", "du", "free", "uname", "vim", "nano", "sudo", "apt", "brew",
         "zsh", "bash", "echo", "tail", "head", "sed", "awk", "find",
         "python", "node", "swift", "cargo", "--help", "-la", "-rf", "-p",
-        "-a", "-v", "stdin", "stdout", "stderr"
+        "-a", "-v", "stdin", "stdout", "stderr",
     ]
 }
 
@@ -52,10 +52,13 @@ public final class LiveAppleSpeechEngine: AppleSpeechEngine, @unchecked Sendable
         // Enforce on-device-only invariant: Never permit cloud recognition.
         guard requiresOnDevice else {
             throw TranscriptionError.transcriptionFailed(
-                reason: "AppleSpeechTranscriber strictly forbids cloud recognition: requiresOnDevice must be true"
+                reason:
+                    "AppleSpeechTranscriber strictly forbids cloud recognition: requiresOnDevice must be true"
             )
         }
 
+        let deniedReason =
+            "Speech recognition permission denied. Please enable Speech Recognition in iOS Settings."
         let authStatus = SFSpeechRecognizer.authorizationStatus()
         switch authStatus {
         case .notDetermined:
@@ -65,14 +68,10 @@ public final class LiveAppleSpeechEngine: AppleSpeechEngine, @unchecked Sendable
                 }
             }
             guard granted else {
-                throw TranscriptionError.transcriptionFailed(
-                    reason: "Speech recognition permission denied. Please enable Speech Recognition in iOS Settings."
-                )
+                throw TranscriptionError.transcriptionFailed(reason: deniedReason)
             }
         case .denied, .restricted:
-            throw TranscriptionError.transcriptionFailed(
-                reason: "Speech recognition permission denied. Please enable Speech Recognition in iOS Settings."
-            )
+            throw TranscriptionError.transcriptionFailed(reason: deniedReason)
         case .authorized:
             break
         @unknown default:
@@ -85,7 +84,8 @@ public final class LiveAppleSpeechEngine: AppleSpeechEngine, @unchecked Sendable
 
         guard recognizer.supportsOnDeviceRecognition else {
             throw TranscriptionError.transcriptionFailed(
-                reason: "On-device speech recognition is not supported on this device or for locale '\(locale.identifier)'. Cloud recognition is forbidden."
+                reason:
+                    "On-device speech recognition is not supported on this device or for locale '\(locale.identifier)'. Cloud recognition is forbidden."
             )
         }
 
@@ -111,19 +111,20 @@ public final class LiveAppleSpeechEngine: AppleSpeechEngine, @unchecked Sendable
                             // Cancelled
                             continuation.resume(throwing: TranscriptionError.cancelled)
                         } else {
-                            continuation.resume(throwing: TranscriptionError.transcriptionFailed(reason: error.localizedDescription))
+                            continuation.resume(
+                                throwing: TranscriptionError.transcriptionFailed(
+                                    reason: error.localizedDescription))
                         }
                         return
                     }
 
-                    if let result = result {
-                        progress?(0.5)
-                        if result.isFinal {
-                            guard !hasResumed else { return }
-                            hasResumed = true
-                            progress?(1.0)
-                            continuation.resume(returning: result.bestTranscription.formattedString)
-                        }
+                    guard let result else { return }
+                    progress?(0.5)
+                    if result.isFinal {
+                        guard !hasResumed else { return }
+                        hasResumed = true
+                        progress?(1.0)
+                        continuation.resume(returning: result.bestTranscription.formattedString)
                     }
                 }
             }
@@ -165,12 +166,14 @@ public final class AppleSpeechTranscriber: LocalTranscriber, @unchecked Sendable
         try Task.checkCancellation()
 
         guard recording.exists else {
-            throw TranscriptionError.audioFileUnreadable(reason: "Audio recording file does not exist at \(recording.url.path)")
+            throw TranscriptionError.audioFileUnreadable(
+                reason: "Audio recording file does not exist at \(recording.url.path)")
         }
 
         guard engine.supportsOnDeviceRecognition else {
             throw TranscriptionError.transcriptionFailed(
-                reason: "On-device speech recognition is not supported on this device. Cloud recognition is strictly forbidden."
+                reason:
+                    "On-device speech recognition is not supported on this device. Cloud recognition is strictly forbidden."
             )
         }
 
@@ -181,11 +184,9 @@ public final class AppleSpeechTranscriber: LocalTranscriber, @unchecked Sendable
         let targetAudioURL = recording.url
         let targetEngine = self.engine
         let targetStrings = self.contextualStrings
-        let currentTimeout = self.timeout
 
-        let recognitionTask = Task<String, Error> {
-            try Task.checkCancellation()
-            let result = try await targetEngine.recognize(
+        let result = try await runTranscriptionWithTimeout(timeout: timeout) {
+            try await targetEngine.recognize(
                 audioURL: targetAudioURL,
                 requiresOnDevice: true,
                 contextualStrings: targetStrings,
@@ -193,41 +194,48 @@ public final class AppleSpeechTranscriber: LocalTranscriber, @unchecked Sendable
                     progress?(0.05 + (fraction * 0.90))
                 }
             )
-            try Task.checkCancellation()
-            return result
         }
+        progress?(1.0)
+        return result.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
 
-        let timeoutTask = Task {
-            try? await Task.sleep(nanoseconds: UInt64(currentTimeout * 1_000_000_000))
-            if !Task.isCancelled {
-                recognitionTask.cancel()
-            }
+internal func runTranscriptionWithTimeout(
+    timeout: TimeInterval,
+    operation: @escaping @Sendable () async throws -> String
+) async throws -> String {
+    let transcriptionTask = Task<String, Error> {
+        try Task.checkCancellation()
+        let result = try await operation()
+        try Task.checkCancellation()
+        return result
+    }
+
+    let timeoutTask = Task {
+        try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+        if !Task.isCancelled {
+            transcriptionTask.cancel()
         }
+    }
+    defer { timeoutTask.cancel() }
 
-        do {
-            let result = try await recognitionTask.value
-            timeoutTask.cancel()
-            progress?(1.0)
-            return result.trimmingCharacters(in: .whitespacesAndNewlines)
-        } catch is CancellationError {
-            timeoutTask.cancel()
+    do {
+        return try await transcriptionTask.value
+    } catch is CancellationError {
+        throw TranscriptionError.cancelled
+    } catch let err as TranscriptionError {
+        throw err
+    } catch {
+        if Task.isCancelled {
             throw TranscriptionError.cancelled
-        } catch let err as TranscriptionError {
-            timeoutTask.cancel()
-            throw err
-        } catch {
-            timeoutTask.cancel()
-            if Task.isCancelled {
-                throw TranscriptionError.cancelled
-            }
-            let desc = error.localizedDescription
-            if desc.lowercased().contains("cancel") {
-                throw TranscriptionError.cancelled
-            }
-            if desc.lowercased().contains("timeout") {
-                throw TranscriptionError.timeout
-            }
-            throw TranscriptionError.transcriptionFailed(reason: error.localizedDescription)
         }
+        let desc = error.localizedDescription.lowercased()
+        if desc.contains("cancel") {
+            throw TranscriptionError.cancelled
+        }
+        if desc.contains("timeout") {
+            throw TranscriptionError.timeout
+        }
+        throw TranscriptionError.transcriptionFailed(reason: error.localizedDescription)
     }
 }

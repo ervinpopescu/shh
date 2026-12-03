@@ -49,7 +49,9 @@ final class TestTCPClient: @unchecked Sendable {
     func connect(host: String, port: Int) async throws {
         let client = self
         let bootstrap = ClientBootstrap(group: group)
-            .channelOption(ChannelOptions.socket(SocketOptionLevel(IPPROTO_TCP), TCP_NODELAY), value: 1)
+            .channelOption(
+                ChannelOptions.socket(SocketOptionLevel(IPPROTO_TCP), TCP_NODELAY), value: 1
+            )
             .channelInitializer { ch in
                 let handler = TestTCPClientHandler(
                     onData: { data in
@@ -116,20 +118,21 @@ final class TestTCPClient: @unchecked Sendable {
         try await currentChannel.writeAndFlush(buffer).get()
     }
 
-    func receiveNext(timeout: TimeInterval = 3.0) async throws -> Data {
-        let immediate: Result<Data, Error>? = lock.withLock {
-            if !receivedData.isEmpty {
-                return .success(receivedData.removeFirst())
-            }
-            if let error = disconnectError {
-                return .failure(error)
-            }
-            if isClosed {
-                return .failure(POSIXError(.ECONNRESET))
-            }
-            return nil
+    private func nextBufferedResultLocked() -> Result<Data, Error>? {
+        if !receivedData.isEmpty {
+            return .success(receivedData.removeFirst())
         }
-        if let immediate {
+        if let error = disconnectError {
+            return .failure(error)
+        }
+        if isClosed {
+            return .failure(POSIXError(.ECONNRESET))
+        }
+        return nil
+    }
+
+    func receiveNext(timeout: TimeInterval = 3.0) async throws -> Data {
+        if let immediate = lock.withLock({ nextBufferedResultLocked() }) {
             return try immediate.get()
         }
 
@@ -140,16 +143,8 @@ final class TestTCPClient: @unchecked Sendable {
                 try await withTaskCancellationHandler {
                     try await withCheckedThrowingContinuation { continuation in
                         self.lock.withLock {
-                            if !self.receivedData.isEmpty {
-                                continuation.resume(returning: self.receivedData.removeFirst())
-                                return
-                            }
-                            if let error = self.disconnectError {
-                                continuation.resume(throwing: error)
-                                return
-                            }
-                            if self.isClosed {
-                                continuation.resume(throwing: POSIXError(.ECONNRESET))
+                            if let buffered = self.nextBufferedResultLocked() {
+                                continuation.resume(with: buffered)
                                 return
                             }
                             self.waiters.append((id: waiterID, continuation: continuation))

@@ -1,4 +1,5 @@
 import XCTest
+
 @testable import ShhCore
 
 final class VoiceTests: XCTestCase {
@@ -10,29 +11,23 @@ final class VoiceTests: XCTestCase {
         var stopCallCount = 0
         var cancelCallCount = 0
         var handleToReturn: AudioRecordingHandle?
-        var errorToThrowOnStart: Error?
-        var errorToThrowOnStop: Error?
+        var startError: Error?
 
         func setHandleToReturn(_ handle: AudioRecordingHandle?) {
             self.handleToReturn = handle
         }
 
-        func setErrorToThrowOnStart(_ error: Error?) {
-            self.errorToThrowOnStart = error
-        }
-
-        func setErrorToThrowOnStop(_ error: Error?) {
-            self.errorToThrowOnStop = error
-        }
-
         func start() async throws {
             startCallCount += 1
-            if let err = errorToThrowOnStart { throw err }
+            if let startError { throw startError }
+        }
+
+        func setStartError(_ error: Error?) {
+            startError = error
         }
 
         func stop() async throws -> AudioRecordingHandle {
             stopCallCount += 1
-            if let err = errorToThrowOnStop { throw err }
             if let handle = handleToReturn { return handle }
             return try AudioRecordingHandle.createTemporary()
         }
@@ -44,20 +39,14 @@ final class VoiceTests: XCTestCase {
 
     actor MockTranscriber: LocalTranscriber {
         var textToReturn: String = "echo hello"
-        var errorToThrow: Error?
         var delaySeconds: TimeInterval = 0
         var holdAfterProgress = false
-        var recordedFractions: [Double] = []
         var progressValue: Double?
         var progressWaiters: [CheckedContinuation<Double, Never>] = []
         var releaseContinuation: CheckedContinuation<Void, Never>?
 
         func setTextToReturn(_ text: String) {
             self.textToReturn = text
-        }
-
-        func setErrorToThrow(_ error: Error?) {
-            self.errorToThrow = error
         }
 
         func setDelaySeconds(_ delay: TimeInterval) {
@@ -84,7 +73,9 @@ final class VoiceTests: XCTestCase {
             progressValue = value
             let waiters = progressWaiters
             progressWaiters.removeAll()
-            waiters.forEach { $0.resume(returning: value) }
+            for waiter in waiters {
+                waiter.resume(returning: value)
+            }
         }
 
         func transcribe(
@@ -94,30 +85,19 @@ final class VoiceTests: XCTestCase {
             if delaySeconds > 0 {
                 try await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
             }
-            if let errorToThrow { throw errorToThrow }
             progress?(0.5)
             recordProgress(0.5)
-            recordedFractions.append(0.5)
             if holdAfterProgress {
                 await withCheckedContinuation { continuation in
                     releaseContinuation = continuation
                 }
             }
             progress?(1.0)
-            recordedFractions.append(1.0)
             return textToReturn
         }
 
         func transcribe(audio: Data) async throws -> String {
-            if let errorToThrow { throw errorToThrow }
             return textToReturn
-        }
-    }
-
-    actor ProgressRecorder {
-        var values: [Double] = []
-        func record(_ value: Double) {
-            values.append(value)
         }
     }
 
@@ -210,7 +190,8 @@ final class VoiceTests: XCTestCase {
         await transcriber.setHoldAfterProgress(true)
         let coordinator = VoiceSessionCoordinator(recorder: recorder, transcriber: transcriber)
         let host = try Host(
-            name: "ProgressBox", hostname: "progress.invalid", username: "dev", voicePolicy: .enabled
+            name: "ProgressBox", hostname: "progress.invalid", username: "dev",
+            voicePolicy: .enabled
         )
 
         try await coordinator.startRecording(host: host, mode: .shellCommand)
@@ -242,7 +223,8 @@ final class VoiceTests: XCTestCase {
         await transcriber.setTextToReturn("git status")
         let coordinator = VoiceSessionCoordinator(recorder: recorder, transcriber: transcriber)
 
-        let host = try Host(name: "TestBox", hostname: "box.invalid", username: "dev", voicePolicy: .enabled)
+        let host = try Host(
+            name: "TestBox", hostname: "box.invalid", username: "dev", voicePolicy: .enabled)
 
         let initialState = await coordinator.state
         XCTAssertEqual(initialState, .idle)
@@ -255,12 +237,8 @@ final class VoiceTests: XCTestCase {
         XCTAssertEqual(startCalls, 1)
 
         // 2. Stop recording and transcribe
-        let progressRecorder = ProgressRecorder()
-        let preview = try await coordinator.stopRecordingAndTranscribe(host: host, mode: .shellCommand) { fraction in
-            Task {
-                await progressRecorder.record(fraction)
-            }
-        }
+        let preview = try await coordinator.stopRecordingAndTranscribe(
+            host: host, mode: .shellCommand)
 
         let stopCalls = await recorder.stopCallCount
         XCTAssertEqual(stopCalls, 1)
@@ -281,46 +259,78 @@ final class VoiceTests: XCTestCase {
     // MARK: - 2. Mode Routing & No Auto-Execution Invariant
 
     func testShellCommandRouting() throws {
+        struct RoutingCase {
+            let transcript: String
+            let expected: VoiceRoutingDecision
+            let isReview: Bool
+            let isBlocked: Bool
+        }
+
         let router = VoiceCommandRouter()
         let policy = HostVoicePolicy.enabled
+        let blockedReason = "Command is blocked by safety policy"
+        let cases: [RoutingCase] = [
+            RoutingCase(
+                transcript: "ls -la",
+                expected: .manualSendRequired(command: "ls -la"),
+                isReview: false,
+                isBlocked: false
+            ),
+            RoutingCase(
+                transcript: "git status",
+                expected: .manualSendRequired(command: "git status"),
+                isReview: false,
+                isBlocked: false
+            ),
+            RoutingCase(
+                transcript: "reboot",
+                expected: .reviewRequired(command: "reboot"),
+                isReview: true,
+                isBlocked: false
+            ),
+            RoutingCase(
+                transcript: "rm notes.txt",
+                expected: .reviewRequired(command: "rm notes.txt"),
+                isReview: true,
+                isBlocked: false
+            ),
+            RoutingCase(
+                transcript: "cat file | grep pattern",
+                expected: .reviewRequired(command: "cat file | grep pattern"),
+                isReview: true,
+                isBlocked: false
+            ),
+            RoutingCase(
+                transcript: "rm -rf /",
+                expected: .blocked(reason: blockedReason),
+                isReview: false,
+                isBlocked: true
+            ),
+            RoutingCase(
+                transcript: ":(){ :|:& };:",
+                expected: .blocked(reason: blockedReason),
+                isReview: false,
+                isBlocked: true
+            ),
+            RoutingCase(
+                transcript: "tmux kill-server",
+                expected: .blocked(reason: blockedReason),
+                isReview: false,
+                isBlocked: true
+            ),
+        ]
 
-        // Safe commands require manual send, NEVER auto-execute
-        let safe1 = router.route(transcript: "ls -la", mode: .shellCommand, hostPolicy: policy)
-        XCTAssertEqual(safe1, .manualSendRequired(command: "ls -la"))
-        XCTAssertFalse(safe1.allowsAutomaticExecution)
-        XCTAssertTrue(safe1.requiresManualAction)
-
-        let safe2 = router.route(transcript: "git status", mode: .shellCommand, hostPolicy: policy)
-        XCTAssertEqual(safe2, .manualSendRequired(command: "git status"))
-        XCTAssertFalse(safe2.allowsAutomaticExecution)
-
-        // Review-required commands
-        let review1 = router.route(transcript: "reboot", mode: .shellCommand, hostPolicy: policy)
-        XCTAssertEqual(review1, .reviewRequired(command: "reboot"))
-        XCTAssertFalse(review1.allowsAutomaticExecution)
-        XCTAssertTrue(review1.requiresReview)
-
-        let review2 = router.route(transcript: "rm notes.txt", mode: .shellCommand, hostPolicy: policy)
-        XCTAssertEqual(review2, .reviewRequired(command: "rm notes.txt"))
-        XCTAssertFalse(review2.allowsAutomaticExecution)
-
-        let review3 = router.route(transcript: "cat file | grep pattern", mode: .shellCommand, hostPolicy: policy)
-        XCTAssertEqual(review3, .reviewRequired(command: "cat file | grep pattern"))
-        XCTAssertFalse(review3.allowsAutomaticExecution)
-
-        // Blocked destructive commands
-        let blocked1 = router.route(transcript: "rm -rf /", mode: .shellCommand, hostPolicy: policy)
-        XCTAssertEqual(blocked1, .blocked(reason: "Command is blocked by safety policy"))
-        XCTAssertFalse(blocked1.allowsAutomaticExecution)
-        XCTAssertTrue(blocked1.isBlocked)
-
-        let blocked2 = router.route(transcript: ":(){ :|:& };:", mode: .shellCommand, hostPolicy: policy)
-        XCTAssertEqual(blocked2, .blocked(reason: "Command is blocked by safety policy"))
-        XCTAssertTrue(blocked2.isBlocked)
-
-        let blocked3 = router.route(transcript: "tmux kill-server", mode: .shellCommand, hostPolicy: policy)
-        XCTAssertEqual(blocked3, .blocked(reason: "Command is blocked by safety policy"))
-        XCTAssertTrue(blocked3.isBlocked)
+        for testCase in cases {
+            let decision = router.route(
+                transcript: testCase.transcript, mode: .shellCommand, hostPolicy: policy)
+            XCTAssertEqual(decision, testCase.expected)
+            XCTAssertFalse(decision.allowsAutomaticExecution)
+            XCTAssertEqual(decision.requiresReview, testCase.isReview)
+            XCTAssertEqual(decision.isBlocked, testCase.isBlocked)
+            if !testCase.isReview && !testCase.isBlocked {
+                XCTAssertTrue(decision.requiresManualAction)
+            }
+        }
     }
 
     func testInsertOnlyRoutingNeverExecutes() {
@@ -328,7 +338,8 @@ final class VoiceTests: XCTestCase {
         let policy = HostVoicePolicy.enabled
 
         // Normal text
-        let insert1 = router.route(transcript: "def calculate_total():", mode: .insertOnly, hostPolicy: policy)
+        let insert1 = router.route(
+            transcript: "def calculate_total():", mode: .insertOnly, hostPolicy: policy)
         XCTAssertEqual(insert1, .insertPendingConfirmation(text: "def calculate_total():"))
         XCTAssertFalse(insert1.allowsAutomaticExecution)
         XCTAssertTrue(insert1.requiresManualAction)
@@ -354,7 +365,8 @@ final class VoiceTests: XCTestCase {
 
         // Shell-like text in agentMessage mode is staged for agent dispatch, NOT executed in shell
         let shellPrompt = "run tests for me"
-        let decision2 = router.route(transcript: shellPrompt, mode: .agentMessage, hostPolicy: policy)
+        let decision2 = router.route(
+            transcript: shellPrompt, mode: .agentMessage, hostPolicy: policy)
         XCTAssertEqual(decision2, .agentDispatchPendingConfirmation(message: shellPrompt))
         XCTAssertFalse(decision2.allowsAutomaticExecution)
     }
@@ -368,7 +380,8 @@ final class VoiceTests: XCTestCase {
         XCTAssertFalse(emptyDecision.allowsAutomaticExecution)
         XCTAssertTrue(emptyDecision.isRejected)
 
-        let whitespaceDecision = router.route(transcript: "   \n\t  ", mode: .insertOnly, hostPolicy: policy)
+        let whitespaceDecision = router.route(
+            transcript: "   \n\t  ", mode: .insertOnly, hostPolicy: policy)
         XCTAssertEqual(whitespaceDecision, .rejected(reason: "Voice transcript is empty"))
     }
 
@@ -380,7 +393,7 @@ final class VoiceTests: XCTestCase {
             .manualSendRequired(command: "ls"),
             .insertPendingConfirmation(text: "hello"),
             .agentDispatchPendingConfirmation(message: "help"),
-            .rejected(reason: "Disabled")
+            .rejected(reason: "Disabled"),
         ]
 
         for decision in decisions {
@@ -397,7 +410,8 @@ final class VoiceTests: XCTestCase {
         let router = VoiceCommandRouter()
         let disabledPolicy = HostVoicePolicy.disabled
 
-        let decision = router.route(transcript: "ls -la", mode: .shellCommand, hostPolicy: disabledPolicy)
+        let decision = router.route(
+            transcript: "ls -la", mode: .shellCommand, hostPolicy: disabledPolicy)
         XCTAssertEqual(decision, .rejected(reason: "Voice input is disabled for this host"))
         XCTAssertFalse(decision.allowsAutomaticExecution)
         XCTAssertTrue(decision.isRejected)
@@ -407,7 +421,8 @@ final class VoiceTests: XCTestCase {
         let transcriber = MockTranscriber()
         let coordinator = VoiceSessionCoordinator(recorder: recorder, transcriber: transcriber)
 
-        let host = try Host(name: "Prod Host", hostname: "prod.invalid", username: "root", voicePolicy: .disabled)
+        let host = try Host(
+            name: "Prod Host", hostname: "prod.invalid", username: "root", voicePolicy: .disabled)
         XCTAssertFalse(host.isVoiceEnabled)
 
         do {
@@ -418,7 +433,8 @@ final class VoiceTests: XCTestCase {
         }
 
         let startCalls = await recorder.startCallCount
-        XCTAssertEqual(startCalls, 0, "Microphone must never be engaged when host voice policy is disabled")
+        XCTAssertEqual(
+            startCalls, 0, "Microphone must never be engaged when host voice policy is disabled")
         let state = await coordinator.state
         XCTAssertEqual(state, .failed(.hostPolicyDisabled(hostID: host.id)))
     }
@@ -429,21 +445,30 @@ final class VoiceTests: XCTestCase {
         let restrictedPolicy = HostVoicePolicy(isEnabled: true, allowedModes: [.insertOnly])
 
         // insertOnly is permitted
-        let insertDecision = router.route(transcript: "echo hello", mode: .insertOnly, hostPolicy: restrictedPolicy)
+        let insertDecision = router.route(
+            transcript: "echo hello", mode: .insertOnly, hostPolicy: restrictedPolicy)
         XCTAssertEqual(insertDecision, .insertPendingConfirmation(text: "echo hello"))
 
         // shellCommand is rejected
-        let shellDecision = router.route(transcript: "echo hello", mode: .shellCommand, hostPolicy: restrictedPolicy)
-        XCTAssertEqual(shellDecision, .rejected(reason: "Voice mode 'shellCommand' is not permitted by host policy"))
+        let shellDecision = router.route(
+            transcript: "echo hello", mode: .shellCommand, hostPolicy: restrictedPolicy)
+        XCTAssertEqual(
+            shellDecision,
+            .rejected(reason: "Voice mode 'shellCommand' is not permitted by host policy"))
 
         // agentMessage is rejected
-        let agentDecision = router.route(transcript: "help", mode: .agentMessage, hostPolicy: restrictedPolicy)
-        XCTAssertEqual(agentDecision, .rejected(reason: "Voice mode 'agentMessage' is not permitted by host policy"))
+        let agentDecision = router.route(
+            transcript: "help", mode: .agentMessage, hostPolicy: restrictedPolicy)
+        XCTAssertEqual(
+            agentDecision,
+            .rejected(reason: "Voice mode 'agentMessage' is not permitted by host policy"))
 
         // Coordinator rejects starting in forbidden mode
         let recorder = MockAudioRecorder()
         let coordinator = VoiceSessionCoordinator(recorder: recorder)
-        let host = try Host(name: "Restricted", hostname: "res.invalid", username: "dev", voicePolicy: restrictedPolicy)
+        let host = try Host(
+            name: "Restricted", hostname: "res.invalid", username: "dev",
+            voicePolicy: restrictedPolicy)
 
         do {
             try await coordinator.startRecording(host: host, mode: .shellCommand)
@@ -461,10 +486,28 @@ final class VoiceTests: XCTestCase {
 
     // MARK: - 4. Cancellation & File Cleanup
 
+    func testStartRecordingFailurePublishesFailedState() async throws {
+        let recorder = MockAudioRecorder()
+        await recorder.setStartError(AudioRecorderError.permissionDenied)
+        let coordinator = VoiceSessionCoordinator(recorder: recorder)
+        let host = try Host(
+            name: "Box", hostname: "b.invalid", username: "dev", voicePolicy: .enabled)
+
+        do {
+            try await coordinator.startRecording(host: host, mode: .shellCommand)
+            XCTFail("Expected recorder failure")
+        } catch let error as TranscriptionError {
+            XCTAssertEqual(error, .recorderError(.permissionDenied))
+        }
+        let state = await coordinator.state
+        XCTAssertEqual(state, .failed(.recorderError(.permissionDenied)))
+    }
+
     func testCancelDuringRecordingCleansUp() async throws {
         let recorder = MockAudioRecorder()
         let coordinator = VoiceSessionCoordinator(recorder: recorder)
-        let host = try Host(name: "Box", hostname: "b.invalid", username: "dev", voicePolicy: .enabled)
+        let host = try Host(
+            name: "Box", hostname: "b.invalid", username: "dev", voicePolicy: .enabled)
 
         try await coordinator.startRecording(host: host, mode: .shellCommand)
         let recState = await coordinator.state
@@ -485,10 +528,11 @@ final class VoiceTests: XCTestCase {
         XCTAssertTrue(tempHandle.exists)
 
         let transcriber = MockTranscriber()
-        await transcriber.setDelaySeconds(0.5) // Long enough to cancel mid-flight
+        await transcriber.setDelaySeconds(0.5)  // Long enough to cancel mid-flight
 
         let coordinator = VoiceSessionCoordinator(recorder: recorder, transcriber: transcriber)
-        let host = try Host(name: "Box", hostname: "b.invalid", username: "dev", voicePolicy: .enabled)
+        let host = try Host(
+            name: "Box", hostname: "b.invalid", username: "dev", voicePolicy: .enabled)
 
         try await coordinator.startRecording(host: host, mode: .shellCommand)
 
@@ -510,7 +554,8 @@ final class VoiceTests: XCTestCase {
 
         let finalState = await coordinator.state
         XCTAssertEqual(finalState, .cancelled)
-        XCTAssertFalse(tempHandle.exists, "Temporary audio recording file must be cleaned up on cancellation")
+        XCTAssertFalse(
+            tempHandle.exists, "Temporary audio recording file must be cleaned up on cancellation")
     }
 
     func testWithTemporaryHandleGuaranteesCleanupOnThrow() async {
@@ -527,7 +572,9 @@ final class VoiceTests: XCTestCase {
         }
 
         if let recordedURL {
-            XCTAssertFalse(FileManager.default.fileExists(atPath: recordedURL.path), "File must be cleaned up even if body throws")
+            XCTAssertFalse(
+                FileManager.default.fileExists(atPath: recordedURL.path),
+                "File must be cleaned up even if body throws")
         }
     }
 
@@ -541,7 +588,9 @@ final class VoiceTests: XCTestCase {
         // Verify POSIX permissions 0600 (owner read/write only)
         let attrs = try FileManager.default.attributesOfItem(atPath: handle.url.path)
         let posixPerms = attrs[.posixPermissions] as? NSNumber
-        XCTAssertEqual(posixPerms?.intValue, 0o600, "Secure temporary recording handle must have 0600 permissions")
+        XCTAssertEqual(
+            posixPerms?.intValue, 0o600,
+            "Secure temporary recording handle must have 0600 permissions")
 
         #if !targetEnvironment(simulator) && !os(Linux)
         let protection = attrs[.protectionKey] as? FileProtectionType
@@ -574,21 +623,22 @@ final class VoiceTests: XCTestCase {
     func testLegacyHostJSONDecodingDefaultsVoiceToDisabled() throws {
         // 1. Raw JSON without voicePolicy key
         let legacyJSON = """
-        {
-            "id": "\(UUID().uuidString)",
-            "name": "Production Database",
-            "hostname": "db.internal.corp",
-            "port": 22,
-            "username": "postgres"
-        }
-        """
+            {
+                "id": "\(UUID().uuidString)",
+                "name": "Production Database",
+                "hostname": "db.internal.corp",
+                "port": 22,
+                "username": "postgres"
+            }
+            """
 
         let decoder = JSONDecoder()
         let host = try decoder.decode(Host.self, from: Data(legacyJSON.utf8))
 
         XCTAssertEqual(host.name, "Production Database")
         XCTAssertEqual(host.hostname, "db.internal.corp")
-        XCTAssertEqual(host.voicePolicy, .disabled, "No host silently enables voice after decoding old data")
+        XCTAssertEqual(
+            host.voicePolicy, .disabled, "No host silently enables voice after decoding old data")
         XCTAssertFalse(host.isVoiceEnabled)
         XCTAssertTrue(host.voicePolicy.allowedModes.isEmpty)
 
@@ -600,41 +650,44 @@ final class VoiceTests: XCTestCase {
             voicePolicy: .enabled
         )
         let encoded = try JSONEncoder().encode(original)
-        var jsonObject = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        var jsonObject = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: encoded) as? [String: Any])
         jsonObject.removeValue(forKey: "voicePolicy")
 
         let strippedData = try JSONSerialization.data(withJSONObject: jsonObject)
         let decodedStripped = try decoder.decode(Host.self, from: strippedData)
         XCTAssertEqual(decodedStripped.name, "Stripped Host")
-        XCTAssertEqual(decodedStripped.voicePolicy, .disabled, "Stripped payload must decode to disabled voice policy")
+        XCTAssertEqual(
+            decodedStripped.voicePolicy, .disabled,
+            "Stripped payload must decode to disabled voice policy")
         XCTAssertFalse(decodedStripped.isVoiceEnabled)
     }
 
     func testHostDecodingWithBooleanVoicePolicy() throws {
         let jsonEnabled = """
-        {
-            "id": "\(UUID().uuidString)",
-            "name": "Enabled Host",
-            "hostname": "box.invalid",
-            "port": 22,
-            "username": "user",
-            "voicePolicy": true
-        }
-        """
+            {
+                "id": "\(UUID().uuidString)",
+                "name": "Enabled Host",
+                "hostname": "box.invalid",
+                "port": 22,
+                "username": "user",
+                "voicePolicy": true
+            }
+            """
         let hostEnabled = try JSONDecoder().decode(Host.self, from: Data(jsonEnabled.utf8))
         XCTAssertTrue(hostEnabled.isVoiceEnabled)
         XCTAssertEqual(hostEnabled.voicePolicy.allowedModes, Set(VoiceInputMode.allCases))
 
         let jsonDisabled = """
-        {
-            "id": "\(UUID().uuidString)",
-            "name": "Disabled Host",
-            "hostname": "box.invalid",
-            "port": 22,
-            "username": "user",
-            "voicePolicy": false
-        }
-        """
+            {
+                "id": "\(UUID().uuidString)",
+                "name": "Disabled Host",
+                "hostname": "box.invalid",
+                "port": 22,
+                "username": "user",
+                "voicePolicy": false
+            }
+            """
         let hostDisabled = try JSONDecoder().decode(Host.self, from: Data(jsonDisabled.utf8))
         XCTAssertFalse(hostDisabled.isVoiceEnabled)
         XCTAssertTrue(hostDisabled.voicePolicy.allowedModes.isEmpty)
@@ -642,46 +695,46 @@ final class VoiceTests: XCTestCase {
 
     func testHostDecodingWithStringVoicePolicy() throws {
         let jsonEnabled = """
-        {
-            "id": "\(UUID().uuidString)",
-            "name": "Enabled Host",
-            "hostname": "box.invalid",
-            "port": 22,
-            "username": "user",
-            "voicePolicy": "enabled"
-        }
-        """
+            {
+                "id": "\(UUID().uuidString)",
+                "name": "Enabled Host",
+                "hostname": "box.invalid",
+                "port": 22,
+                "username": "user",
+                "voicePolicy": "enabled"
+            }
+            """
         let hostEnabled = try JSONDecoder().decode(Host.self, from: Data(jsonEnabled.utf8))
         XCTAssertTrue(hostEnabled.isVoiceEnabled)
 
         let jsonDisabled = """
-        {
-            "id": "\(UUID().uuidString)",
-            "name": "Disabled Host",
-            "hostname": "box.invalid",
-            "port": 22,
-            "username": "user",
-            "voicePolicy": "disabled"
-        }
-        """
+            {
+                "id": "\(UUID().uuidString)",
+                "name": "Disabled Host",
+                "hostname": "box.invalid",
+                "port": 22,
+                "username": "user",
+                "voicePolicy": "disabled"
+            }
+            """
         let hostDisabled = try JSONDecoder().decode(Host.self, from: Data(jsonDisabled.utf8))
         XCTAssertFalse(hostDisabled.isVoiceEnabled)
     }
 
     func testHostDecodingWithStructuredVoicePolicy() throws {
         let jsonStructured = """
-        {
-            "id": "\(UUID().uuidString)",
-            "name": "Structured Host",
-            "hostname": "box.invalid",
-            "port": 22,
-            "username": "user",
-            "voicePolicy": {
-                "isEnabled": true,
-                "allowedModes": ["shellCommand", "insertOnly"]
+            {
+                "id": "\(UUID().uuidString)",
+                "name": "Structured Host",
+                "hostname": "box.invalid",
+                "port": 22,
+                "username": "user",
+                "voicePolicy": {
+                    "isEnabled": true,
+                    "allowedModes": ["shellCommand", "insertOnly"]
+                }
             }
-        }
-        """
+            """
         let host = try JSONDecoder().decode(Host.self, from: Data(jsonStructured.utf8))
         XCTAssertTrue(host.isVoiceEnabled)
         XCTAssertEqual(host.voicePolicy.allowedModes, [.shellCommand, .insertOnly])
@@ -734,7 +787,7 @@ final class VoiceTests: XCTestCase {
             providerID: "local.whisper",
             name: "Whisper Base English",
             sizeBytes: 142_000_000,
-            state: .installed(installedAt: Date(timeIntervalSince1970: 1700000000)),
+            state: .installed(installedAt: Date(timeIntervalSince1970: 1_700_000_000)),
             supportedLanguages: ["en"]
         )
         let modelData = try encoder.encode(model)
@@ -760,7 +813,8 @@ final class VoiceTests: XCTestCase {
         XCTAssertEqual(decodedProvider.supportedModes, provider.supportedModes)
 
         // 4. VoiceProgress
-        let progress = VoiceProgress(phase: .transcribing, fractionCompleted: 0.65, message: "Processing audio")
+        let progress = VoiceProgress(
+            phase: .transcribing, fractionCompleted: 0.65, message: "Processing audio")
         let progressData = try encoder.encode(progress)
         let decodedProgress = try decoder.decode(VoiceProgress.self, from: progressData)
         XCTAssertEqual(decodedProgress, progress)
@@ -826,32 +880,25 @@ final class VoiceTests: XCTestCase {
 
     func testUnavailableImplementationsThrowModelUnavailable() async {
         let recorder = UnavailableAudioRecorder()
-        do {
-            try await recorder.start()
-            XCTFail("Should throw modelUnavailable")
-        } catch let err as TranscriptionError {
-            XCTAssertEqual(err, .modelUnavailable)
-        } catch {
-            XCTFail("Unexpected error: \(error)")
-        }
-
-        do {
-            _ = try await recorder.stop()
-            XCTFail("Should throw modelUnavailable")
-        } catch let err as TranscriptionError {
-            XCTAssertEqual(err, .modelUnavailable)
-        } catch {
-            XCTFail("Unexpected error: \(error)")
-        }
+        await assertThrowsModelUnavailable { try await recorder.start() }
+        await assertThrowsModelUnavailable { _ = try await recorder.stop() }
 
         let transcriber = UnavailableTranscriber()
+        await assertThrowsModelUnavailable { _ = try await transcriber.transcribe(audio: Data()) }
+    }
+
+    private func assertThrowsModelUnavailable(
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        _ operation: () async throws -> Void
+    ) async {
         do {
-            _ = try await transcriber.transcribe(audio: Data())
-            XCTFail("Should throw modelUnavailable")
+            try await operation()
+            XCTFail("Should throw modelUnavailable", file: file, line: line)
         } catch let err as TranscriptionError {
-            XCTAssertEqual(err, .modelUnavailable)
+            XCTAssertEqual(err, .modelUnavailable, file: file, line: line)
         } catch {
-            XCTFail("Unexpected error: \(error)")
+            XCTFail("Unexpected error: \(error)", file: file, line: line)
         }
     }
 
@@ -866,7 +913,7 @@ final class VoiceTests: XCTestCase {
             .temporaryFileError(reason: "Disk full"),
             .captureFailed(reason: "Buffer overflow"),
             .recordingTooShort,
-            .cancelled
+            .cancelled,
         ]
         XCTAssertEqual(recorderErrors.count, 8)
 
@@ -875,13 +922,22 @@ final class VoiceTests: XCTestCase {
             let errDesc = err.errorDescription
             XCTAssertNotNil(errDesc)
             XCTAssertFalse(desc.isEmpty)
-            XCTAssertFalse(desc.contains("error 0"), "Localized description must not be raw error code: \(desc)")
-            XCTAssertFalse(desc.contains("error 6"), "Localized description must not be raw error code: \(desc)")
-            XCTAssertFalse(desc.contains("The operation couldn’t be completed"), "Must have meaningful localizedDescription: \(desc)")
+            XCTAssertFalse(
+                desc.contains("error 0"),
+                "Localized description must not be raw error code: \(desc)")
+            XCTAssertFalse(
+                desc.contains("error 6"),
+                "Localized description must not be raw error code: \(desc)")
+            XCTAssertFalse(
+                desc.contains("The operation couldn’t be completed"),
+                "Must have meaningful localizedDescription: \(desc)")
         }
 
-        XCTAssertTrue(AudioRecorderError.permissionDenied.localizedDescription.contains("Microphone access denied"))
-        XCTAssertTrue(AudioRecorderError.recordingTooShort.localizedDescription.contains("too short"))
+        XCTAssertTrue(
+            AudioRecorderError.permissionDenied.localizedDescription.contains(
+                "Microphone access denied"))
+        XCTAssertTrue(
+            AudioRecorderError.recordingTooShort.localizedDescription.contains("too short"))
 
         let hostID = UUID()
         let transcriptionErrors: [TranscriptionError] = [
@@ -894,7 +950,7 @@ final class VoiceTests: XCTestCase {
             .transcriptionFailed(reason: "Model crashed"),
             .hostPolicyDisabled(hostID: hostID),
             .timeout,
-            .unsupported
+            .unsupported,
         ]
         XCTAssertEqual(transcriptionErrors.count, 10)
 
@@ -903,10 +959,16 @@ final class VoiceTests: XCTestCase {
             let errDesc = err.errorDescription
             XCTAssertNotNil(errDesc)
             XCTAssertFalse(desc.isEmpty)
-            XCTAssertFalse(desc.contains("The operation couldn’t be completed"), "Must have meaningful localizedDescription: \(desc)")
+            XCTAssertFalse(
+                desc.contains("The operation couldn’t be completed"),
+                "Must have meaningful localizedDescription: \(desc)")
         }
 
-        XCTAssertTrue(TranscriptionError.modelNotInstalled(modelID: "tiny").localizedDescription.contains("not installed"))
-        XCTAssertTrue(TranscriptionError.hostPolicyDisabled(hostID: hostID).localizedDescription.contains("disabled by host policy"))
+        XCTAssertTrue(
+            TranscriptionError.modelNotInstalled(modelID: "tiny").localizedDescription.contains(
+                "not installed"))
+        XCTAssertTrue(
+            TranscriptionError.hostPolicyDisabled(hostID: hostID).localizedDescription.contains(
+                "disabled by host policy"))
     }
 }

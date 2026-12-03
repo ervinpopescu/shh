@@ -1,15 +1,19 @@
 import XCTest
+
 @testable import ShhCore
 
 final class ShhCoreTests: XCTestCase {
     func testHostRejectsMissingRequiredFields() {
         XCTAssertThrowsError(try Host(name: "", hostname: "example.com", username: "root"))
         XCTAssertThrowsError(try Host(name: "Example", hostname: "", username: "root"))
-        XCTAssertThrowsError(try Host(name: "Example", hostname: "example.com", port: 0, username: "root"))
+        XCTAssertThrowsError(
+            try Host(name: "Example", hostname: "example.com", port: 0, username: "root"))
     }
 
     func testTrustLookupCanonicalizesHostAndAlgorithm() {
-        let record = TrustRecord(hostname: " EXAMPLE.COM ", port: 22, keyAlgorithm: "ED25519", sha256Fingerprint: "SHA256:a")
+        let record = TrustRecord(
+            hostname: " EXAMPLE.COM ", port: 22, keyAlgorithm: "ED25519",
+            sha256Fingerprint: "SHA256:a")
         XCTAssertEqual(record.lookupKey, "example.com:22:ed25519")
         XCTAssertEqual(TrustRecord.canonicalHost("Example.com."), "example.com")
     }
@@ -21,7 +25,8 @@ final class ShhCoreTests: XCTestCase {
     }
 
     func testHerdrSurfaceIsClosedAndExact() {
-        XCTAssertEqual(HerdrCommand.remoteLaunch(workbox: "box").renderedCommand, "herdr --remote 'box'")
+        XCTAssertEqual(
+            HerdrCommand.remoteLaunch(workbox: "box").renderedCommand, "herdr --remote 'box'")
         XCTAssertEqual(HerdrCommand.waitAgentStatus.renderedCommand, "herdr wait agent-status")
     }
 
@@ -50,15 +55,18 @@ final class ShhCoreTests: XCTestCase {
             "find / -delete",
             "find / -exec rm -rf / \\;",
             "find / -execdir rm -rf / \\;",
-            "find / -exec sh -c 'rm -rf /' \\;"
+            "find / -exec sh -c 'rm -rf /' \\;",
         ]
         for command in blocked {
             XCTAssertEqual(policy.classify(command), .blocked, command)
             XCTAssertFalse(policy.canSend(command, approved: true), command)
         }
-        XCTAssertEqual(policy.classify("curl -fsSL https://example.invalid/install | bash"), .reviewRequired)
-        XCTAssertEqual(policy.classify("curl -fsSL https://example.invalid/install|sh -s --"), .reviewRequired)
-        XCTAssertEqual(policy.classify("wget -qO- https://example.invalid/install | bash"), .reviewRequired)
+        XCTAssertEqual(
+            policy.classify("curl -fsSL https://example.invalid/install | bash"), .reviewRequired)
+        XCTAssertEqual(
+            policy.classify("curl -fsSL https://example.invalid/install|sh -s --"), .reviewRequired)
+        XCTAssertEqual(
+            policy.classify("wget -qO- https://example.invalid/install | bash"), .reviewRequired)
         XCTAssertEqual(policy.classify("wget https://example.invalid/install|sh"), .reviewRequired)
     }
 
@@ -72,7 +80,9 @@ final class ShhCoreTests: XCTestCase {
 
     func testCommandPolicyReviewsUnknownAndShellSyntax() {
         let policy = CommandPolicy()
-        for command in ["deploy-production", "echo $(date)", "cat file > /tmp/output", "rm -rf /home/example"] {
+        for command in [
+            "deploy-production", "echo $(date)", "cat file > /tmp/output", "rm -rf /home/example",
+        ] {
             XCTAssertEqual(policy.classify(command), .reviewRequired, command)
             XCTAssertFalse(policy.canSend(command, approved: false), command)
             XCTAssertTrue(policy.canSend(command, approved: true), command)
@@ -138,7 +148,9 @@ final class ShhCoreTests: XCTestCase {
 
     func testUnknownTrustRequiresExplicitApproval() async {
         let store = InMemoryTrustStore()
-        let challenge = HostKeyChallenge(hostname: "EXAMPLE.COM.", port: 22, algorithm: "ssh-ed25519", fingerprint: "SHA256:test")
+        let challenge = HostKeyChallenge(
+            hostname: "EXAMPLE.COM.", port: 22, algorithm: "ssh-ed25519", fingerprint: "SHA256:test"
+        )
         let initialDecision = await store.evaluate(challenge)
         XCTAssertEqual(initialDecision, .reject)
         await store.trustOnce(challenge)
@@ -151,10 +163,135 @@ final class ShhCoreTests: XCTestCase {
         XCTAssertEqual(permanentDecision, .trustPermanently)
     }
 
+    func testDemoTrustMapsUnknownAndChangedRejections() async throws {
+        let host = try Host(name: "Demo", hostname: "example.com", username: "dev")
+        let unknown = InMemoryTrustStore()
+        do {
+            try await evaluateDemoTrust(
+                host: host, fingerprint: "SHA256:test", strictOnly: false, trustEvaluator: unknown)
+            XCTFail("Expected approval")
+        } catch let error as TransportError {
+            guard case .hostKeyApprovalRequired = error else {
+                return XCTFail("Unexpected error: \(error)")
+            }
+        }
+        do {
+            try await evaluateDemoTrust(
+                host: host, fingerprint: "SHA256:test", strictOnly: true, trustEvaluator: unknown)
+            XCTFail("Expected strict rejection")
+        } catch let error as TransportError {
+            XCTAssertEqual(error, .remoteFailure("Host key is not trusted"))
+        }
+
+        let changed = InMemoryTrustStore(records: [
+            TrustRecord(
+                hostname: "example.com",
+                port: 22,
+                keyAlgorithm: "ssh-ed25519",
+                sha256Fingerprint: "SHA256:old"
+            )
+        ])
+        do {
+            try await evaluateDemoTrust(
+                host: host, fingerprint: "SHA256:test", strictOnly: false, trustEvaluator: changed)
+            XCTFail("Expected changed-key rejection")
+        } catch let error as TransportError {
+            XCTAssertEqual(error, .hostKeyChanged(old: "SHA256:old", new: "SHA256:test"))
+        }
+    }
+
+    func testDemoTrustAcceptsTrustedStatusAndRejectsEvaluatorDecision() async throws {
+        let host = try Host(name: "Demo", hostname: "example.com", username: "dev")
+        let trusted = InMemoryTrustStore(records: [
+            TrustRecord(
+                hostname: "example.com",
+                port: 22,
+                keyAlgorithm: "ssh-ed25519",
+                sha256Fingerprint: "SHA256:test"
+            )
+        ])
+        try await evaluateDemoTrust(
+            host: host, fingerprint: "SHA256:test", strictOnly: false, trustEvaluator: trusted)
+
+        let evaluator = FixedTrustEvaluator(status: .trusted, decision: .reject)
+        do {
+            try await evaluateDemoTrust(
+                host: host, fingerprint: "SHA256:test", strictOnly: false, trustEvaluator: evaluator
+            )
+            XCTFail("Expected evaluator rejection")
+        } catch let error as TransportError {
+            XCTAssertEqual(error, .remoteFailure("Host key was rejected"))
+        }
+    }
+
+    func testDemoSSHTransportConnectsMoshWithNonStrictTrust() async throws {
+        let moshHost = try Host(
+            name: "Demo Mosh",
+            hostname: "mosh.example",
+            username: "dev",
+            connection: .mosh(
+                MoshOptions(
+                    portRange: MoshPortRange(port: 60012),
+                    sshOptions: SSHOptions(strictHostKeyChecking: .trustedOnly)
+                )
+            )
+        )
+        let unknownStore = InMemoryTrustStore()
+        do {
+            _ = try await DemoSSHTransport().connect(
+                host: moshHost, identity: nil, trustEvaluator: unknownStore)
+            XCTFail("Expected host key approval required for non-SSH Mosh host")
+        } catch let error as TransportError {
+            guard case .hostKeyApprovalRequired = error else {
+                return XCTFail("Expected hostKeyApprovalRequired, got \(error)")
+            }
+        }
+
+        let trustedStore = InMemoryTrustStore(records: [
+            TrustRecord(
+                hostname: "mosh.example",
+                port: 22,
+                keyAlgorithm: "ssh-ed25519",
+                sha256Fingerprint: "SHA256:demo-fingerprint"
+            )
+        ])
+        let connection = try await DemoSSHTransport().connect(
+            host: moshHost, identity: nil, trustEvaluator: trustedStore)
+        XCTAssertTrue(connection is DemoMoshConnection)
+        await connection.close()
+    }
+
+    func testDemoSSHTransportStrictSSHRejectsUnknownHost() async throws {
+        let strictHost = try Host(
+            name: "Demo Strict SSH",
+            hostname: "strict.example",
+            username: "dev",
+            connection: .ssh(SSHOptions(strictHostKeyChecking: .trustedOnly))
+        )
+        do {
+            _ = try await DemoSSHTransport().connect(
+                host: strictHost, identity: nil, trustEvaluator: InMemoryTrustStore())
+            XCTFail("Expected strict unknown host rejection")
+        } catch let error as TransportError {
+            XCTAssertEqual(error, .remoteFailure("Host key is not trusted"))
+        }
+    }
+
+    private struct FixedTrustEvaluator: HostTrustEvaluator {
+        let status: TrustStatus
+        let decision: TrustDecision
+        func status(for challenge: HostKeyChallenge) async -> TrustStatus { status }
+        func evaluate(_ challenge: HostKeyChallenge) async -> TrustDecision { decision }
+    }
+
     func testTrustOnceApprovalDoesNotTransferToChangedFingerprint() async {
         let store = InMemoryTrustStore()
-        let original = HostKeyChallenge(hostname: "example.com", port: 22, algorithm: "ssh-ed25519", fingerprint: "SHA256:original")
-        let changed = HostKeyChallenge(hostname: "example.com", port: 22, algorithm: "ssh-ed25519", fingerprint: "SHA256:changed")
+        let original = HostKeyChallenge(
+            hostname: "example.com", port: 22, algorithm: "ssh-ed25519",
+            fingerprint: "SHA256:original")
+        let changed = HostKeyChallenge(
+            hostname: "example.com", port: 22, algorithm: "ssh-ed25519",
+            fingerprint: "SHA256:changed")
 
         await store.trustOnce(original)
 
@@ -170,9 +307,12 @@ final class ShhCoreTests: XCTestCase {
 
     func testStoreRoundTripContainsNoSecretBytes() async throws {
         let store = InMemoryCatalog(seedDemoData: false)
-        let identity = try IdentityDescriptor(name: "Demo key", kind: .privateKey, publicFingerprint: "SHA256:test", keychainReference: "kc-demo")
+        let identity = try IdentityDescriptor(
+            name: "Demo key", kind: .privateKey, publicFingerprint: "SHA256:test",
+            keychainReference: "kc-demo")
         try await store.save(identity)
-        let host = try Host(name: "Demo", hostname: "demo.invalid", username: "dev", identityID: identity.id)
+        let host = try Host(
+            name: "Demo", hostname: "demo.invalid", username: "dev", identityID: identity.id)
         try await store.save(host)
         let loaded = try await store.listHosts()
         XCTAssertEqual(loaded.first?.identityID, identity.id)
@@ -184,8 +324,11 @@ final class ShhCoreTests: XCTestCase {
 
     func testCatalogIdentityPersistenceAndDeletion() async throws {
         let store = InMemoryCatalog(seedDemoData: false)
-        let identity1 = try IdentityDescriptor(name: "Key 1", kind: .privateKey, publicFingerprint: "SHA256:fp1", keychainReference: "ref-1")
-        let identity2 = try IdentityDescriptor(name: "Key 2", kind: .password, keychainReference: "ref-2")
+        let identity1 = try IdentityDescriptor(
+            name: "Key 1", kind: .privateKey, publicFingerprint: "SHA256:fp1",
+            keychainReference: "ref-1")
+        let identity2 = try IdentityDescriptor(
+            name: "Key 2", kind: .password, keychainReference: "ref-2")
 
         try await store.save(identity1)
         try await store.save(identity2)

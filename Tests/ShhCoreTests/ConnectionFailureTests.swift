@@ -117,6 +117,18 @@ final class ConnectionFailureTests: XCTestCase {
         let failure = ConnectionFailure.from(error: MockError())
         XCTAssertEqual(failure.stage, .dns)
         XCTAssertEqual(failure.reason, "Could not resolve hostname.")
+
+        let genericRemote = ConnectionFailure.from(
+            error: TransportError.remoteFailure("kex mismatch"))
+        XCTAssertEqual(genericRemote.stage, .sshNegotiation)
+        XCTAssertTrue(genericRemote.technicalDetail.contains("kex mismatch"))
+
+        struct UnknownError: LocalizedError {
+            var errorDescription: String? { "unexpected socket state" }
+        }
+        let fallback = ConnectionFailure.from(error: UnknownError())
+        XCTAssertEqual(fallback.stage, .sshNegotiation)
+        XCTAssertEqual(fallback.reason, "Connection failed.")
     }
 
     func testConnectionFailureCopyableDiagnosticsFormattingAndRedaction() {
