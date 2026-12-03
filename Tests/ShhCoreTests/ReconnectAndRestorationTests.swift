@@ -345,6 +345,56 @@ final class ReconnectAndRestorationTests: XCTestCase {
         XCTAssertEqual(history, [1], "Non-retryable error must halt retries immediately after attempt 1")
     }
 
+    func testReconnectCoordinatorBeforeRunInvokedBeforeFirstStateEmission() async {
+        let coordinator = ReconnectCoordinator(
+            maxAttempts: 1,
+            clock: { _ in },
+            jitter: ReconnectCoordinator.zeroJitter
+        )
+        final class ObservationBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var assignedGeneration: Int?
+            private var beforeRunPrecededWaiting: Bool?
+
+            func recordAssigned(_ generation: Int) {
+                lock.withLock { assignedGeneration = generation }
+            }
+
+            func recordWaiting(_ generation: Int) {
+                lock.withLock {
+                    if beforeRunPrecededWaiting == nil {
+                        beforeRunPrecededWaiting = (assignedGeneration == generation)
+                    }
+                }
+            }
+
+            var result: Bool? {
+                lock.withLock { beforeRunPrecededWaiting }
+            }
+        }
+
+        let box = ObservationBox()
+        await coordinator.setGenerationStateChangeHandler { state, generation in
+            if case .waiting = state {
+                box.recordWaiting(generation)
+            }
+        }
+
+        let task = await coordinator.start(
+            beforeRun: { generation in
+                box.recordAssigned(generation)
+            },
+            connect: { _ in }
+        )
+        await task.value
+
+        XCTAssertEqual(box.result, true)
+        XCTAssertTrue(ReconnectCoordinator.isRetryableError(TransportError.networkUnavailable))
+        XCTAssertTrue(ReconnectCoordinator.isRetryableError(TransportError.timeout))
+        XCTAssertFalse(ReconnectCoordinator.isRetryableError(TransportError.cancelled))
+        XCTAssertFalse(ReconnectCoordinator.isRetryableError(TransportError.authenticationRequired))
+    }
+
     // MARK: - Restoration Metadata & In-Memory Store
 
     func testSessionRestorationMetadataAndInMemoryStore() async throws {

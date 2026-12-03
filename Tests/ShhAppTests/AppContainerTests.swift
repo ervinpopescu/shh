@@ -2034,13 +2034,29 @@ final class MockSSHConnection: SSHConnection, SSHCommandExecuting, @unchecked Se
 }
 
 final class ControllableTransport: SSHTransport, @unchecked Sendable {
-    var onConnect: (@Sendable (Host) async throws -> any SSHConnection)?
-    private(set) var initialSizes: [TerminalSize] = []
+    private let lock = NSLock()
+    private var _onConnect: (@Sendable (Host) async throws -> any SSHConnection)?
+    private var _initialSizes: [TerminalSize] = []
 
-    func connect(host: Host, identity: IdentityDescriptor?, trustEvaluator: any HostTrustEvaluator, initialSize: TerminalSize) async throws -> any SSHConnection {
-        initialSizes.append(initialSize)
-        if let onConnect {
-            return try await onConnect(host)
+    var onConnect: (@Sendable (Host) async throws -> any SSHConnection)? {
+        get { lock.withLock { _onConnect } }
+        set { lock.withLock { _onConnect = newValue } }
+    }
+
+    var initialSizes: [TerminalSize] {
+        lock.withLock { _initialSizes }
+    }
+
+    func connect(
+        host: Host, identity: IdentityDescriptor?, trustEvaluator: any HostTrustEvaluator,
+        initialSize: TerminalSize
+    ) async throws -> any SSHConnection {
+        let handler = lock.withLock {
+            _initialSizes.append(initialSize)
+            return _onConnect
+        }
+        if let handler {
+            return try await handler(host)
         }
         return MockSSHConnection()
     }

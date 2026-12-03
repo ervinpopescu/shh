@@ -312,13 +312,30 @@ final class PortForwardingAppTests: XCTestCase {
     }
 
     func testSocketTeardownOnConnectionClosedEvent() async throws {
-        let mock = MockSSHConnection()
+        let initialConnection = MockSSHConnection()
+        let recoveredConnection = MockSSHConnection()
+        let reconnectGate = ReconnectGate()
+        let connectAttempts = CounterBox()
         let transport = ControllableTransport()
-        transport.onConnect = { _ in mock }
+        transport.onConnect = { _ in
+            let attempt = connectAttempts.increment()
+            if attempt == 1 {
+                return initialConnection
+            }
+            if attempt == 2 {
+                await reconnectGate.waitUntilReleased()
+            }
+            return recoveredConnection
+        }
 
         let demoPF = DemoPortForwardingManager()
         let container = AppContainer(
             transport: transport,
+            reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
+            reconnectCoordinator: ReconnectCoordinator(
+                clock: { _ in },
+                jitter: ReconnectCoordinator.zeroJitter
+            ),
             portForwardingManager: demoPF
         )
 
@@ -336,27 +353,149 @@ final class PortForwardingAppTests: XCTestCase {
             forwardingRules: [rule]
         )
 
-        await container.connect(to: host)
-        XCTAssertEqual(container.activeSession?.state, .connected)
-        let dropHostDeadline = DispatchTime.now().uptimeNanoseconds + 1_000_000_000
-        while container.activeForwardersCount != 1
-            && DispatchTime.now().uptimeNanoseconds < dropHostDeadline {
-            try await Task.sleep(nanoseconds: 10_000_000)
-        }
-        XCTAssertEqual(container.activeForwardersCount, 1)
+        var testError: Error?
+        do {
+            await container.connect(to: host)
+            XCTAssertEqual(container.activeSession?.state, .connected)
+            let dropHostDeadline = DispatchTime.now().uptimeNanoseconds + 5_000_000_000
+            while container.activeForwardersCount != 1
+                && DispatchTime.now().uptimeNanoseconds < dropHostDeadline
+            {
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
+            XCTAssertEqual(container.activeForwardersCount, 1)
 
-        // Emit closed event from underlying connection
-        mock.emit(.closed)
-        let closedDeadline = DispatchTime.now().uptimeNanoseconds + 1_000_000_000
-        while container.activeSession?.state != .connecting
-            && DispatchTime.now().uptimeNanoseconds < closedDeadline {
-            try await Task.sleep(nanoseconds: 10_000_000)
+            // Emit closed event from underlying connection; pause reconnect at transport.connect
+            // so recovery cannot finish before forwarding teardown is observed.
+            initialConnection.emit(.closed)
+            let closedDeadline = DispatchTime.now().uptimeNanoseconds + 5_000_000_000
+            while !(await reconnectGate.started && container.activeSession?.state == .connecting)
+                && DispatchTime.now().uptimeNanoseconds < closedDeadline
+            {
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
+
+            // Recovery is underway, and forwarding resources are already torn down.
+            let reconnectStarted = await reconnectGate.started
+            XCTAssertTrue(reconnectStarted)
+            XCTAssertTrue(initialConnection.isClosed)
+            XCTAssertEqual(container.activeSession?.state, .connecting)
+            XCTAssertEqual(container.forwardingSessions.count, 0)
+            XCTAssertEqual(container.activeForwardersCount, 0)
+            let activeAfterClose = await demoPF.activeSessions()
+            XCTAssertTrue(activeAfterClose.isEmpty)
+
+            await reconnectGate.release()
+            let reconnectDeadline = DispatchTime.now().uptimeNanoseconds + 5_000_000_000
+            while !(container.activeSession?.state == .connected
+                && container.activeForwardersCount == 1)
+                && DispatchTime.now().uptimeNanoseconds < reconnectDeadline
+            {
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
+            XCTAssertEqual(container.activeSession?.state, .connected)
+            XCTAssertEqual(container.activeForwardersCount, 1)
+        } catch {
+            testError = error
         }
 
-        // Recovery is underway, but forwarding resources are already torn down.
-        XCTAssertEqual(container.activeSession?.state, .connecting)
-        XCTAssertEqual(container.forwardingSessions.count, 0)
-        XCTAssertEqual(container.activeForwardersCount, 0)
+        await reconnectGate.release()
+        await container.disconnect()
+        if let testError {
+            throw testError
+        }
+    }
+
+    func testSocketTeardownOnConnectionClosedEventWhenOfflineDefersRecovery() async throws {
+        let initialConnection = MockSSHConnection()
+        let recoveredConnection = MockSSHConnection()
+        let connectAttempts = CounterBox()
+        let transport = ControllableTransport()
+        transport.onConnect = { _ in
+            connectAttempts.increment() == 1 ? initialConnection : recoveredConnection
+        }
+
+        let reachability = MockReachabilityMonitor(isReachable: false)
+        let demoPF = DemoPortForwardingManager()
+        let container = AppContainer(
+            transport: transport,
+            reachabilityMonitor: reachability,
+            reconnectCoordinator: ReconnectCoordinator(
+                clock: { _ in },
+                jitter: ReconnectCoordinator.zeroJitter
+            ),
+            portForwardingManager: demoPF
+        )
+
+        let rule = try PortForwardingRule(
+            name: "Offline Drop Test",
+            type: .dynamic,
+            localHost: "127.0.0.1",
+            localPort: 1100,
+            enabled: true
+        )
+        let host = try Host(
+            name: "Offline Drop Host",
+            hostname: "offline-drop.test",
+            username: "dev",
+            forwardingRules: [rule]
+        )
+
+        var testError: Error?
+        do {
+            await container.connect(to: host)
+            XCTAssertEqual(container.activeSession?.state, .connected)
+            let startDeadline = DispatchTime.now().uptimeNanoseconds + 5_000_000_000
+            while container.activeForwardersCount != 1
+                && DispatchTime.now().uptimeNanoseconds < startDeadline
+            {
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
+            XCTAssertEqual(container.activeForwardersCount, 1)
+
+            initialConnection.emit(.closed)
+            var activeWhileOffline = await demoPF.activeSessions()
+            let closedDeadline = DispatchTime.now().uptimeNanoseconds + 5_000_000_000
+            while !(initialConnection.isClosed
+                && container.activeSession?.state == .disconnected
+                && container.reconnectState == .failed(reason: "Network unavailable.")
+                && container.forwardingSessions.isEmpty
+                && activeWhileOffline.isEmpty)
+                && DispatchTime.now().uptimeNanoseconds < closedDeadline
+            {
+                try await Task.sleep(nanoseconds: 5_000_000)
+                activeWhileOffline = await demoPF.activeSessions()
+            }
+
+            XCTAssertTrue(initialConnection.isClosed)
+            XCTAssertEqual(connectAttempts.value, 1)
+            XCTAssertEqual(container.activeSession?.state, .disconnected)
+            XCTAssertEqual(container.reconnectState, .failed(reason: "Network unavailable."))
+            XCTAssertEqual(container.forwardingSessions.count, 0)
+            XCTAssertEqual(container.activeForwardersCount, 0)
+            XCTAssertTrue(activeWhileOffline.isEmpty)
+
+            reachability.setReachable(true)
+            let reconnectDeadline = DispatchTime.now().uptimeNanoseconds + 5_000_000_000
+            while !(connectAttempts.value == 2
+                && container.activeSession?.state == .connected
+                && container.activeForwardersCount == 1)
+                && DispatchTime.now().uptimeNanoseconds < reconnectDeadline
+            {
+                try await Task.sleep(nanoseconds: 5_000_000)
+            }
+
+            XCTAssertEqual(connectAttempts.value, 2)
+            XCTAssertEqual(container.activeSession?.state, .connected)
+            XCTAssertEqual(container.activeForwardersCount, 1)
+        } catch {
+            testError = error
+        }
+
+        await container.disconnect()
+        if let testError {
+            throw testError
+        }
     }
 
     // MARK: - 4. UI State, VoiceOver Accessibility & Dynamic Type
@@ -846,6 +985,29 @@ final class PortForwardingAppTests: XCTestCase {
             container.forwardingSessions.first(where: { $0.ruleID == rule2.id })?.status,
             .active
         )
+    }
+}
+
+private actor ReconnectGate {
+    private var isReleased = false
+    private(set) var started = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func waitUntilReleased() async {
+        started = true
+        if isReleased { return }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    func release() {
+        isReleased = true
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending {
+            waiter.resume()
+        }
     }
 }
 

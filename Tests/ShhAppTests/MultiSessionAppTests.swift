@@ -2341,6 +2341,9 @@ final class MultiSessionAppTests: XCTestCase {
         let transport = ControllableTransport()
         let container = AppContainer(
             transport: transport,
+            restorationStore: ControlledSessionRestorationStore(),
+            reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
+            sftpRepository: DemoSFTPRepository(seedDemoData: false),
             portForwardingManager: manager)
         let rule = try PortForwardingRule(
             name: "Rebind tunnel",
@@ -2359,8 +2362,9 @@ final class MultiSessionAppTests: XCTestCase {
         await container.connect(to: hostB)
         await manager.blockNextStart()
 
+        let sessionBID = try XCTUnwrap(container.selectedSessionID)
         let closingB = Task { @MainActor in
-            await container.closeSession(id: try! XCTUnwrap(container.selectedSessionID))
+            await container.closeSession(id: sessionBID)
         }
         let startBlocked = await manager.waitForBlockedStart()
         XCTAssertTrue(startBlocked, "Closing B must rebind A and reach the forwarding start")
@@ -3192,7 +3196,7 @@ private actor InterleavingForwardingManager: PortForwardingManaging {
     }
 
     /// Bounded: returns false when the expected start never reaches the manager.
-    func waitForBlockedStart(timeoutSeconds: Double = 2.0) async -> Bool {
+    func waitForBlockedStart(timeoutSeconds: Double = 5.0) async -> Bool {
         let deadline = ContinuousClock.now + .seconds(timeoutSeconds)
         while !blocked, ContinuousClock.now < deadline {
             try? await Task.sleep(nanoseconds: 5_000_000)

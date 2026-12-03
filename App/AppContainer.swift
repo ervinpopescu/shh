@@ -524,6 +524,9 @@ final class AppContainer: ObservableObject {
     func waitForForegroundRecovery() async {
         await foregroundRecoveryTask?.value
     }
+    func waitForLiveActivityOperations() async {
+        await liveActivityManager.waitForPendingOperations()
+    }
     private var isForegroundAdmissionInProgress = false
     private(set) var pendingTrustHost: Host?
     /// Invalidates foreground probes when a drop or replacement transport starts.
@@ -714,6 +717,40 @@ final class AppContainer: ObservableObject {
             }
         }
         return coordinator
+    }
+
+    private func startRecoveryCoordinator(
+        for sessionID: UUID,
+        host: Host,
+        expectedLifecycleGeneration: Int? = nil
+    ) async -> Task<Void, Never> {
+        let coordinator = await coordinator(for: sessionID)
+        guard recoverySessionIDs.contains(sessionID),
+            !isExplicitDisconnect(for: sessionID),
+            sessionRuntimes[sessionID]?.host.id == host.id
+        else {
+            finishNetworkRecovery(for: sessionID)
+            return Task {}
+        }
+        return await coordinator.start(
+            beforeRun: { @MainActor [weak self] generation in
+                guard let self,
+                    self.reconnectCoordinators[sessionID] === coordinator,
+                    self.recoverySessionIDs.contains(sessionID),
+                    (self.recoveryCoordinatorGenerations[sessionID] ?? 0) < generation
+                else { return }
+                self.recoveryCoordinatorGenerations[sessionID] = generation
+            },
+            connect: { [weak self] attempt in
+                guard let self else { return }
+                try await self.performReconnect(
+                    to: host,
+                    attempt: attempt,
+                    ownerSessionID: sessionID,
+                    expectedLifecycleGeneration: expectedLifecycleGeneration
+                )
+            }
+        )
     }
 
     private func beginNetworkRecovery(for sessionID: UUID) {
@@ -974,7 +1011,8 @@ final class AppContainer: ObservableObject {
         for runtime: SessionRuntime,
         sessionID: UUID,
         reason: String,
-        cancelled: Bool = false
+        cancelled: Bool = false,
+        finishRecovery: Bool = true
     ) {
         guard let currentRuntime = sessionRuntimes[sessionID], currentRuntime === runtime else {
             return
@@ -987,7 +1025,9 @@ final class AppContainer: ObservableObject {
             }
         }
         updateOpenSessions()
-        finishNetworkRecovery(for: sessionID)
+        if finishRecovery {
+            finishNetworkRecovery(for: sessionID)
+        }
         guard selectedSessionID == sessionID else { return }
         _ = synchronizeSelectedSessionProjection(for: runtime)
         if cancelled {
@@ -2346,10 +2386,15 @@ final class AppContainer: ObservableObject {
             activeSession?.state = runtime.session.state
             let failureReason =
                 transportError.map { Self.statusMessage(for: $0) } ?? "Connection failed."
-            reconnectState =
-                activeSession?.state == .failed
-                ? .failed(reason: failureReason)
-                : .idle
+            if activeSession?.state == .failed {
+                reconnectState = .failed(reason: failureReason)
+            } else if !reachabilityMonitor.isReachable {
+                reconnectState = .failed(
+                    reason: Self.statusMessage(for: TransportError.networkUnavailable)
+                )
+            } else {
+                reconnectState = .idle
+            }
             redactor = Redactor()
             if let transportError {
                 terminalText += "\n" + Self.statusMessage(for: transportError)
@@ -2426,18 +2471,11 @@ final class AppContainer: ObservableObject {
                 }
                 return
             }
-            let coordinator = await self.coordinator(for: recoverySessionID)
-            let recoveryTask = await coordinator.start { [weak self] attempt in
-                guard let self else { return }
-                try await self.performReconnect(
-                    to: host,
-                    attempt: attempt,
-                    ownerSessionID: recoverySessionID,
-                    expectedLifecycleGeneration: recoveryLifecycleGeneration
-                )
-            }
-            self.recoveryCoordinatorGenerations[recoverySessionID] =
-                await coordinator.currentGeneration
+            let recoveryTask = await self.startRecoveryCoordinator(
+                for: recoverySessionID,
+                host: host,
+                expectedLifecycleGeneration: recoveryLifecycleGeneration
+            )
             await recoveryTask.value
         }
     }
@@ -2504,7 +2542,8 @@ final class AppContainer: ObservableObject {
             synchronizeReconnectFailure(
                 for: runtime,
                 sessionID: sessionID,
-                reason: Self.statusMessage(for: TransportError.networkUnavailable)
+                reason: Self.statusMessage(for: TransportError.networkUnavailable),
+                finishRecovery: false
             )
             throw TransportError.networkUnavailable
         }
@@ -2608,7 +2647,8 @@ final class AppContainer: ObservableObject {
                 for: runtime,
                 sessionID: sessionID,
                 reason: reason,
-                cancelled: cancelled
+                cancelled: cancelled,
+                finishRecovery: !ReconnectCoordinator.isRetryableError(error)
             )
             throw error
         }
@@ -2949,12 +2989,7 @@ final class AppContainer: ObservableObject {
             runtime.updateReconnectState(.connecting(attempt: 1))
         }
         beginNetworkRecovery(for: sessionID)
-        let recoveryTask = await coordinator.start { [weak self] attempt in
-            guard let self else { return }
-            try await self.performReconnect(
-                to: host, attempt: attempt, ownerSessionID: sessionID)
-        }
-        recoveryCoordinatorGenerations[sessionID] = await coordinator.currentGeneration
+        let recoveryTask = await startRecoveryCoordinator(for: sessionID, host: host)
         await recoveryTask.value
     }
 
@@ -3084,10 +3119,18 @@ final class AppContainer: ObservableObject {
                     self.isCurrentMoshOwner(
                         sessionID: sessionID, runtime: runtime, controller: controller)
                 else { break }
+                if case .roaming(let roaming) = state,
+                    runtime.moshRoamingGeneration > 0,
+                    runtime.networkRoamingState != roaming
+                {
+                    continue
+                }
                 runtime.updateMoshState(state)
                 if self.selectedSessionID == sessionID {
                     self.moshState = state
-                    if case .roaming(let roaming) = state {
+                    if case .roaming(let roaming) = state,
+                        runtime.moshRoamingGeneration == 0
+                    {
                         self.networkRoamingState = roaming
                     }
                 }
@@ -3115,10 +3158,18 @@ final class AppContainer: ObservableObject {
         if let selectedSessionID, owners.contains(where: { $0.session.id == selectedSessionID }) {
             networkRoamingState = roamingState
         }
+        var moshRoamingGenerations: [UUID: UInt64] = [:]
+        for runtime in owners where runtime.connection is any MoshSessionControlling {
+            moshRoamingGenerations[runtime.session.id] = runtime.beginMoshRoamingTransition(
+                roamingState)
+        }
         for runtime in owners {
-            if runtime.connection is any MoshSessionControlling {
+            if let roamingGeneration = moshRoamingGenerations[runtime.session.id] {
                 await handleNetworkInterfaceChange(
-                    for: runtime, roamingState: roamingState)
+                    for: runtime,
+                    roamingState: roamingState,
+                    roamingGeneration: roamingGeneration
+                )
             } else {
                 await handleTCPInterfaceChange(for: runtime)
             }
@@ -3160,31 +3211,35 @@ final class AppContainer: ObservableObject {
     }
 
     private func handleNetworkInterfaceChange(
-        for runtime: SessionRuntime, roamingState: NetworkRoamingState
+        for runtime: SessionRuntime,
+        roamingState: NetworkRoamingState,
+        roamingGeneration: UInt64
     ) async {
         let ownerSessionID = runtime.session.id
         let ownerHost = runtime.host
-        guard let ownerController = runtime.connection as? any MoshSessionControlling,
+        guard runtime.moshRoamingGeneration == roamingGeneration,
+            let ownerController = runtime.connection as? any MoshSessionControlling,
             isCurrentMoshOwner(
                 sessionID: ownerSessionID, runtime: runtime, controller: ownerController)
         else { return }
         do {
             try await ownerController.handleNetworkRoaming(roamingState)
-            guard
+            guard runtime.moshRoamingGeneration == roamingGeneration,
                 isCurrentMoshOwner(
                     sessionID: ownerSessionID, runtime: runtime, controller: ownerController)
             else { return }
             let state = await ownerController.moshState
-            guard
+            guard runtime.moshRoamingGeneration == roamingGeneration,
                 isCurrentMoshOwner(
                     sessionID: ownerSessionID, runtime: runtime, controller: ownerController)
             else { return }
             runtime.updateMoshState(state, roamingState: roamingState)
             if selectedSessionID == ownerSessionID {
                 moshState = state
+                networkRoamingState = roamingState
             }
         } catch {
-            guard
+            guard runtime.moshRoamingGeneration == roamingGeneration,
                 isCurrentMoshOwner(
                     sessionID: ownerSessionID, runtime: runtime, controller: ownerController)
             else { return }
@@ -3234,15 +3289,21 @@ final class AppContainer: ObservableObject {
                 roamingState
                 ?? networkRoamingState
                 ?? NetworkRoamingState(currentInterface: reachabilityMonitor.currentInterfaceType)
+            let roamingGeneration = runtime.beginMoshRoamingTransition(roaming)
+            if selectedSessionID == sessionID {
+                networkRoamingState = roaming
+            }
             do {
                 try await moshController.handleNetworkRoaming(roaming)
                 guard sessionRuntimes[sessionID] === runtime,
+                    runtime.moshRoamingGeneration == roamingGeneration,
                     runtime.session.state == .connected,
                     !isExplicitDisconnect(for: sessionID),
                     (runtime.connection as AnyObject) === (moshController as AnyObject)
                 else { return }
                 let state = await moshController.moshState
                 guard sessionRuntimes[sessionID] === runtime,
+                    runtime.moshRoamingGeneration == roamingGeneration,
                     runtime.session.state == .connected,
                     !isExplicitDisconnect(for: sessionID),
                     (runtime.connection as AnyObject) === (moshController as AnyObject)
@@ -3250,9 +3311,14 @@ final class AppContainer: ObservableObject {
                 runtime.updateMoshState(state, roamingState: roaming)
                 if selectedSessionID == sessionID {
                     self.moshState = state
+                    self.networkRoamingState = roaming
                 }
                 return
             } catch {
+                guard runtime.moshRoamingGeneration == roamingGeneration,
+                    isCurrentMoshOwner(
+                        sessionID: sessionID, runtime: runtime, controller: moshController)
+                else { return }
                 // In-place recovery probe failed; fall back to reconnect coordinator.
             }
         }
@@ -3264,13 +3330,7 @@ final class AppContainer: ObservableObject {
             !recoverySessionIDs.contains(sessionID)
         else { return }
         beginNetworkRecovery(for: sessionID)
-        let coordinator = await coordinator(for: sessionID)
-        let recoveryTask = await coordinator.start { [weak self] attempt in
-            guard let self else { return }
-            try await self.performReconnect(
-                to: host, attempt: attempt, ownerSessionID: sessionID)
-        }
-        recoveryCoordinatorGenerations[sessionID] = await coordinator.currentGeneration
+        let recoveryTask = await startRecoveryCoordinator(for: sessionID, host: host)
         _ = recoveryTask
     }
 

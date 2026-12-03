@@ -93,6 +93,7 @@ final class SessionRuntime {
     private(set) var moshSessionInfo: MoshSessionInfo?
     private(set) var moshState: MoshState?
     private(set) var networkRoamingState: NetworkRoamingState?
+    private(set) var moshRoamingGeneration: UInt64 = 0
     private(set) var terminalGrid: TerminalGrid
     private(set) var ansiParser: ANSIParser
     private(set) var terminalText = ""
@@ -201,6 +202,13 @@ final class SessionRuntime {
         networkRoamingState = roamingState
     }
 
+    @discardableResult
+    func beginMoshRoamingTransition(_ roamingState: NetworkRoamingState) -> UInt64 {
+        moshRoamingGeneration &+= 1
+        networkRoamingState = roamingState
+        return moshRoamingGeneration
+    }
+
     func updateMoshState(_ state: MoshState, roamingState: NetworkRoamingState? = nil) {
         moshState = state
         if let roamingState {
@@ -215,6 +223,7 @@ final class SessionRuntime {
         moshSessionInfo = nil
         moshState = nil
         networkRoamingState = nil
+        moshRoamingGeneration = 0
     }
 
     private func clearRedactor() {

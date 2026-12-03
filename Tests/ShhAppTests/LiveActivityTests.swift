@@ -67,6 +67,23 @@ private actor ProbeConnectionSequence {
 
 final class LiveActivityTests: XCTestCase {
 
+  override func setUp() async throws {
+    try await super.setUp()
+    await endAllLiveActivities()
+  }
+
+  override func tearDown() async throws {
+    await endAllLiveActivities()
+    try await super.tearDown()
+  }
+
+  private func endAllLiveActivities() async {
+    for activity in Activity<ShhSSHSessionActivityAttributes>.activities
+    where activity.activityState != .ended && activity.activityState != .dismissed {
+      await activity.end(nil, dismissalPolicy: .immediate)
+    }
+  }
+
   @MainActor
   func testScenario1_LiveActivityStartsOnActiveConnection() async throws {
     let container = AppContainer.demo()
@@ -86,6 +103,7 @@ final class LiveActivityTests: XCTestCase {
     XCTAssertEqual(mapped.status, .connected)
 
     await container.disconnect()
+    await container.waitForLiveActivityOperations()
   }
 
   @MainActor
@@ -110,6 +128,7 @@ final class LiveActivityTests: XCTestCase {
     XCTAssertEqual(mapped.reconnectAttempt, 2)
 
     await container.disconnect()
+    await container.waitForLiveActivityOperations()
   }
 
   @MainActor
@@ -135,6 +154,7 @@ final class LiveActivityTests: XCTestCase {
     XCTAssertEqual(mapped.status, .failed)
 
     await container.disconnect()
+    await container.waitForLiveActivityOperations()
   }
 
   @MainActor
@@ -157,6 +177,7 @@ final class LiveActivityTests: XCTestCase {
       reconnectState: container.reconnectState
     )
     XCTAssertEqual(mapped.status, .disconnected)
+    await container.waitForLiveActivityOperations()
   }
 
   @MainActor
@@ -210,6 +231,7 @@ final class LiveActivityTests: XCTestCase {
     manager.startOrUpdate(session: newSession, host: host)
     manager.update(sessionID: newSession.id, status: .connected)
     manager.end(sessionID: newSession.id)
+    await manager.waitForPendingOperations()
   }
   func testStatusMappingReflectsReconnectLifecycle() {
     XCTAssertEqual(
@@ -302,6 +324,7 @@ final class LiveActivityTests: XCTestCase {
     manager.update(sessionID: sessionID, status: .connected)
     manager.end(sessionID: sessionID)
     manager.endAll()
+    await manager.waitForPendingOperations()
   }
 
   @MainActor
@@ -317,6 +340,7 @@ final class LiveActivityTests: XCTestCase {
     // Attempting to update with a different session ID should be rejected
     manager.update(sessionID: session2ID, status: .failed)
     manager.end(sessionID: session1ID)
+    await manager.waitForPendingOperations()
   }
 
   @MainActor
@@ -331,14 +355,12 @@ final class LiveActivityTests: XCTestCase {
     await container.connect(to: host)
     XCTAssertEqual(container.activeSession?.state, .connected)
     let sessionID = try XCTUnwrap(container.activeSession?.id)
-    try await Task.sleep(nanoseconds: 250_000_000)
-    XCTAssertTrue(
-      Activity<ShhSSHSessionActivityAttributes>.activities.contains { $0.attributes.sessionID == sessionID },
-      "AppContainer connection wiring must request a Live Activity after the session becomes connected"
-    )
+    try await waitForLiveActivityState(sessionID: sessionID, status: .connected)
 
     await container.disconnect()
     XCTAssertEqual(container.activeSession?.state, .disconnected)
+    try await waitForLiveActivityEnded(sessionID: sessionID)
+    await container.waitForLiveActivityOperations()
   }
 
   @MainActor
@@ -371,6 +393,7 @@ final class LiveActivityTests: XCTestCase {
     let rejected = await container.openLiveActivitySession(sessionID: UUID())
     XCTAssertFalse(rejected)
     await container.disconnect()
+    await container.waitForLiveActivityOperations()
   }
 
   @MainActor
@@ -390,6 +413,7 @@ final class LiveActivityTests: XCTestCase {
     manager.startOrUpdate(session: session2, host: host2)
     manager.update(sessionID: session2.id, status: .reconnecting, reconnectAttempt: 1)
     manager.end(sessionID: session2.id)
+    await manager.waitForPendingOperations()
   }
 
   @MainActor
@@ -406,6 +430,7 @@ final class LiveActivityTests: XCTestCase {
     manager.startOrUpdate(session: session, host: host)
     manager.update(sessionID: sessionID, status: .connected)
     manager.end(sessionID: sessionID)
+    await manager.waitForPendingOperations()
   }
 
   @MainActor
@@ -424,6 +449,7 @@ final class LiveActivityTests: XCTestCase {
     XCTAssertEqual(container.reconnectState, .failed(reason: "Network unavailable."))
 
     await container.disconnect()
+    await container.waitForLiveActivityOperations()
   }
 
   @MainActor
@@ -442,6 +468,7 @@ final class LiveActivityTests: XCTestCase {
     XCTAssertTrue(container.isExplicitDisconnect)
     XCTAssertEqual(container.reconnectState, .cancelled)
     XCTAssertEqual(container.activeSession?.state, .disconnected)
+    await container.waitForLiveActivityOperations()
   }
 
   func testActivityAuthorizationInfoStatus() {
@@ -657,6 +684,7 @@ final class LiveActivityTests: XCTestCase {
       await Task.yield()
     }
     manager.endAll()
+    await manager.waitForPendingOperations()
   }
 
   @MainActor
@@ -723,9 +751,40 @@ final class LiveActivityTests: XCTestCase {
     manager.end(sessionID: randomID)
 
     manager.endAll()
-    for _ in 0..<10 {
-      await Task.yield()
-    }
+    await manager.waitForPendingOperations()
+  }
+
+  @MainActor
+  func testManagerDeinitCompletesPendingEndWithoutLeakingActivity() async throws {
+    let sessionID = UUID()
+    let session = TerminalSession(
+      id: sessionID, hostID: UUID(), state: .connected, capabilities: ["ansi"])
+    let host = try Host(name: "deinit-end", hostname: "deinit-end.invalid", port: 22, username: "ops")
+
+    var manager: SSHSessionLiveActivityManager? = SSHSessionLiveActivityManager()
+    manager?.startOrUpdate(session: session, host: host)
+    try await waitForLiveActivityState(sessionID: sessionID, status: .connected)
+
+    manager?.end(sessionID: sessionID)
+    manager = nil
+
+    try await waitForLiveActivityEnded(sessionID: sessionID)
+  }
+
+  @MainActor
+  func testManagerDeinitEndsOrphanedOwnedActivity() async throws {
+    let sessionID = UUID()
+    let session = TerminalSession(
+      id: sessionID, hostID: UUID(), state: .connected, capabilities: ["ansi"])
+    let host = try Host(name: "deinit-orphan", hostname: "deinit-orphan.invalid", port: 22, username: "ops")
+
+    var manager: SSHSessionLiveActivityManager? = SSHSessionLiveActivityManager()
+    manager?.startOrUpdate(session: session, host: host)
+    try await waitForLiveActivityState(sessionID: sessionID, status: .connected)
+
+    manager = nil
+
+    try await waitForLiveActivityEnded(sessionID: sessionID)
   }
 
   @MainActor
@@ -764,6 +823,7 @@ final class LiveActivityTests: XCTestCase {
     try await waitForLiveActivityState(sessionID: sessionID, status: .connected)
     XCTAssertEqual(container.activeSession?.state, .connected)
     await container.disconnect()
+    await container.waitForLiveActivityOperations()
   }
 
   @MainActor
@@ -806,6 +866,7 @@ final class LiveActivityTests: XCTestCase {
     await sequence.waitForCount(2)
     await probeGate.open()
     await container.waitForForegroundRecovery()
+    await container.waitForLiveActivityOperations()
 
     XCTAssertEqual(container.activeSession?.state, .connecting)
     XCTAssertNotEqual(
@@ -819,6 +880,7 @@ final class LiveActivityTests: XCTestCase {
     try await waitForLiveActivityState(sessionID: sessionID, status: .connected)
     XCTAssertEqual(container.activeSession?.state, .connected)
     await container.disconnect()
+    await container.waitForLiveActivityOperations()
   }
 
   @MainActor
@@ -849,24 +911,55 @@ final class LiveActivityTests: XCTestCase {
     XCTAssertEqual(container.activeSession?.state, .failed)
 
     await container.disconnect()
+    await container.waitForLiveActivityOperations()
   }
 
   @MainActor
   private func waitForLiveActivityState(
     sessionID: UUID,
-    status: ShhSSHSessionActivityAttributes.ContentState.Status
+    status: ShhSSHSessionActivityAttributes.ContentState.Status,
+    timeout: Duration = .seconds(5)
   ) async throws {
-    for _ in 0..<40 {
+    let clock = ContinuousClock()
+    let deadline = clock.now + timeout
+    while true {
       if Activity<ShhSSHSessionActivityAttributes>.activities.first(where: {
         $0.attributes.sessionID == sessionID
       })?.content.state.status == status {
         return
       }
-      try await Task.sleep(nanoseconds: 25_000_000)
+      if clock.now >= deadline {
+        break
+      }
+      try await Task.sleep(nanoseconds: 100_000_000)
     }
     let actual = Activity<ShhSSHSessionActivityAttributes>.activities.first(where: {
       $0.attributes.sessionID == sessionID
     })?.content.state.status
     XCTFail("Expected Live Activity status \(status), got \(String(describing: actual))")
+  }
+
+  @MainActor
+  private func waitForLiveActivityEnded(
+    sessionID: UUID,
+    timeout: Duration = .seconds(5)
+  ) async throws {
+    let clock = ContinuousClock()
+    let deadline = clock.now + timeout
+    while true {
+      let alive = Activity<ShhSSHSessionActivityAttributes>.activities.contains {
+        $0.attributes.sessionID == sessionID
+          && $0.activityState != .ended
+          && $0.activityState != .dismissed
+      }
+      if !alive {
+        return
+      }
+      if clock.now >= deadline {
+        break
+      }
+      try await Task.sleep(nanoseconds: 100_000_000)
+    }
+    XCTFail("Expected Live Activity for session \(sessionID) to end")
   }
 }
