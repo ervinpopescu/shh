@@ -524,6 +524,9 @@ final class AppContainer: ObservableObject {
     func waitForForegroundRecovery() async {
         await foregroundRecoveryTask?.value
     }
+    func waitForLiveActivityOperations() async {
+        await liveActivityManager.waitForPendingOperations()
+    }
     private var isForegroundAdmissionInProgress = false
     private(set) var pendingTrustHost: Host?
     /// Invalidates foreground probes when a drop or replacement transport starts.
