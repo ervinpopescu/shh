@@ -16,9 +16,174 @@ final class SSHSessionLiveActivityManager {
   typealias Attributes = ShhSSHSessionActivityAttributes
   typealias Status = Attributes.ContentState.Status
 
-  private var activity: Activity<Attributes>?
-  private var currentSessionID: UUID?
+  private final class TargetSessionBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var sessionID: UUID?
+
+    func set(_ sessionID: UUID?) {
+      lock.withLock { self.sessionID = sessionID }
+    }
+
+    func setIfNil(_ sessionID: UUID) -> Bool {
+      lock.withLock {
+        if self.sessionID == nil {
+          self.sessionID = sessionID
+        }
+        return self.sessionID == sessionID
+      }
+    }
+
+    func clearIfMatches(_ sessionID: UUID) {
+      lock.withLock {
+        if self.sessionID == sessionID {
+          self.sessionID = nil
+        }
+      }
+    }
+
+    func matches(_ sessionID: UUID) -> Bool {
+      lock.withLock { self.sessionID == sessionID }
+    }
+  }
+
+  /// Runs ActivityKit XPC calls off `@MainActor` so `liveactivitiesd` throttling
+  /// cannot stall session lifecycle or UI work.
+  private actor Worker {
+    private var activity: Activity<Attributes>?
+    private let targetSession: TargetSessionBox
+
+    init(targetSession: TargetSessionBox) {
+      self.targetSession = targetSession
+    }
+
+    private static func isAlive(_ activity: Activity<Attributes>) -> Bool {
+      activity.activityState != .ended && activity.activityState != .dismissed
+    }
+
+    func performStartOrUpdate(
+      sessionID: UUID,
+      displayName: String,
+      hostLabel: String,
+      state: Attributes.ContentState
+    ) async {
+      guard targetSession.matches(sessionID),
+        ActivityAuthorizationInfo().areActivitiesEnabled
+      else { return }
+
+      if let existing = activity,
+        existing.attributes.sessionID != sessionID || !Self.isAlive(existing)
+      {
+        if Self.isAlive(existing) {
+          await existing.end(nil, dismissalPolicy: .immediate)
+        }
+        self.activity = nil
+      }
+
+      for existing in Activity<Attributes>.activities where existing.attributes.sessionID != sessionID
+      {
+        if Self.isAlive(existing) {
+          await existing.end(nil, dismissalPolicy: .immediate)
+        }
+      }
+
+      if activity == nil {
+        activity = Activity<Attributes>.activities.first(where: {
+          $0.attributes.sessionID == sessionID && Self.isAlive($0)
+        })
+      }
+
+      if let activity, activity.attributes.sessionID == sessionID, Self.isAlive(activity) {
+        await activity.update(
+          ActivityContent(
+            state: state,
+            staleDate: SSHSessionLiveActivityManager.staleDate(for: state)
+          )
+        )
+        return
+      }
+
+      let attributes = Attributes(
+        sessionID: sessionID,
+        displayName: displayName,
+        hostLabel: hostLabel
+      )
+      do {
+        activity = try Activity.request(
+          attributes: attributes,
+          content: ActivityContent(
+            state: state,
+            staleDate: SSHSessionLiveActivityManager.staleDate(for: state)
+          ),
+          pushType: nil
+        )
+      } catch {
+        // Live Activity availability is optional and must never affect SSH.
+      }
+    }
+
+    func performUpdate(sessionID: UUID, state: Attributes.ContentState) async {
+      guard targetSession.matches(sessionID) else { return }
+
+      if let existing = activity, !Self.isAlive(existing) {
+        self.activity = nil
+      }
+
+      if activity == nil || activity?.attributes.sessionID != sessionID {
+        activity = Activity<Attributes>.activities.first(where: {
+          $0.attributes.sessionID == sessionID && Self.isAlive($0)
+        })
+      }
+
+      guard let activity, activity.attributes.sessionID == sessionID, Self.isAlive(activity) else {
+        return
+      }
+      await activity.update(
+        ActivityContent(
+          state: state,
+          staleDate: SSHSessionLiveActivityManager.staleDate(for: state)
+        )
+      )
+    }
+
+    func performEnd(sessionID: UUID?) async {
+      if let sessionID {
+        if let activity, activity.attributes.sessionID == sessionID {
+          self.activity = nil
+          if Self.isAlive(activity) {
+            await activity.end(nil, dismissalPolicy: .immediate)
+          }
+        }
+        for existing in Activity<Attributes>.activities
+        where existing.attributes.sessionID == sessionID {
+          if Self.isAlive(existing) {
+            await existing.end(nil, dismissalPolicy: .immediate)
+          }
+        }
+      } else {
+        if let activity {
+          self.activity = nil
+          if Self.isAlive(activity) {
+            await activity.end(nil, dismissalPolicy: .immediate)
+          }
+        }
+        for existing in Activity<Attributes>.activities {
+          if Self.isAlive(existing) {
+            await existing.end(nil, dismissalPolicy: .immediate)
+          }
+        }
+      }
+    }
+  }
+
+  private let targetSession: TargetSessionBox
+  private let worker: Worker
   private var operationTask: Task<Void, Never>?
+
+  init() {
+    let targetSession = TargetSessionBox()
+    self.targetSession = targetSession
+    self.worker = Worker(targetSession: targetSession)
+  }
 
   deinit {
     operationTask?.cancel()
@@ -26,163 +191,55 @@ final class SSHSessionLiveActivityManager {
 
   func startOrUpdate(session: TerminalSession, host: Host) {
     guard session.state == .connected else { return }
-    currentSessionID = session.id
+    targetSession.set(session.id)
     let state = Attributes.ContentState(status: .connected)
-    enqueue { [weak self] in
-      guard let self else { return }
-      await self.performStartOrUpdate(
+    let displayName = Self.safeDisplayName(host.name)
+    let hostLabel = Self.safeHostLabel(host.hostname)
+    let worker = self.worker
+    enqueue {
+      await worker.performStartOrUpdate(
         sessionID: session.id,
-        displayName: Self.safeDisplayName(host.name),
-        hostLabel: Self.safeHostLabel(host.hostname),
+        displayName: displayName,
+        hostLabel: hostLabel,
         state: state
       )
     }
   }
 
   func update(sessionID: UUID, status: Status, reconnectAttempt: Int? = nil) {
-    if currentSessionID == nil {
-      currentSessionID = sessionID
-    }
-    guard currentSessionID == sessionID else { return }
+    guard targetSession.setIfNil(sessionID) else { return }
     let state = Attributes.ContentState(
       status: status,
       reconnectAttempt: reconnectAttempt
     )
-    enqueue { [weak self] in
-      guard let self else { return }
-      await self.performUpdate(sessionID: sessionID, state: state)
+    let worker = self.worker
+    enqueue {
+      await worker.performUpdate(sessionID: sessionID, state: state)
     }
   }
 
   func end(sessionID: UUID) {
-    if currentSessionID == sessionID {
-      currentSessionID = nil
-    }
-    enqueue { [weak self] in
-      guard let self else { return }
-      await self.performEnd(sessionID: sessionID)
+    targetSession.clearIfMatches(sessionID)
+    let worker = self.worker
+    enqueue {
+      await worker.performEnd(sessionID: sessionID)
     }
   }
 
   func endAll() {
-    currentSessionID = nil
-    enqueue { [weak self] in
-      guard let self else { return }
-      await self.performEnd(sessionID: nil)
+    targetSession.set(nil)
+    let worker = self.worker
+    enqueue {
+      await worker.performEnd(sessionID: nil)
     }
   }
 
-  private func enqueue(_ operation: @escaping @MainActor () async -> Void) {
+  private func enqueue(_ operation: @escaping @Sendable () async -> Void) {
     let previous = operationTask
-    operationTask = Task { @MainActor in
+    operationTask = Task.detached {
       _ = await previous?.value
       guard !Task.isCancelled else { return }
       await operation()
-    }
-  }
-
-  private static func isAlive(_ activity: Activity<Attributes>) -> Bool {
-    activity.activityState != .ended && activity.activityState != .dismissed
-  }
-
-  private func performStartOrUpdate(
-    sessionID: UUID,
-    displayName: String,
-    hostLabel: String,
-    state: Attributes.ContentState
-  ) async {
-    guard currentSessionID == sessionID,
-      ActivityAuthorizationInfo().areActivitiesEnabled
-    else { return }
-
-    if let existing = activity,
-      existing.attributes.sessionID != sessionID || !Self.isAlive(existing)
-    {
-      if Self.isAlive(existing) {
-        await existing.end(nil, dismissalPolicy: .immediate)
-      }
-      self.activity = nil
-    }
-
-    for existing in Activity<Attributes>.activities where existing.attributes.sessionID != sessionID
-    {
-      if Self.isAlive(existing) {
-        await existing.end(nil, dismissalPolicy: .immediate)
-      }
-    }
-
-    if activity == nil {
-      activity = Activity<Attributes>.activities.first(where: {
-        $0.attributes.sessionID == sessionID && Self.isAlive($0)
-      })
-    }
-
-    if let activity, activity.attributes.sessionID == sessionID, Self.isAlive(activity) {
-      await activity.update(ActivityContent(state: state, staleDate: Self.staleDate(for: state)))
-      return
-    }
-
-    let attributes = Attributes(
-      sessionID: sessionID,
-      displayName: displayName,
-      hostLabel: hostLabel
-    )
-    do {
-      activity = try Activity.request(
-        attributes: attributes,
-        content: ActivityContent(state: state, staleDate: Self.staleDate(for: state)),
-        pushType: nil
-      )
-    } catch {
-      // Live Activity availability is optional and must never affect SSH.
-    }
-  }
-
-  private func performUpdate(sessionID: UUID, state: Attributes.ContentState) async {
-    guard currentSessionID == sessionID else { return }
-
-    if let existing = activity, !Self.isAlive(existing) {
-      self.activity = nil
-    }
-
-    if activity == nil || activity?.attributes.sessionID != sessionID {
-      activity = Activity<Attributes>.activities.first(where: {
-        $0.attributes.sessionID == sessionID && Self.isAlive($0)
-      })
-    }
-
-    guard let activity, activity.attributes.sessionID == sessionID, Self.isAlive(activity) else {
-      return
-    }
-    await activity.update(ActivityContent(state: state, staleDate: Self.staleDate(for: state)))
-  }
-
-  private func performEnd(sessionID: UUID?) async {
-    if let sessionID {
-      if let activity, activity.attributes.sessionID == sessionID {
-        self.activity = nil
-        if Self.isAlive(activity) {
-          await activity.end(nil, dismissalPolicy: .immediate)
-        }
-      }
-      for existing in Activity<Attributes>.activities
-      where existing.attributes.sessionID == sessionID {
-        if Self.isAlive(existing) {
-          await existing.end(nil, dismissalPolicy: .immediate)
-        }
-      }
-    } else {
-      if let activity {
-        self.activity = nil
-        if Self.isAlive(activity) {
-          await activity.end(nil, dismissalPolicy: .immediate)
-        }
-      }
-      for existing in Activity<Attributes>.activities {
-        if Self.isAlive(existing) {
-          await existing.end(nil, dismissalPolicy: .immediate)
-        }
-      }
     }
   }
 
