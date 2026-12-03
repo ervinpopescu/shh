@@ -2383,10 +2383,15 @@ final class AppContainer: ObservableObject {
             activeSession?.state = runtime.session.state
             let failureReason =
                 transportError.map { Self.statusMessage(for: $0) } ?? "Connection failed."
-            reconnectState =
-                activeSession?.state == .failed
-                ? .failed(reason: failureReason)
-                : .idle
+            if activeSession?.state == .failed {
+                reconnectState = .failed(reason: failureReason)
+            } else if !reachabilityMonitor.isReachable {
+                reconnectState = .failed(
+                    reason: Self.statusMessage(for: TransportError.networkUnavailable)
+                )
+            } else {
+                reconnectState = .idle
+            }
             redactor = Redactor()
             if let transportError {
                 terminalText += "\n" + Self.statusMessage(for: transportError)

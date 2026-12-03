@@ -796,14 +796,20 @@ final class RestorationAndReachabilityTests: XCTestCase {
         await container.connect(to: host)
         reachability.setReachable(false)
         firstConnection.emit(.error(.networkUnavailable))
-        try await Task.sleep(nanoseconds: 50_000_000)
+        try await eventually {
+            firstConnection.isClosed
+                && container.activeSession?.state == .disconnected
+                && container.reconnectState == .failed(reason: "Network unavailable.")
+        }
 
         XCTAssertEqual(connectCount.value, 1, "Offline transport events must not spin reconnect attempts")
         XCTAssertEqual(container.reconnectState, .failed(reason: "Network unavailable."))
         XCTAssertEqual(container.activeSession?.state, .disconnected)
 
         reachability.setReachable(true)
-        try await Task.sleep(nanoseconds: 100_000_000)
+        try await eventually {
+            connectCount.value == 2 && container.activeSession?.state == .connected
+        }
         XCTAssertEqual(connectCount.value, 2)
         XCTAssertEqual(container.activeSession?.state, .connected)
 
@@ -919,5 +925,19 @@ final class RestorationAndReachabilityTests: XCTestCase {
         let loaded = try XCTUnwrap(metadata)
         XCTAssertEqual(loaded.hostID, host.id)
         XCTAssertEqual(loaded.tmuxSessionID, "$0")
+    }
+
+    private func eventually(
+        timeoutNanoseconds: UInt64 = 2_000_000_000,
+        condition: @escaping @MainActor () -> Bool
+    ) async throws {
+        let deadline = DispatchTime.now().uptimeNanoseconds + timeoutNanoseconds
+        while !condition() {
+            if DispatchTime.now().uptimeNanoseconds >= deadline {
+                XCTFail("Condition was not met before timeout")
+                return
+            }
+            try await Task.sleep(nanoseconds: 5_000_000)
+        }
     }
 }
