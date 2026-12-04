@@ -296,9 +296,18 @@ final class AppContainer: ObservableObject {
     @Published public var herdrError: String? = nil
     @Published public var activeHerdrWorkspaceID: String? = nil
     @Published public var splittingHerdrPaneIDs: Set<String> = []
+    @Published public var herdrNotificationsEnabled: Bool
+    @Published public private(set) var herdrNotificationAuthorizationStatus:
+        HerdrNotificationAuthorizationStatus = .notDetermined
+    @Published public private(set) var unreadHerdrNotifications: [HerdrNotificationEvent] = []
+    @Published public private(set) var pendingHerdrNavigationTarget: HerdrNotificationKey?
+    @Published public private(set) var focusedHerdrPaneKey: HerdrNotificationKey?
     private(set) var herdrRefreshGeneration: Int = 0
     private var herdrPollingGeneration: Int = 0
     private var herdrPollingTask: Task<Void, Never>?
+    private let herdrNotificationDeliverer: any HerdrNotificationDelivering
+    private let preferenceDefaults: UserDefaults
+    private var herdrNotificationDetector = HerdrNotificationDetector()
 
     private var selectedHerdrRuntime: HerdrRuntimeState? {
         selectedSessionRuntime?.herdr
@@ -1298,6 +1307,7 @@ final class AppContainer: ObservableObject {
         telemetryPollers.removeValue(forKey: id)?.stopPolling()
         latestTelemetry.removeValue(forKey: id)
         directoryCache = directoryCache.filter { $0.key.sessionID != id }
+        clearHerdrNotificationState(for: id)
         await runtime.disconnect()
         await releaseAuxiliaryOwner(sessionID: id, host: runtime.host)
         liveActivityManager.end(sessionID: id)
@@ -1364,6 +1374,7 @@ final class AppContainer: ObservableObject {
     private static let terminalThemePreferenceKey = UserDefaultsTerminalThemeStore.storageKey
     public static let keepScreenAwakePreferenceKey = "shh.preferences.keepScreenAwake"
     private static let commandDialPreferenceKey = "shh.preferences.commandDial"
+    public static let herdrNotificationsPreferenceKey = "shh.preferences.herdrNotifications"
 
     public static let whisperProviderID = VoiceProviderRegistry.whisperProviderID
     public static let appleSpeechProviderID = VoiceProviderRegistry.appleSpeechProviderID
@@ -1421,6 +1432,26 @@ final class AppContainer: ObservableObject {
         keepScreenAwake = enabled
         UserDefaults.standard.set(enabled, forKey: Self.keepScreenAwakePreferenceKey)
         updateIdleTimerState()
+    }
+
+    public func setHerdrNotificationsEnabled(_ enabled: Bool) {
+        herdrNotificationsEnabled = enabled
+        preferenceDefaults.set(enabled, forKey: Self.herdrNotificationsPreferenceKey)
+        if enabled {
+            Task { @MainActor [weak self] in
+                await self?.refreshHerdrNotificationAuthorization(requestIfNeeded: true)
+            }
+        }
+    }
+
+    func refreshHerdrNotificationAuthorization(requestIfNeeded: Bool = false) async {
+        if requestIfNeeded {
+            herdrNotificationAuthorizationStatus =
+                await herdrNotificationDeliverer.requestAuthorizationIfNeeded()
+        } else {
+            herdrNotificationAuthorizationStatus =
+                await herdrNotificationDeliverer.authorizationStatus()
+        }
     }
 
     private func updateIdleTimerState() {
@@ -1487,11 +1518,14 @@ final class AppContainer: ObservableObject {
         hostResolver: LiveSSHTransport.HostResolver? = nil,
         fileProviderHelper: FileProviderManagerHelper = .shared,
         bonjourDiscovery: BonjourSSHDiscovery? = nil,
-        backgroundTaskManager: (any BackgroundTaskManaging)? = nil
+        backgroundTaskManager: (any BackgroundTaskManaging)? = nil,
+        herdrNotificationDeliverer: (any HerdrNotificationDelivering)? = nil,
+        preferenceDefaults: UserDefaults = .standard
     ) {
         #if canImport(UIKit)
         self.backgroundTaskManager = backgroundTaskManager ?? UIKitBackgroundTaskManager.shared
         #endif
+        self.preferenceDefaults = preferenceDefaults
         self.fileProviderHelper = fileProviderHelper
         self.didProvideCustomCatalog = (catalog != nil)
         let resolvedCredentialStore =
@@ -1616,6 +1650,9 @@ final class AppContainer: ObservableObject {
             ) ?? .default
         let storedKeepScreenAwake =
             UserDefaults.standard.object(forKey: Self.keepScreenAwakePreferenceKey) as? Bool ?? true
+        let storedHerdrNotificationsEnabled =
+            preferenceDefaults.object(forKey: Self.herdrNotificationsPreferenceKey) as? Bool
+            ?? true
         let storedDialPreferences: CommandDialPreferences = {
             guard let data = UserDefaults.standard.data(forKey: Self.commandDialPreferenceKey),
                 let value = try? JSONDecoder().decode(CommandDialPreferences.self, from: data)
@@ -1627,7 +1664,15 @@ final class AppContainer: ObservableObject {
         self.appearance = storedAppearance
         self.terminalTheme = storedTheme
         self.keepScreenAwake = storedKeepScreenAwake
+        self.herdrNotificationsEnabled = storedHerdrNotificationsEnabled
         self.commandDialPreferences = storedDialPreferences
+        if let herdrNotificationDeliverer {
+            self.herdrNotificationDeliverer = herdrNotificationDeliverer
+        } else if Self.isRunningInTestEnvironment || resolvedTransport is DemoSSHTransport {
+            self.herdrNotificationDeliverer = NoopHerdrNotificationDeliverer()
+        } else {
+            self.herdrNotificationDeliverer = UNHerdrNotificationDeliverer()
+        }
         self.fallbackTerminalController = ShhTerminalController(
             configuration: ShhTerminalConfiguration(initialTheme: storedTheme)
         )
@@ -1687,6 +1732,12 @@ final class AppContainer: ObservableObject {
 
         resolvedBonjour.$discoveredServices
             .assign(to: &$discoveredSSHServices)
+
+        self.herdrNotificationDeliverer.setTapHandler { [weak self] key in
+            Task { @MainActor [weak self] in
+                _ = await self?.handleHerdrNotificationTap(key)
+            }
+        }
 
         Task { [weak self] in
             await self?.refreshVoiceModels()
@@ -1755,7 +1806,8 @@ final class AppContainer: ObservableObject {
         sftpRepository: (any SFTPRepository)? = nil,
         portForwardingManager: (any PortForwardingManaging)? = nil,
         fileProviderHelper: FileProviderManagerHelper? = nil,
-        bonjourDiscovery: BonjourSSHDiscovery? = nil
+        bonjourDiscovery: BonjourSSHDiscovery? = nil,
+        herdrNotificationDeliverer: (any HerdrNotificationDelivering)? = nil
     ) -> AppContainer {
         let resolvedFileProviderHelper =
             fileProviderHelper
@@ -1805,7 +1857,8 @@ final class AppContainer: ObservableObject {
             sftpRepository: sftpRepository ?? DemoSFTPRepository(seedDemoData: true),
             portForwardingManager: portForwardingManager,
             fileProviderHelper: resolvedFileProviderHelper,
-            bonjourDiscovery: bonjourDiscovery
+            bonjourDiscovery: bonjourDiscovery,
+            herdrNotificationDeliverer: herdrNotificationDeliverer ?? NoopHerdrNotificationDeliverer()
         )
     }
 
@@ -1947,6 +2000,10 @@ final class AppContainer: ObservableObject {
             herdrAvailability = .unavailable(reason: "Not connected")
             herdrError = nil
             splittingHerdrPaneIDs = []
+            herdrNotificationDetector.resetAll()
+            unreadHerdrNotifications.removeAll()
+            pendingHerdrNavigationTarget = nil
+            focusedHerdrPaneKey = nil
             activeTmuxSessionID = nil
             tmuxSessions = []
             isTmuxServerRunning = false
@@ -2502,6 +2559,7 @@ final class AppContainer: ObservableObject {
             runtime.herdr.activeWorkspaceID = nil
             runtime.herdr.error = nil
             runtime.herdr.splittingPaneIDs = []
+            clearHerdrNotificationState(for: session.id)
             await teardownAuxiliaryResources(
                 expectedSessionID: session.id,
                 expectedRuntime: runtime,
@@ -4572,6 +4630,7 @@ final class AppContainer: ObservableObject {
                 herdrRuntime.herdr.workspaces = []
                 herdrRuntime.herdr.activeWorkspaceID = nil
                 herdrRuntime.herdr.error = nil
+                clearHerdrNotificationState(for: herdrOwnerSessionID)
             }
             if selectedSessionID == herdrOwnerSessionID {
                 projectHerdrState(from: herdrRuntime)
@@ -6072,6 +6131,7 @@ final class AppContainer: ObservableObject {
         runtime.herdr.error = nil
         runtime.herdr.actionError = nil
         runtime.herdr.splittingPaneIDs = []
+        herdrNotificationDetector.reset(sessionID: runtime.session.id, herdrSessionName: selectedName)
         projectHerdrState(from: runtime)
         let preservedTarget: LastUsedMultiplexerTarget? = {
             if let existing = restorationTarget(for: runtime) {
@@ -6231,6 +6291,7 @@ final class AppContainer: ObservableObject {
             runtime.herdr.workspaces = merged
             runtime.herdr.error = nil
             projectHerdrState(from: runtime)
+            await processHerdrWorkspacesUpdate(merged, for: runtime, context: context)
             return merged
         } catch {
             guard isCurrentHerdrOperation(context) else { return [] }
@@ -6369,12 +6430,15 @@ final class AppContainer: ObservableObject {
                 runtime.herdr.refreshGeneration == refreshGeneration
             else { return }
             let panesByWorkspace = Dictionary(grouping: panes) { $0.workspaceID }
-            runtime.herdr.workspaces = workspaces.map { workspace in
+            let mergedWorkspaces = workspaces.map { workspace in
                 var projection = workspace
                 projection.panes = panesByWorkspace[workspace.id] ?? []
                 return projection
             }
+            runtime.herdr.workspaces = mergedWorkspaces
             runtime.herdr.error = nil
+            if selectedSessionID == sessionID { projectHerdrState(from: runtime) }
+            await processHerdrWorkspacesUpdate(mergedWorkspaces, for: runtime, context: context)
         } catch let parseError as HerdrParseError {
             guard !isHerdrCancellation(parseError),
                 isCurrentHerdrOperation(context, requireSelected: false),
@@ -6825,6 +6889,10 @@ final class AppContainer: ObservableObject {
                 !err.isEmpty ? err : "Wait failed with code \(result.exitCode)")
         }
         let state = try HerdrOutputParser.parseAgentState(from: result.stdout)
+        if let paneID {
+            await processHerdrPaneStateUpdate(
+                paneID: paneID, state: state, for: runtime, context: context)
+        }
         await refreshHerdrState(for: runtime, expectedContext: context)
         guard isCurrentHerdrOperation(context) else {
             throw HerdrParseError.emptyOutput
@@ -6935,6 +7003,183 @@ final class AppContainer: ObservableObject {
             }
             setHerdrError(error.localizedDescription, for: runtime)
             return (false, error.localizedDescription)
+        }
+    }
+
+    // MARK: - Herdr Notifications & Routing
+
+    func unreadHerdrNotifications(for sessionID: UUID) -> [HerdrNotificationEvent] {
+        unreadHerdrNotifications.filter { $0.key.sessionID == sessionID }
+    }
+
+    func consumePendingHerdrNavigationTarget() {
+        pendingHerdrNavigationTarget = nil
+    }
+
+    func clearFocusedHerdrPane() {
+        focusedHerdrPaneKey = nil
+    }
+
+    func acknowledgeHerdrNotification(id: String) {
+        unreadHerdrNotifications.removeAll { $0.id == id }
+    }
+
+    func acknowledgeHerdrNotifications(for key: HerdrNotificationKey) {
+        unreadHerdrNotifications.removeAll { $0.key == key }
+    }
+
+    func clearUnreadHerdrNotifications(forSessionID sessionID: UUID? = nil) {
+        if let sessionID {
+            unreadHerdrNotifications.removeAll { $0.key.sessionID == sessionID }
+        } else {
+            unreadHerdrNotifications.removeAll()
+        }
+    }
+
+    @discardableResult
+    func handleHerdrNotificationTap(userInfo: [AnyHashable: Any]) async -> Bool {
+        guard let key = HerdrNotificationKey(userInfo: userInfo) else { return false }
+        return await handleHerdrNotificationTap(key)
+    }
+
+    @discardableResult
+    func handleHerdrNotificationTap(_ key: HerdrNotificationKey) async -> Bool {
+        guard let runtime = sessionRuntimes[key.sessionID],
+            runtime.session.state == .connected,
+            !isExplicitDisconnect(for: key.sessionID)
+        else {
+            return false
+        }
+
+        if selectedSessionID != key.sessionID {
+            await selectSessionAndBindAuxiliary(id: key.sessionID)
+        }
+
+        guard let currentRuntime = sessionRuntimes[key.sessionID],
+            currentRuntime === runtime,
+            currentRuntime.session.state == .connected,
+            !isExplicitDisconnect(for: key.sessionID)
+        else {
+            return false
+        }
+
+        if currentRuntime.herdr.sessionName != key.herdrSessionName {
+            if let targetSessionName = key.herdrSessionName,
+                !currentRuntime.herdr.sessions.contains(where: { $0.name == targetSessionName })
+            {
+                _ = await listHerdrSessions()
+            }
+            guard await selectHerdrSession(name: key.herdrSessionName) else {
+                return false
+            }
+        } else if currentRuntime.herdr.workspaces.isEmpty {
+            await refreshHerdrState(for: currentRuntime)
+        }
+
+        if currentRuntime.herdr.workspaces.contains(where: { $0.id == key.workspaceID }) {
+            _ = await selectHerdrWorkspace(id: key.workspaceID)
+        }
+
+        acknowledgeHerdrNotifications(for: key)
+        focusedHerdrPaneKey = key
+        pendingHerdrNavigationTarget = key
+        return true
+    }
+
+    private func processHerdrWorkspacesUpdate(
+        _ workspaces: [HerdrWorkspace],
+        for runtime: SessionRuntime,
+        context: HerdrOperationContext
+    ) async {
+        guard isCurrentHerdrOperation(context, requireSelected: false) else { return }
+
+        // Clear unread indicators for panes that have returned to idle or working.
+        for workspace in workspaces {
+            for pane in workspace.panes where HerdrNotificationKind(agentState: pane.agentState) == nil {
+                let key = HerdrNotificationKey(
+                    sessionID: runtime.session.id,
+                    herdrSessionName: context.herdrSessionName,
+                    workspaceID: workspace.id,
+                    paneID: pane.id
+                )
+                unreadHerdrNotifications.removeAll { $0.key == key }
+            }
+        }
+
+        let events = herdrNotificationDetector.ingest(
+            sessionID: runtime.session.id,
+            hostName: runtime.host.name,
+            herdrSessionName: context.herdrSessionName,
+            workspaces: workspaces,
+            redactor: runtime.redactor
+        )
+        await handleEmittedHerdrNotifications(events)
+    }
+
+    private func processHerdrPaneStateUpdate(
+        paneID: String,
+        state: HerdrAgentState,
+        for runtime: SessionRuntime,
+        context: HerdrOperationContext
+    ) async {
+        guard isCurrentHerdrOperation(context, requireSelected: false) else { return }
+        guard let workspace = runtime.herdr.workspaces.first(where: { ws in
+            ws.panes.contains(where: { $0.id == paneID })
+        }),
+            let existingPane = workspace.panes.first(where: { $0.id == paneID })
+        else { return }
+
+        let updatedPane = HerdrPane(
+            id: existingPane.id,
+            label: existingPane.label,
+            agentState: state,
+            currentCommand: existingPane.currentCommand,
+            lastActivity: Date(),
+            workspaceID: existingPane.workspaceID ?? workspace.id,
+            tabID: existingPane.tabID,
+            terminalID: existingPane.terminalID,
+            revision: existingPane.revision
+        )
+        if let event = herdrNotificationDetector.ingestPane(
+            sessionID: runtime.session.id,
+            hostName: runtime.host.name,
+            herdrSessionName: context.herdrSessionName,
+            workspaceID: workspace.id,
+            workspaceLabel: workspace.label,
+            pane: updatedPane,
+            redactor: runtime.redactor
+        ) {
+            await handleEmittedHerdrNotifications([event])
+        }
+    }
+
+    private func handleEmittedHerdrNotifications(_ events: [HerdrNotificationEvent]) async {
+        guard !events.isEmpty else { return }
+        for event in events {
+            unreadHerdrNotifications.removeAll { $0.key == event.key }
+            unreadHerdrNotifications.insert(event, at: 0)
+        }
+        if unreadHerdrNotifications.count > 50 {
+            unreadHerdrNotifications = Array(unreadHerdrNotifications.prefix(50))
+        }
+        guard herdrNotificationsEnabled else { return }
+        for event in events {
+            await herdrNotificationDeliverer.deliver(event)
+        }
+        herdrNotificationAuthorizationStatus = await herdrNotificationDeliverer.authorizationStatus()
+    }
+
+    private func clearHerdrNotificationState(for sessionID: UUID) {
+        herdrNotificationDetector.reset(sessionID: sessionID)
+        unreadHerdrNotifications.removeAll { $0.key.sessionID == sessionID }
+        if pendingHerdrNavigationTarget?.sessionID == sessionID {
+            pendingHerdrNavigationTarget = nil
+        }
+        if focusedHerdrPaneKey?.sessionID == sessionID {
+            focusedHerdrPaneKey = nil
+        }
+        Task { [deliverer = herdrNotificationDeliverer] in
+            await deliverer.removeDeliveredNotifications(forSessionID: sessionID)
         }
     }
 
