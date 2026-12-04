@@ -211,7 +211,7 @@ final class AppContainer: ObservableObject {
     var reconnectCoordinatorSessionIDs: Set<UUID> { Set(reconnectCoordinators.keys) }
     private var recoverySessionIDs: Set<UUID> = []
     private var recoveryCoordinatorGenerations: [UUID: Int] = [:]
-    private let liveActivityManager: SSHSessionLiveActivityManager
+    let liveActivityManager: SSHSessionLiveActivityManager
     private let didProvideCustomCatalog: Bool
     private var persistenceWriteBlocked = false
     @Published public var persistenceReadinessMessage: String? = nil
@@ -1621,7 +1621,10 @@ final class AppContainer: ObservableObject {
         Task { [weak self] in
             let state = await self?.loadSharedStateIfNeeded()
             await self?.reconcileCatalogIdentities()
-            if state == .valid || state == .notFound {
+            if let didProvideCustomCatalog = self?.didProvideCustomCatalog,
+                !didProvideCustomCatalog,
+                state == .valid || state == .notFound
+            {
                 try? await self?.syncSharedCatalogAndTrust()
             }
             #if canImport(FileProvider)
@@ -1677,9 +1680,19 @@ final class AppContainer: ObservableObject {
         reconnectCoordinator: ReconnectCoordinator? = nil,
         sftpRepository: (any SFTPRepository)? = nil,
         portForwardingManager: (any PortForwardingManaging)? = nil,
-        fileProviderHelper: FileProviderManagerHelper = .shared,
+        fileProviderHelper: FileProviderManagerHelper? = nil,
         bonjourDiscovery: BonjourSSHDiscovery? = nil
     ) -> AppContainer {
+        let resolvedFileProviderHelper =
+            fileProviderHelper
+            ?? FileProviderManagerHelper(
+                localContainerURL: FileManager.default.temporaryDirectory.appendingPathComponent(
+                    "ShhDemoPersistence_\(UUID().uuidString)",
+                    isDirectory: true
+                ),
+                containerURLResolver: { _ in nil },
+                allowSimulatorFallback: false
+            )
         let demoRecorder = voiceRecorder ?? DemoAudioRecorder()
         let demoTranscriber = transcriber ?? DemoTranscriber()
         let demoModelsDir = FileManager.default.temporaryDirectory.appendingPathComponent(
@@ -1717,7 +1730,7 @@ final class AppContainer: ObservableObject {
                 ),
             sftpRepository: sftpRepository ?? DemoSFTPRepository(seedDemoData: true),
             portForwardingManager: portForwardingManager ?? DemoPortForwardingManager(),
-            fileProviderHelper: fileProviderHelper,
+            fileProviderHelper: resolvedFileProviderHelper,
             bonjourDiscovery: bonjourDiscovery
         )
     }

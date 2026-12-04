@@ -125,6 +125,55 @@ final class FileProviderAppTests: XCTestCase {
         XCTAssertTrue(hosts.isEmpty, "Only AppContainer.demo may seed Demo Workbox")
     }
 
+    func testDemoContainerIsolatesPersistenceFromSharedHelper() async throws {
+        let demo = AppContainer.demo()
+        defer { try? FileManager.default.removeItem(at: demo.fileProviderHelper.localContainerURL) }
+
+        XCTAssertNil(demo.fileProviderHelper.containerURL)
+        XCTAssertNil(demo.fileProviderHelper.appGroupContainerURL)
+        XCTAssertFalse(demo.fileProviderHelper.isUsingSimulatorFallback)
+        XCTAssertNotEqual(
+            demo.fileProviderHelper.localContainerURL,
+            FileProviderManagerHelper.shared.localContainerURL
+        )
+
+        let extraHost = try Host(name: "Extra Demo Host", hostname: "extra.invalid", username: "dev")
+        try await demo.saveHost(extraHost)
+
+        let sharedCatalogURL = FileProviderManagerHelper.shared.localContainerURL
+            .appendingPathComponent("catalogs/snapshot.json")
+        if FileManager.default.fileExists(atPath: sharedCatalogURL.path),
+            let data = try? Data(contentsOf: sharedCatalogURL)
+        {
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            let snapshot = try? decoder.decode(CatalogSnapshot.self, from: data)
+            XCTAssertFalse(
+                snapshot?.hosts.contains(where: { $0.id == extraHost.id }) ?? false,
+                "AppContainer.demo() must never write hosts to shared persistence"
+            )
+        }
+    }
+
+    func testCustomCatalogContainerDoesNotOverwritePersistedSnapshotOnInit() async throws {
+        let (helper, root) = try isolatedPersistenceHelper()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let persistedHost = try Host(name: "Saved Host", hostname: "saved.invalid", username: "ops")
+        try helper.syncLocalState(snapshot: CatalogSnapshot(hosts: [persistedHost]))
+
+        _ = AppContainer(
+            catalog: InMemoryCatalog(seedDemoData: true),
+            transport: DemoSSHTransport(),
+            fileProviderHelper: helper
+        )
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        let result = helper.loadCatalogSnapshot()
+        XCTAssertEqual(result.state, .valid)
+        XCTAssertEqual(result.snapshot?.hosts.map(\.id), [persistedHost.id])
+    }
+
     func testCandidateSnapshotRoundTripsWithoutCredentialMaterial() async throws {
         let identity = try IdentityDescriptor(name: "Recovered identity", kind: .privateKey, keychainReference: "opaque-reference")
         let host = try Host(name: "Hetzner", hostname: "recovered.invalid", username: "user", identityID: identity.id)
