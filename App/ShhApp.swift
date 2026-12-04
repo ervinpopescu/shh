@@ -3169,27 +3169,33 @@ struct MultiplexerPicker: View {
     @State private var newSessionName = ""
     @State private var autoAttach = false
     @State private var hasLoadedPreferences = false
+    @State private var herdrToolbarRefreshTask: Task<Void, Never>?
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section {
-                    Picker("Multiplexer", selection: $selected) {
-                        ForEach(RemoteMultiplexer.allCases, id: \.self) { multiplexer in
-                            Text(multiplexer.rawValue.capitalized).tag(multiplexer)
-                        }
+            VStack(spacing: 0) {
+                Picker("Multiplexer", selection: $selected) {
+                    ForEach(RemoteMultiplexer.allCases, id: \.self) { multiplexer in
+                        Text(multiplexer.rawValue.capitalized).tag(multiplexer)
                     }
-                    .pickerStyle(.segmented)
-                    .accessibilityLabel("Select multiplexer adapter")
-                    .accessibilityIdentifier("multiplexer-adapter-picker")
                 }
+                .pickerStyle(.segmented)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
+                .background(Color(uiColor: .systemGroupedBackground))
+                .accessibilityLabel("Select multiplexer adapter")
+                .accessibilityIdentifier("multiplexer-adapter-picker")
 
                 if selected == .tmux {
-                    tmuxContent
+                    Form {
+                        tmuxContent
+                    }
                 } else if selected == .herdr {
                     herdrContent
                 } else {
-                    deferredMultiplexerContent
+                    Form {
+                        deferredMultiplexerContent
+                    }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -3206,11 +3212,20 @@ struct MultiplexerPicker: View {
                 {
                     ToolbarItem(placement: .confirmationAction) {
                         Button(action: {
-                            Task {
+                            herdrToolbarRefreshTask?.cancel()
+                            herdrToolbarRefreshTask = Task {
                                 if selected == .tmux {
                                     await container.refreshTmuxState()
                                 } else if selected == .herdr {
                                     await container.refreshHerdrState()
+                                    guard !Task.isCancelled, selected == .herdr else { return }
+                                    if container.herdrAvailability.isAvailable {
+                                        _ = await container.listHerdrSessions()
+                                        guard !Task.isCancelled, selected == .herdr else { return }
+                                        if !container.isPollingHerdr {
+                                            container.startHerdrPolling(refreshImmediately: false)
+                                        }
+                                    }
                                 }
                             }
                         }) {
@@ -3237,22 +3252,20 @@ struct MultiplexerPicker: View {
             }
             .task {
                 loadHostPreferences()
-                if container.activeSession?.state == .connected {
-                    if selected == .tmux {
-                        await container.refreshTmuxState()
-                    } else if selected == .herdr {
-                        await container.refreshHerdrState()
-                    }
+                if container.activeSession?.state == .connected, selected == .tmux {
+                    await container.refreshTmuxState()
                 }
             }
+            .onDisappear {
+                herdrToolbarRefreshTask?.cancel()
+                herdrToolbarRefreshTask = nil
+            }
             .onChange(of: selected) { _, newSelection in
-                if container.activeSession?.state == .connected {
+                herdrToolbarRefreshTask?.cancel()
+                herdrToolbarRefreshTask = nil
+                if container.activeSession?.state == .connected, newSelection == .tmux {
                     Task {
-                        if newSelection == .tmux {
-                            await container.refreshTmuxState()
-                        } else if newSelection == .herdr {
-                            await container.refreshHerdrState()
-                        }
+                        await container.refreshTmuxState()
                     }
                 }
             }
@@ -3609,96 +3622,102 @@ struct HerdrAgentStateBadge: View {
 
 struct HerdrAgentCardView: View {
     let pane: HerdrPane
+    var isSplitting: Bool = false
     let onReadOutput: () -> Void
     let onSendCommand: () -> Void
     let onSplitPane: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            // Header: Pane Title + ID and State Badge
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .center) {
-                    headerTitles
-                    Spacer()
-                    HerdrAgentStateBadge(state: pane.agentState)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .layoutPriority(1)
+            VStack(alignment: .leading, spacing: 10) {
+                // Header: Pane Title + ID and State Badge
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .center) {
+                        headerTitles
+                        Spacer()
+                        HerdrAgentStateBadge(state: pane.agentState)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .layoutPriority(1)
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        HerdrAgentStateBadge(state: pane.agentState)
+                            .fixedSize(horizontal: true, vertical: false)
+                        headerTitles
+                    }
                 }
-                VStack(alignment: .leading, spacing: 6) {
-                    HerdrAgentStateBadge(state: pane.agentState)
-                        .fixedSize(horizontal: true, vertical: false)
-                    headerTitles
-                }
-            }
 
-            // State-specific reason or summary
-            switch pane.agentState {
-            case .blocked(let reason) where !reason.isEmpty:
-                HStack(alignment: .top, spacing: 6) {
-                    Image(systemName: "hand.raised.fill")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                    Text(reason)
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                        .fixedSize(horizontal: false, vertical: true)
+                // State-specific reason or summary
+                switch pane.agentState {
+                case .blocked(let reason) where !reason.isEmpty:
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "hand.raised.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                        Text(reason)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(6)
+                    .background(Color.orange.opacity(0.1))
+                    .cornerRadius(6)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("Blocked reason: \(reason)")
+                    .accessibilityIdentifier("pane-blocked-reason-\(pane.id)")
+                case .completed(let summary) where !summary.isEmpty:
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: "text.badge.checkmark")
+                            .font(.caption)
+                            .foregroundStyle(.green)
+                        Text(summary)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(6)
+                    .background(Color.green.opacity(0.1))
+                    .cornerRadius(6)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("Completed summary: \(summary)")
+                    .accessibilityIdentifier("pane-completed-summary-\(pane.id)")
+                default:
+                    EmptyView()
                 }
-                .padding(6)
-                .background(Color.orange.opacity(0.1))
-                .cornerRadius(6)
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel("Blocked reason: \(reason)")
-                .accessibilityIdentifier("pane-blocked-reason-\(pane.id)")
-            case .completed(let summary) where !summary.isEmpty:
-                HStack(alignment: .top, spacing: 6) {
-                    Image(systemName: "text.badge.checkmark")
-                        .font(.caption)
-                        .foregroundStyle(.green)
-                    Text(summary)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(6)
-                .background(Color.green.opacity(0.1))
-                .cornerRadius(6)
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel("Completed summary: \(summary)")
-                .accessibilityIdentifier("pane-completed-summary-\(pane.id)")
-            default:
-                EmptyView()
-            }
 
-            // Current Command if present
-            if let cmd = pane.currentCommand, !cmd.isEmpty {
-                HStack(spacing: 6) {
-                    Image(systemName: "terminal")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                    Text(cmd)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.primary)
-                        .lineLimit(2)
-                        .truncationMode(.tail)
+                // Current Command if present
+                if let cmd = pane.currentCommand, !cmd.isEmpty {
+                    HStack(spacing: 6) {
+                        Image(systemName: "terminal")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Text(cmd)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                            .truncationMode(.tail)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("Current command: \(cmd)")
+                    .accessibilityIdentifier("pane-command-\(pane.id)")
                 }
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel("Current command: \(cmd)")
-                .accessibilityIdentifier("pane-command-\(pane.id)")
-            }
 
-            // Last Activity if present
-            if let lastActivity = pane.lastActivity {
-                HStack(spacing: 4) {
-                    Image(systemName: "clock")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                    Text("Active \(formatRelativeDate(lastActivity))")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
+                // Last Activity if present
+                if let lastActivity = pane.lastActivity {
+                    HStack(spacing: 4) {
+                        Image(systemName: "clock")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                        Text("Active \(formatRelativeDate(lastActivity))")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("Active \(formatRelativeDate(lastActivity))")
                 }
-                .accessibilityElement(children: .combine)
-                .accessibilityLabel("Active \(formatRelativeDate(lastActivity))")
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .onTapGesture(perform: onReadOutput)
 
             Divider()
 
@@ -3744,8 +3763,16 @@ struct HerdrAgentCardView: View {
             Label("Output", systemImage: "text.alignleft")
                 .font(.caption.weight(.medium))
                 .lineLimit(1)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .frame(minHeight: 44)
+                .background(
+                    Color(uiColor: .tertiarySystemFill),
+                    in: RoundedRectangle(cornerRadius: 8)
+                )
+                .contentShape(Rectangle())
         }
-        .buttonStyle(.bordered)
+        .buttonStyle(.borderless)
         .accessibilityLabel(
             "Read recent output for pane \(pane.label.isEmpty ? pane.id : pane.label)"
         )
@@ -3756,20 +3783,45 @@ struct HerdrAgentCardView: View {
             Label("Command", systemImage: "terminal")
                 .font(.caption.weight(.medium))
                 .lineLimit(1)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .frame(minHeight: 44)
+                .background(
+                    Color(uiColor: .tertiarySystemFill),
+                    in: RoundedRectangle(cornerRadius: 8)
+                )
+                .contentShape(Rectangle())
         }
-        .buttonStyle(.bordered)
+        .buttonStyle(.borderless)
         .accessibilityLabel("Send command to pane \(pane.label.isEmpty ? pane.id : pane.label)")
         .accessibilityHint("Opens dialog to enter and execute command")
         .accessibilityIdentifier("pane-send-command-\(pane.id)")
 
         Button(action: onSplitPane) {
-            Label("Split", systemImage: "rectangle.split.2x1")
-                .font(.caption.weight(.medium))
-                .lineLimit(1)
+            HStack(spacing: 4) {
+                if isSplitting {
+                    ProgressView()
+                        .controlSize(.mini)
+                } else {
+                    Image(systemName: "rectangle.split.2x1")
+                }
+                Text(isSplitting ? "Splitting" : "Split")
+            }
+            .font(.caption.weight(.medium))
+            .lineLimit(1)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .frame(minHeight: 44)
+            .background(
+                Color(uiColor: .tertiarySystemFill),
+                in: RoundedRectangle(cornerRadius: 8)
+            )
+            .contentShape(Rectangle())
         }
-        .buttonStyle(.bordered)
+        .buttonStyle(.borderless)
+        .disabled(isSplitting)
         .accessibilityLabel("Split pane \(pane.label.isEmpty ? pane.id : pane.label)")
-        .accessibilityHint("Splits this pane vertically")
+        .accessibilityHint("Splits this pane to the right")
         .accessibilityIdentifier("pane-split-\(pane.id)")
     }
 
@@ -4085,10 +4137,16 @@ struct HerdrCreateWorkspaceSheet: View {
         self.context = context
     }
 
+    private enum Field {
+        case label
+        case cwd
+    }
+
     @State private var label: String = ""
     @State private var cwd: String = "."
     @State private var isCreating: Bool = false
     @State private var errorMessage: String? = nil
+    @FocusState private var focusedField: Field?
 
     var body: some View {
         NavigationStack {
@@ -4097,11 +4155,10 @@ struct HerdrCreateWorkspaceSheet: View {
                     TextField("Workspace Label (e.g. backend, web)", text: $label)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
+                        .focused($focusedField, equals: .label)
+                        .submitLabel(.next)
                         .onSubmit {
-                            let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if !trimmed.isEmpty && !isCreating {
-                                Task { await createWorkspace() }
-                            }
+                            focusedField = .cwd
                         }
                         .accessibilityLabel("Workspace label")
                         .accessibilityIdentifier("herdr-new-workspace-label")
@@ -4110,6 +4167,8 @@ struct HerdrCreateWorkspaceSheet: View {
                         .font(.system(.body, design: .monospaced))
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
+                        .focused($focusedField, equals: .cwd)
+                        .submitLabel(.done)
                         .onSubmit {
                             let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
                             if !trimmed.isEmpty && !isCreating {
@@ -4195,16 +4254,10 @@ struct HerdrAgentCardsView: View {
     @State private var selectedCommandPane: HerdrPaneTarget?
     @State private var showCreateWorkspace: Bool = false
     @State private var createWorkspaceContext: HerdrOperationContext?
+    @State private var initialLoadTask: Task<Void, Never>?
 
     var body: some View {
-        if isStandalone {
-            NavigationStack {
-                Form {
-                    cardsContent
-                }
-                .navigationTitle("Herdr Agents")
-                .navigationBarTitleDisplayMode(.inline)
-            }
+        containerView
             .sheet(item: $selectedOutputPane) { target in
                 HerdrOutputSheet(target: target)
                     .environmentObject(container)
@@ -4219,15 +4272,23 @@ struct HerdrAgentCardsView: View {
             }
             .onAppear {
                 if container.activeSession?.state == .connected {
-                    Task {
-                        _ = await container.listHerdrSessions()
+                    initialLoadTask?.cancel()
+                    initialLoadTask = Task {
                         await container.refreshHerdrState()
+                        guard !Task.isCancelled else { return }
+                        if container.herdrAvailability.isAvailable {
+                            _ = await container.listHerdrSessions()
+                            guard !Task.isCancelled else { return }
+                            container.startHerdrPolling(refreshImmediately: false)
+                        }
                     }
-                    container.startHerdrPolling()
                 }
             }
             .onDisappear {
+                initialLoadTask?.cancel()
+                initialLoadTask = nil
                 container.stopHerdrPolling()
+                container.clearHerdrActionError()
             }
             .onChange(of: container.activeHerdrContextKey) { _, _ in
                 selectedOutputPane = nil
@@ -4235,39 +4296,40 @@ struct HerdrAgentCardsView: View {
                 showCreateWorkspace = false
                 createWorkspaceContext = nil
             }
+    }
+
+    @ViewBuilder
+    private var containerView: some View {
+        if isStandalone {
+            NavigationStack {
+                Form {
+                    cardsContent
+                }
+                .navigationTitle("Herdr Agents")
+                .navigationBarTitleDisplayMode(.inline)
+            }
         } else {
-            cardsContent
-                .sheet(item: $selectedOutputPane) { target in
-                    HerdrOutputSheet(target: target)
-                        .environmentObject(container)
-                }
-                .sheet(item: $selectedCommandPane) { target in
-                    HerdrSendCommandSheet(target: target)
-                        .environmentObject(container)
-                }
-                .sheet(isPresented: $showCreateWorkspace) {
-                    HerdrCreateWorkspaceSheet(context: createWorkspaceContext)
-                        .environmentObject(container)
-                }
-                .onAppear {
-                    if container.activeSession?.state == .connected {
-                        Task {
-                            _ = await container.listHerdrSessions()
-                            await container.refreshHerdrState()
-                        }
-                        container.startHerdrPolling()
-                    }
-                }
-                .onDisappear {
-                    container.stopHerdrPolling()
-                }
-                .onChange(of: container.activeHerdrContextKey) { _, _ in
-                    selectedOutputPane = nil
-                    selectedCommandPane = nil
-                    showCreateWorkspace = false
-                    createWorkspaceContext = nil
-                }
+            Form {
+                cardsContent
+            }
         }
+    }
+
+    @MainActor
+    static func showsSessionSelector(for container: AppContainer) -> Bool {
+        container.activeSession?.state == .connected
+            && (container.herdrAvailability.isAvailable || container.activeHerdrSessionName != nil)
+    }
+
+    @MainActor
+    static func sessionSelectorLabel(for container: AppContainer) -> String {
+        container.activeHerdrSessionName.map { "Session: \($0)" } ?? "Default session"
+    }
+
+    @MainActor
+    @discardableResult
+    static func selectDefaultSession(in container: AppContainer) async -> Bool {
+        await container.selectHerdrSession(name: nil)
     }
 
     @ViewBuilder
@@ -4285,32 +4347,48 @@ struct HerdrAgentCardsView: View {
                         Task { await container.cancelReconnect() }
                     }
                     .font(.caption.bold())
+                    .buttonStyle(.borderless)
                 }
             }
         }
 
         // Named persistent Herdr contexts are distinct from Shh SSH sessions.
-        Section("Herdr Session") {
-            Menu {
-                Button("Default") {
-                    Task { _ = await container.selectHerdrSession(name: nil) }
-                }
-                ForEach(container.herdrSessions.filter { !$0.isDefault }) { session in
-                    Button(session.name) {
-                        Task { _ = await container.selectHerdrSession(name: session.name) }
+        if Self.showsSessionSelector(for: container) {
+            Section("Herdr Session") {
+                Menu {
+                    Button {
+                        Task { _ = await Self.selectDefaultSession(in: container) }
+                    } label: {
+                        if container.activeHerdrSessionName == nil {
+                            Label("Default", systemImage: "checkmark")
+                        } else {
+                            Text("Default")
+                        }
                     }
+                    .accessibilityIdentifier("herdr-session-default-option")
+                    ForEach(container.herdrSessions.filter { !$0.isDefault }) { session in
+                        Button {
+                            Task { _ = await container.selectHerdrSession(name: session.name) }
+                        } label: {
+                            if container.activeHerdrSessionName == session.name {
+                                Label(session.name, systemImage: "checkmark")
+                            } else {
+                                Text(session.name)
+                            }
+                        }
+                    }
+                    Divider()
+                    Button("Refresh Sessions") {
+                        Task { _ = await container.listHerdrSessions() }
+                    }
+                } label: {
+                    Label(
+                        Self.sessionSelectorLabel(for: container),
+                        systemImage: "rectangle.stack"
+                    )
                 }
-                Divider()
-                Button("Refresh Sessions") {
-                    Task { _ = await container.listHerdrSessions() }
-                }
-            } label: {
-                Label(
-                    container.activeHerdrSessionName.map { "Session: \($0)" } ?? "Default session",
-                    systemImage: "rectangle.stack"
-                )
+                .accessibilityIdentifier("herdr-session-selector")
             }
-            .accessibilityIdentifier("herdr-session-selector")
         }
 
         // Live Status & Version
@@ -4342,6 +4420,8 @@ struct HerdrAgentCardsView: View {
                             .foregroundStyle(.orange)
                     }
                 }
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel(herdrStatusAccessibilityLabel)
 
                 Spacer()
 
@@ -4371,19 +4451,21 @@ struct HerdrAgentCardsView: View {
                                 : Color(uiColor: .tertiarySystemFill)
                         )
                         .cornerRadius(6)
+                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.borderless)
                     .accessibilityLabel(
                         container.isPollingHerdr ? "Stop live polling" : "Start live polling"
                     )
                     .accessibilityIdentifier("herdr-polling-toggle-button")
                 }
             }
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel(herdrStatusAccessibilityLabel)
+            .accessibilityElement(children: .contain)
             .accessibilityIdentifier("herdr-status-row")
 
-            if let error = container.herdrError {
+            if let error = container.herdrError,
+                error != container.herdrAvailability.unavailableReason
+            {
                 Text(error)
                     .font(.caption)
                     .foregroundStyle(.red)
@@ -4405,8 +4487,15 @@ struct HerdrAgentCardsView: View {
                     }) {
                         Label("New Workspace", systemImage: "plus")
                             .font(.caption.bold())
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(
+                                Color(uiColor: .tertiarySystemFill),
+                                in: RoundedRectangle(cornerRadius: 8)
+                            )
+                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.bordered)
+                    .buttonStyle(.borderless)
                     .accessibilityLabel("Create new workspace")
                     .accessibilityIdentifier("herdr-new-workspace-button")
                 }
@@ -4418,11 +4507,19 @@ struct HerdrAgentCardsView: View {
                         Text("No Herdr workspaces found.")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
-                        Button("Create Workspace") {
+                        Button {
                             createWorkspaceContext = container.selectedHerdrOperationContext
                             showCreateWorkspace = true
+                        } label: {
+                            Text("Create Workspace")
+                                .font(.subheadline.weight(.semibold))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                                .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 8))
+                                .foregroundStyle(.white)
+                                .contentShape(Rectangle())
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.borderless)
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 12)
@@ -4433,6 +4530,7 @@ struct HerdrAgentCardsView: View {
                     Section {
                         VStack(alignment: .leading, spacing: 12) {
                             // Workspace Header
+                            let isWorkspaceSelected = container.activeHerdrWorkspaceID == workspace.id
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(workspace.label.isEmpty ? workspace.id : workspace.label)
@@ -4443,17 +4541,47 @@ struct HerdrAgentCardsView: View {
                                             .foregroundStyle(.secondary)
                                     }
                                 }
+                                .accessibilityElement(children: .combine)
+                                .accessibilityLabel(
+                                    "Workspace \(workspace.label.isEmpty ? workspace.id : workspace.label), \(workspace.panes.count) agents, directory: \(workspace.cwd)"
+                                )
                                 Spacer()
-                                Button(
-                                    container.activeHerdrWorkspaceID == workspace.id
-                                        ? "Selected" : "Select"
-                                ) {
+                                Button {
                                     Task {
                                         _ = await container.selectHerdrWorkspace(id: workspace.id)
                                     }
+                                } label: {
+                                    if isWorkspaceSelected {
+                                        Label("Selected", systemImage: "checkmark.circle.fill")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.green)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .background(
+                                                Color.green.opacity(0.12),
+                                                in: RoundedRectangle(cornerRadius: 8)
+                                            )
+                                            .contentShape(Rectangle())
+                                    } else {
+                                        Text("Select")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(Color.accentColor)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .background(
+                                                Color.accentColor.opacity(0.12),
+                                                in: RoundedRectangle(cornerRadius: 8)
+                                            )
+                                            .contentShape(Rectangle())
+                                    }
                                 }
-                                .buttonStyle(.bordered)
-                                .disabled(container.activeHerdrWorkspaceID == workspace.id)
+                                .buttonStyle(.borderless)
+                                .disabled(isWorkspaceSelected)
+                                .accessibilityLabel(
+                                    isWorkspaceSelected
+                                        ? "Workspace \(workspace.label.isEmpty ? workspace.id : workspace.label) is selected"
+                                        : "Select workspace \(workspace.label.isEmpty ? workspace.id : workspace.label)"
+                                )
                                 .accessibilityIdentifier("select-herdr-workspace-\(workspace.id)")
                                 Text(
                                     "\(workspace.panes.count) \(workspace.panes.count == 1 ? "agent" : "agents")"
@@ -4464,10 +4592,7 @@ struct HerdrAgentCardsView: View {
                                 .background(Color(uiColor: .tertiarySystemFill))
                                 .cornerRadius(4)
                             }
-                            .accessibilityElement(children: .combine)
-                            .accessibilityLabel(
-                                "Workspace \(workspace.label.isEmpty ? workspace.id : workspace.label), \(workspace.panes.count) agents, directory: \(workspace.cwd)"
-                            )
+                            .accessibilityElement(children: .contain)
                             .accessibilityIdentifier("workspace-header-\(workspace.id)")
 
                             // Panes Layout
@@ -4482,57 +4607,11 @@ struct HerdrAgentCardsView: View {
                                     ],
                                     spacing: 12
                                 ) {
-                                    ForEach(workspace.panes) { pane in
-                                        HerdrAgentCardView(
-                                            pane: pane,
-                                            onReadOutput: {
-                                                selectedOutputPane = container.herdrPaneTarget(
-                                                    for: pane)
-                                            },
-                                            onSendCommand: {
-                                                selectedCommandPane = container.herdrPaneTarget(
-                                                    for: pane)
-                                            },
-                                            onSplitPane: {
-                                                guard
-                                                    let target = container.herdrPaneTarget(
-                                                        for: pane)
-                                                else { return }
-                                                Task {
-                                                    await container.splitHerdrPane(
-                                                        paneID: target.pane.id,
-                                                        context: target.context)
-                                                }
-                                            }
-                                        )
-                                    }
+                                    ForEach(workspace.panes) { pane in paneCard(pane) }
                                 }
                             } else {
                                 VStack(spacing: 12) {
-                                    ForEach(workspace.panes) { pane in
-                                        HerdrAgentCardView(
-                                            pane: pane,
-                                            onReadOutput: {
-                                                selectedOutputPane = container.herdrPaneTarget(
-                                                    for: pane)
-                                            },
-                                            onSendCommand: {
-                                                selectedCommandPane = container.herdrPaneTarget(
-                                                    for: pane)
-                                            },
-                                            onSplitPane: {
-                                                guard
-                                                    let target = container.herdrPaneTarget(
-                                                        for: pane)
-                                                else { return }
-                                                Task {
-                                                    await container.splitHerdrPane(
-                                                        paneID: target.pane.id,
-                                                        context: target.context)
-                                                }
-                                            }
-                                        )
-                                    }
+                                    ForEach(workspace.panes) { pane in paneCard(pane) }
                                 }
                             }
                         }
@@ -4541,6 +4620,23 @@ struct HerdrAgentCardsView: View {
                 }
             }
         }
+    }
+
+    private func paneCard(_ pane: HerdrPane) -> some View {
+        HerdrAgentCardView(
+            pane: pane,
+            isSplitting: container.splittingHerdrPaneIDs.contains(pane.id),
+            onReadOutput: { selectedOutputPane = container.herdrPaneTarget(for: pane) },
+            onSendCommand: { selectedCommandPane = container.herdrPaneTarget(for: pane) },
+            onSplitPane: {
+                guard let target = container.herdrPaneTarget(for: pane),
+                    !container.splittingHerdrPaneIDs.contains(pane.id)
+                else { return }
+                Task {
+                    await container.splitHerdrPane(paneID: target.pane.id, context: target.context)
+                }
+            }
+        )
     }
 
     private var herdrStatusAccessibilityLabel: String {

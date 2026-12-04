@@ -424,6 +424,13 @@ public enum HerdrAvailability: Equatable, Hashable, Sendable, Codable {
 /// Identifies one Herdr context without conflating it with Shh's SSH runtime.
 /// Herdr resource IDs remain opaque strings and are scoped to this context.
 public struct HerdrTargetContext: Codable, Equatable, Hashable, Sendable {
+    private static let safeSessionNameScalars = CharacterSet(
+        charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
+    )
+    private static let safeIdentifierScalars = CharacterSet(
+        charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-:@+/"
+    )
+
     public let sshSessionID: UUID
     public let herdrSessionName: String?
     public let workspaceID: String?
@@ -441,21 +448,44 @@ public struct HerdrTargetContext: Codable, Equatable, Hashable, Sendable {
         self.paneID = Self.validatedID(paneID)
     }
 
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let sshSessionID = try container.decode(UUID.self, forKey: .sshSessionID)
+        let rawSessionName = try container.decodeIfPresent(String.self, forKey: .herdrSessionName)
+        let rawWorkspaceID = try container.decodeIfPresent(String.self, forKey: .workspaceID)
+        let rawPaneID = try container.decodeIfPresent(String.self, forKey: .paneID)
+        self.init(
+            sshSessionID: sshSessionID,
+            herdrSessionName: rawSessionName,
+            workspaceID: rawWorkspaceID,
+            paneID: rawPaneID
+        )
+    }
+
+    /// Herdr 0.9.5 session names allow only ASCII letters, digits, '.', '_', and '-' (including leading '.' or '-').
+    public static func isSafeSessionName(_ value: String) -> Bool {
+        guard !value.isEmpty, value.count <= 256 else { return false }
+        return value.unicodeScalars.allSatisfy { safeSessionNameScalars.contains($0) }
+    }
+
+    /// Escape-free allowlist for remote-provided Herdr identifiers across POSIX shells and fish.
+    public static func isSafeIdentifier(_ value: String) -> Bool {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 256 else { return false }
+        return trimmed.unicodeScalars.allSatisfy { safeIdentifierScalars.contains($0) }
+    }
+
     private static func validatedName(_ value: String?) -> String? {
         guard let value else { return nil }
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.count <= 256,
-              !trimmed.unicodeScalars.contains(where: { $0.value < 0x20 }) else { return nil }
+        guard isSafeSessionName(trimmed) else { return nil }
         return trimmed
     }
 
     private static func validatedID(_ value: String?) -> String? {
         guard let value else { return nil }
         let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed.count <= 256,
-              !trimmed.unicodeScalars.contains(where: { $0.properties.isWhitespace || $0.value < 0x20 }) else {
-            return nil
-        }
+        guard isSafeIdentifier(trimmed) else { return nil }
         return trimmed
     }
 }
@@ -471,6 +501,43 @@ public struct HerdrSessionDescriptor: Codable, Equatable, Hashable, Sendable, Id
         self.name = name
         self.isDefault = isDefault
         self.isRunning = isRunning
+    }
+}
+
+// MARK: - Herdr Executable Discovery
+
+public enum HerdrExecutableDiscovery {
+    public static let beginSentinel = "__SHH_HERDR_DISCOVERY_BEGIN_4C9E2A__"
+    public static let endSentinel = "__SHH_HERDR_DISCOVERY_END_4C9E2A__"
+    public static let loginPathCommand = #"/bin/sh -lc 'echo "\#(beginSentinel)"; case "$SHELL" in */fish|fish) echo "\#(endSentinel)"; exit 0;; */zsh) lookup="whence -p herdr";; */bash) lookup="type -P herdr";; *) lookup="command -v herdr";; esac; login_output=$("$SHELL" -lc "echo __SHH_HERDR_LOGIN_BEGIN__; $lookup; echo __SHH_HERDR_LOGIN_END__" 2>/dev/null || true); p=$(printf "%s\n" "$login_output" | { state=0; candidate=""; lines=0; count=0; bad=0; while IFS= read -r line; do if [ "$line" = "__SHH_HERDR_LOGIN_BEGIN__" ]; then if [ "$state" -ne 0 ] || [ "$count" -ne 0 ]; then bad=1; fi; state=1; elif [ "$line" = "__SHH_HERDR_LOGIN_END__" ]; then if [ "$state" -ne 1 ]; then bad=1; fi; state=0; count=$((count + 1)); elif [ "$state" -eq 1 ]; then lines=$((lines + 1)); if [ "$lines" -eq 1 ]; then candidate="$line"; else bad=1; fi; fi; done; if [ "$bad" -eq 0 ] && [ "$state" -eq 0 ] && [ "$count" -eq 1 ] && [ "$lines" -eq 1 ] && [ -n "$candidate" ]; then printf "%s\n" "$candidate"; fi; }); case "$p" in /*) [ -f "$p" ] && [ -x "$p" ] || p="" ;; *) p="" ;; esac; if [ -z "$p" ]; then for d in "$HOME/.local/bin" "$HOME/bin" "$HOME/.cargo/bin" "/opt/homebrew/bin" "/usr/local/bin" "/usr/bin"; do if [ -f "$d/herdr" ] && [ -x "$d/herdr" ]; then p="$d/herdr"; break; fi; done; fi; if [ -n "$p" ]; then echo "$p"; fi; echo "\#(endSentinel)"'"#
+
+    public static func parseExecutablePath(result: SSHCommandResult) -> String? {
+        guard result.exitCode == 0 else {
+            return nil
+        }
+        let lines = result.stdout
+            .split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+            .map(String.init)
+        let beginIndices = lines.indices.filter { lines[$0] == beginSentinel }
+        let endIndices = lines.indices.filter { lines[$0] == endSentinel }
+        guard beginIndices.count == 1,
+              endIndices.count == 1,
+              let beginIndex = beginIndices.first,
+              let endIndex = endIndices.first,
+              endIndex == beginIndex + 2 else {
+            return nil
+        }
+        let candidate = lines[beginIndex + 1]
+        return isSafeHerdrExecutablePath(candidate) ? candidate : nil
+    }
+
+    public static func isSafeHerdrExecutablePath(_ path: String) -> Bool {
+        guard TmuxExecutableDiscovery.isSafeAbsolutePath(path),
+              path.unicodeScalars.allSatisfy({
+                  (CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/._-")
+                      .contains($0))
+              }) else { return false }
+        return path.split(separator: "/").last.map(String.init) == "herdr"
     }
 }
 
@@ -494,10 +561,78 @@ public enum HerdrCommand: Hashable, Sendable {
     public static let defaultBinary: String = "herdr"
     public static let probe: String = "herdr --version"
 
-    public func renderedCommand(for context: HerdrTargetContext? = nil) -> String {
+    public static func probe(executable: String = defaultBinary) -> String {
+        HerdrCommand.version.renderedCommand(executable: executable)
+    }
+
+    public func renderedCommand(
+        for context: HerdrTargetContext? = nil,
+        executable: String = defaultBinary
+    ) -> String {
         let command = renderedCommand
-        guard let context, let name = context.herdrSessionName else { return command }
-        return "herdr --session \(ShellQuoting.quote(name))" + command.dropFirst("herdr".count)
+        let binary: String
+        if executable == Self.defaultBinary {
+            binary = Self.defaultBinary
+        } else if HerdrExecutableDiscovery.isSafeHerdrExecutablePath(executable) {
+            binary = ShellQuoting.quote(executable)
+        } else {
+            binary = Self.defaultBinary
+        }
+        let sessionFlag = (self == .version ? nil : context?.herdrSessionName)
+            .flatMap { HerdrTargetContext.isSafeSessionName($0) ? $0 : nil }
+            .map { " --session \(ShellQuoting.quote($0))" } ?? ""
+        guard binary != Self.defaultBinary || !sessionFlag.isEmpty else { return command }
+        return binary + sessionFlag + command.dropFirst(Self.defaultBinary.count)
+    }
+
+    public func validatedCommand(
+        for context: HerdrTargetContext? = nil,
+        executable: String = defaultBinary
+    ) throws -> String {
+        if executable != Self.defaultBinary,
+            !HerdrExecutableDiscovery.isSafeHerdrExecutablePath(executable)
+        {
+            throw MultiplexerControlError.invalidIdentifier(executable)
+        }
+        if self != .version, let sessionName = context?.herdrSessionName,
+            !HerdrTargetContext.isSafeSessionName(sessionName)
+        {
+            throw MultiplexerControlError.invalidIdentifier(sessionName)
+        }
+        switch self {
+        case .paneSplit(let pane, let direction):
+            if !pane.isEmpty, !HerdrTargetContext.isSafeIdentifier(pane) {
+                throw MultiplexerControlError.invalidIdentifier(pane)
+            }
+            guard HerdrTargetContext.isSafeIdentifier(direction) else {
+                throw MultiplexerControlError.invalidIdentifier(direction)
+            }
+        case .paneRun(let pane, _):
+            if !pane.isEmpty, !HerdrTargetContext.isSafeIdentifier(pane) {
+                throw MultiplexerControlError.invalidIdentifier(pane)
+            }
+        case .paneRead(let pane, let source):
+            if !pane.isEmpty, !HerdrTargetContext.isSafeIdentifier(pane) {
+                throw MultiplexerControlError.invalidIdentifier(pane)
+            }
+            guard HerdrTargetContext.isSafeIdentifier(source) else {
+                throw MultiplexerControlError.invalidIdentifier(source)
+            }
+        case .waitAgentStatus(let pane, let status):
+            if let pane, !pane.isEmpty, !HerdrTargetContext.isSafeIdentifier(pane) {
+                throw MultiplexerControlError.invalidIdentifier(pane)
+            }
+            if let status, !status.isEmpty, !HerdrTargetContext.isSafeIdentifier(status) {
+                throw MultiplexerControlError.invalidIdentifier(status)
+            }
+        case .paneList(let workspace, _):
+            if let workspace, !workspace.isEmpty, !HerdrTargetContext.isSafeIdentifier(workspace) {
+                throw MultiplexerControlError.invalidIdentifier(workspace)
+            }
+        default:
+            break
+        }
+        return renderedCommand(for: context, executable: executable)
     }
     public static var waitAgentStatus: HerdrCommand { .waitAgentStatus() }
 

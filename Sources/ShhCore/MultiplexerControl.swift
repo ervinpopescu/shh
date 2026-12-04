@@ -264,8 +264,8 @@ public protocol MultiplexerControl: Sendable {
 }
 
 private func validatedHerdrIdentifier(_ value: String) throws -> String {
-    guard !value.isEmpty, value.count <= 256,
-        !value.unicodeScalars.contains(where: { $0.value < 0x20 || $0.properties.isWhitespace })
+    guard value == value.trimmingCharacters(in: .whitespacesAndNewlines),
+        HerdrTargetContext.isSafeIdentifier(value)
     else {
         throw MultiplexerControlError.invalidIdentifier(value)
     }
@@ -353,10 +353,22 @@ public struct HerdrControl: MultiplexerControl {
     public let executable: String
     public let sessionName: String?
     public init(executable: String = "herdr", sessionName: String? = nil) throws {
+        guard executable == "herdr"
+            || HerdrExecutableDiscovery.isSafeHerdrExecutablePath(executable)
+        else {
+            throw MultiplexerControlError.invalidIdentifier(executable)
+        }
         _ = try executablePrefix(executable, defaultExecutable: "herdr")
         self.executable = executable == "herdr" ? executable : ShellQuoting.quote(executable)
-        self.sessionName = sessionName?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == true
-            ? nil : sessionName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedSession = sessionName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let trimmedSession, !trimmedSession.isEmpty {
+            guard HerdrTargetContext.isSafeSessionName(trimmedSession) else {
+                throw MultiplexerControlError.invalidIdentifier(trimmedSession)
+            }
+            self.sessionName = trimmedSession
+        } else {
+            self.sessionName = nil
+        }
     }
 
     public func command(for action: MultiplexerControlAction) throws -> String {
