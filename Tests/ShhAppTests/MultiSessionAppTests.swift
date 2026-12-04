@@ -2590,6 +2590,30 @@ final class MultiSessionAppTests: XCTestCase {
         )
     }
 
+    func testRejectingSameHostKeyChallengePreservesActiveSession() async throws {
+        let mock = MockSSHConnection()
+        let transport = ControllableTransport()
+        let challenge = HostKeyChallenge(
+            hostname: "alpha.invalid", port: 22, algorithm: "ssh-ed25519", fingerprint: "SHA256:changed"
+        )
+        let count = LockedValue(0)
+        transport.onConnect = { _ in
+            if count.increment() == 1 { return mock }
+            throw TransportError.hostKeyApprovalRequired(challenge)
+        }
+        let container = AppContainer(transport: transport)
+        let host = try Host(name: "Alpha", hostname: "alpha.invalid", username: "dev")
+        await container.connect(to: host)
+        let firstSessionID = try XCTUnwrap(container.selectedSessionID)
+        await container.connect(to: host)
+        XCTAssertNotNil(container.pendingTrustChallenge)
+        XCTAssertEqual(container.selectedSessionID, firstSessionID)
+        container.rejectPendingHostKey()
+        XCTAssertEqual(container.activeSession?.state, .connected)
+        let sent = await container.sendRawInteractive(Data("still live\\n".utf8))
+        XCTAssertTrue(sent)
+    }
+
     func testExplicitDisconnectIsScopedToTargetSession() async throws {
         let mockA = MockSSHConnection()
         let mockB = MockSSHConnection()
@@ -2815,6 +2839,212 @@ final class MultiSessionAppTests: XCTestCase {
         XCTAssertTrue(
             container.redactor.secrets.isEmpty,
             "Closing the final session must clear the legacy redactor projection")
+    }
+
+    func testMultipleSessionsToSameHostAreIndependentAndDisambiguated() async throws {
+        let mock1 = MockSSHConnection()
+        let mock2 = MockSSHConnection()
+        let connectionIndex = LockedValue(0)
+        let transport = ControllableTransport()
+        transport.onConnect = { _ in
+            let current = connectionIndex.increment()
+            return current == 1 ? mock1 : mock2
+        }
+
+        let container = AppContainer(transport: transport)
+        let host = try Host(name: "Workbox", hostname: "workbox.invalid", username: "dev")
+
+        await container.connect(to: host)
+        let session1ID = try XCTUnwrap(container.activeSession?.id)
+        XCTAssertEqual(container.sessionDisplayName(for: session1ID), "Workbox")
+
+        await container.connect(to: host)
+        let session2ID = try XCTUnwrap(container.activeSession?.id)
+        XCTAssertNotEqual(session1ID, session2ID)
+        XCTAssertEqual(container.openSessions.count, 2)
+        XCTAssertEqual(container.openSessions.map(\.hostID), [host.id, host.id])
+        XCTAssertEqual(container.sessionDisplayName(for: session1ID), "Workbox #1")
+        XCTAssertEqual(container.sessionDisplayName(for: session2ID), "Workbox #2")
+
+        mock1.emit(.bytes(Data("session one output\r\n".utf8)))
+        mock2.emit(.bytes(Data("session two output\r\n".utf8)))
+        try await eventually {
+            container.terminalText.contains("session two output")
+        }
+        XCTAssertFalse(container.terminalText.contains("session one output"))
+
+        await container.selectSessionAndBindAuxiliary(id: session1ID)
+        XCTAssertEqual(container.selectedSessionID, session1ID)
+        XCTAssertTrue(container.terminalText.contains("session one output"))
+        XCTAssertFalse(container.terminalText.contains("session two output"))
+
+        await container.closeSession(id: session1ID)
+        XCTAssertEqual(container.openSessions.count, 1)
+        XCTAssertEqual(container.selectedSessionID, session2ID)
+        XCTAssertEqual(container.sessionDisplayName(for: session2ID), "Workbox")
+    }
+
+    func testNewConnectionToSameHostPreservesDisconnectedSessionAndScopedFailures() async throws {
+        let mock1 = MockSSHConnection()
+        let mock2 = MockSSHConnection()
+        let attempt = LockedValue(0)
+        let transport = ControllableTransport()
+        transport.onConnect = { _ in
+            switch attempt.increment() {
+            case 1: return mock1
+            case 2: throw TransportError.connectionRefused
+            default: return mock2
+            }
+        }
+
+        let container = AppContainer(transport: transport)
+        let host = try Host(name: "Workbox", hostname: "workbox.invalid", username: "dev")
+
+        await container.connect(to: host)
+        let session1ID = try XCTUnwrap(container.selectedSessionID)
+        await container.disconnect()
+        XCTAssertEqual(container.runtime(for: session1ID)?.session.state, .disconnected)
+        XCTAssertEqual(container.openSessions.count, 1)
+
+        // A failing new attempt on the same host keeps session 1 intact and records failure for session 2.
+        await container.connect(to: host)
+        XCTAssertEqual(container.openSessions.count, 1)
+        XCTAssertEqual(container.selectedSessionID, session1ID)
+        let failedAttempt = try XCTUnwrap(container.connectionFailure(for: host.id))
+        let failedSessionID = try XCTUnwrap(failedAttempt.sessionID)
+        XCTAssertNotEqual(failedSessionID, session1ID)
+        XCTAssertNil(container.connectionFailure(for: host.id, sessionID: session1ID))
+
+        // Opening a succeeding new session on the same host must NOT close the existing disconnected session.
+        await container.connect(to: host)
+        let session2ID = try XCTUnwrap(container.selectedSessionID)
+        XCTAssertNotEqual(session1ID, session2ID)
+        XCTAssertEqual(container.openSessions.count, 2)
+        XCTAssertEqual(container.runtime(for: session1ID)?.session.state, .disconnected)
+        XCTAssertEqual(container.runtime(for: session2ID)?.session.state, .connected)
+        XCTAssertNil(container.connectionFailure(for: host.id))
+    }
+
+    func testForwardingRuleRemovalUpdatesInactiveSessionRuntime() async throws {
+        let rule = try PortForwardingRule(
+            name: "Web", type: .local, localHost: "127.0.0.1", localPort: 18080,
+            remoteHost: "localhost", remotePort: 8080, enabled: true
+        )
+        let host = try Host(
+            name: "Forwarding host", hostname: "forwarding.invalid", username: "dev",
+            forwardingRules: [rule]
+        )
+        let otherHost = try Host(name: "Other", hostname: "other.invalid", username: "dev")
+        let transport = ControllableTransport()
+        transport.onConnect = { _ in MockSSHConnection() }
+        let container = AppContainer(transport: transport)
+        await container.connect(to: host)
+        let ownerID = try XCTUnwrap(container.selectedSessionID)
+        await container.connect(to: otherHost)
+        try await container.removeForwardingRule(ruleID: rule.id, for: host)
+        container.selectSession(id: ownerID)
+        XCTAssertTrue(container.runtime(for: ownerID)?.host.forwardingRules.isEmpty == true)
+    }
+
+    func testDemoSessionsIsolatePortForwardingManagersPerSession() async throws {
+        let container = AppContainer.demo()
+        let rule = try PortForwardingRule(
+            name: "Web",
+            type: .local,
+            localHost: "127.0.0.1",
+            localPort: 18080,
+            remoteHost: "localhost",
+            remotePort: 8080,
+            enabled: true
+        )
+        let host = try Host(
+            name: "Demo Tunnel Host",
+            hostname: "demo-tunnel.invalid",
+            username: "dev",
+            forwardingRules: [rule]
+        )
+
+        await container.trustStore.save(
+            HostKeyChallenge(
+                hostname: host.hostname,
+                port: host.port,
+                algorithm: "ssh-ed25519",
+                fingerprint: "SHA256:demo-fingerprint"
+            ))
+
+        await container.connect(to: host)
+        let session1ID = try XCTUnwrap(container.selectedSessionID)
+        try await eventually {
+            container.forwardingSessions.first?.status == .active
+        }
+
+        await container.connect(to: host)
+        let session2ID = try XCTUnwrap(container.selectedSessionID)
+        XCTAssertNotEqual(session1ID, session2ID)
+        try await eventually {
+            container.forwardingSessions.first?.status == .active
+        }
+
+        await container.stopAllForwarding()
+        try await eventually {
+            container.activeForwardersCount == 0
+        }
+
+        await container.selectSessionAndBindAuxiliary(id: session1ID)
+        try await eventually {
+            container.activeForwardersCount == 1
+        }
+    }
+
+    func testTelemetryIsIsolatedPerSessionForSameHost() async throws {
+        let mock1 = MockSSHConnection()
+        mock1.onExecuteCommand = { _ in
+            SSHCommandResult(
+                exitCode: 0,
+                stdout:
+                    "0.10 0.10 0.10 1/100 1\nMemTotal: 4194304 kB\n"
+                    + "MemAvailable: 2097152 kB\nup 1 day",
+                stderr: ""
+            )
+        }
+        let mock2 = MockSSHConnection()
+        mock2.onExecuteCommand = { _ in
+            SSHCommandResult(
+                exitCode: 0,
+                stdout:
+                    "2.50 1.80 1.20 4/100 2\nMemTotal: 4194304 kB\n"
+                    + "MemAvailable: 1048576 kB\nup 2 days",
+                stderr: ""
+            )
+        }
+        let index = LockedValue(0)
+        let transport = ControllableTransport()
+        transport.onConnect = { _ in
+            index.increment() == 1 ? mock1 : mock2
+        }
+
+        let container = AppContainer(transport: transport)
+        let host = try Host(name: "Workbox", hostname: "workbox.invalid", username: "dev")
+
+        await container.connect(to: host)
+        let session1ID = try XCTUnwrap(container.selectedSessionID)
+        await container.fetchTelemetry(for: host)
+        let telemetry1 = try XCTUnwrap(container.telemetry(for: host, sessionID: session1ID))
+        XCTAssertEqual(telemetry1.loadAverage?.0 ?? 0, 0.10, accuracy: 0.01)
+
+        await container.connect(to: host)
+        let session2ID = try XCTUnwrap(container.selectedSessionID)
+        await container.fetchTelemetry(for: host)
+        let telemetry2 = try XCTUnwrap(container.telemetry(for: host, sessionID: session2ID))
+        XCTAssertEqual(telemetry2.loadAverage?.0 ?? 0, 2.50, accuracy: 0.01)
+
+        let unrelatedHost = try Host(name: "Other", hostname: "other.invalid", username: "dev")
+        XCTAssertNil(container.telemetry(for: unrelatedHost, sessionID: session2ID))
+
+        // Session 1's telemetry remains intact and is selected when switching back.
+        container.selectSession(id: session1ID)
+        XCTAssertEqual(
+            container.telemetry(for: host)?.loadAverage?.0 ?? 0, 0.10, accuracy: 0.01)
     }
 
     private func eventually(

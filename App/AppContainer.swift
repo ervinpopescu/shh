@@ -196,6 +196,7 @@ final class AppContainer: ObservableObject {
         selectedSessionRuntime?.terminalController ?? fallbackTerminalController
     }
     @Published public var secondaryPaneMode: SecondaryPaneMode = .none
+    private var secondaryPaneSessionID: UUID?
     let restorationStore: any SessionRestorationStore
     #if canImport(UIKit)
     let backgroundTaskManager: any BackgroundTaskManaging
@@ -470,6 +471,7 @@ final class AppContainer: ObservableObject {
 
     // Directory Cache
     private struct DirectoryCacheKey: Hashable {
+        let sessionID: UUID?
         let hostID: UUID?
         let path: RemotePath
     }
@@ -649,6 +651,21 @@ final class AppContainer: ObservableObject {
 
     public func host(for sessionID: UUID) -> Host? {
         sessionRuntimes[sessionID]?.host
+    }
+
+    public func sessionDisplayName(for sessionID: UUID) -> String {
+        guard
+            let session = sessionRuntimes[sessionID]?.session
+                ?? openSessions.first(where: { $0.id == sessionID })
+        else { return "Terminal" }
+        let baseName = host(for: sessionID)?.name ?? "Terminal"
+        let sameHostSessions = openSessions.filter { $0.hostID == session.hostID }
+        guard sameHostSessions.count > 1,
+            let index = sameHostSessions.firstIndex(where: { $0.id == sessionID })
+        else {
+            return baseName
+        }
+        return "\(baseName) #\(index + 1)"
     }
 
     public func runtime(for sessionID: UUID) -> SessionRuntime? {
@@ -923,9 +940,14 @@ final class AppContainer: ObservableObject {
         lastConnectionFailure = failure
     }
 
-    private func clearConnectionFailures(forHostID hostID: UUID) {
-        let removedIDs = connectionFailureOrder.filter {
-            connectionFailures[$0]?.hostID == hostID
+    private func clearUnadmittedConnectionFailures(forHostID hostID: UUID) {
+        let removedIDs = connectionFailureOrder.filter { id in
+            guard let failure = connectionFailures[id], failure.hostID == hostID else {
+                return false
+            }
+            guard let failedSessionID = failure.sessionID else { return true }
+            return sessionRuntimes[failedSessionID] == nil
+                && pendingConnectingSessions[failedSessionID] == nil
         }
         guard !removedIDs.isEmpty else { return }
         for id in removedIDs {
@@ -1116,7 +1138,6 @@ final class AppContainer: ObservableObject {
             lastSFTPFailure = nil
             sftpSetupGeneration &+= 1
             directoryRequestGenerations.removeAll()
-            directoryCache.removeAll()
         }
         if let previousID = selectedSessionID, previousID != id {
             rememberCurrentRestorationTarget(for: previousID)
@@ -1124,11 +1145,17 @@ final class AppContainer: ObservableObject {
                 tmuxTargetsBySessionID[previousID] = activeTmuxSessionID
             }
         }
-        if case .sftp(let host) = secondaryPaneMode, host.id != runtime.host.id {
-            closeSecondaryPane()
-        }
-        if case .terminal(let host) = secondaryPaneMode, host.id != runtime.host.id {
-            closeSecondaryPane()
+        if secondaryPaneMode != .none {
+            if let ownerID = secondaryPaneSessionID, ownerID != id {
+                closeSecondaryPane()
+            } else {
+                if case .sftp(let host) = secondaryPaneMode, host.id != runtime.host.id {
+                    closeSecondaryPane()
+                }
+                if case .terminal(let host) = secondaryPaneMode, host.id != runtime.host.id {
+                    closeSecondaryPane()
+                }
+            }
         }
         selectedSessionID = id
         if isSelectionChange {
@@ -1228,16 +1255,23 @@ final class AppContainer: ObservableObject {
         restorationTargetsBySessionID.removeValue(forKey: id)
         invalidateRedactionValidity(for: id)
         clearConnectionFailure(forSessionID: id)
+        telemetryPollers.removeValue(forKey: id)?.stopPolling()
+        latestTelemetry.removeValue(forKey: id)
+        directoryCache = directoryCache.filter { $0.key.sessionID != id }
         await runtime.disconnect()
         await releaseAuxiliaryOwner(sessionID: id, host: runtime.host)
         liveActivityManager.end(sessionID: id)
         updateOpenSessions()
 
-        if case .sftp(let host) = secondaryPaneMode, host.id == runtime.host.id {
+        if secondaryPaneSessionID == id {
             closeSecondaryPane()
-        }
-        if case .terminal(let host) = secondaryPaneMode, host.id == runtime.host.id {
-            closeSecondaryPane()
+        } else if secondaryPaneSessionID == nil {
+            if case .sftp(let host) = secondaryPaneMode, host.id == runtime.host.id {
+                closeSecondaryPane()
+            }
+            if case .terminal(let host) = secondaryPaneMode, host.id == runtime.host.id {
+                closeSecondaryPane()
+            }
         }
 
         if selectedSessionID == id {
@@ -1729,7 +1763,7 @@ final class AppContainer: ObservableObject {
                     jitter: ReconnectCoordinator.zeroJitter
                 ),
             sftpRepository: sftpRepository ?? DemoSFTPRepository(seedDemoData: true),
-            portForwardingManager: portForwardingManager ?? DemoPortForwardingManager(),
+            portForwardingManager: portForwardingManager,
             fileProviderHelper: resolvedFileProviderHelper,
             bonjourDiscovery: bonjourDiscovery
         )
@@ -1794,8 +1828,7 @@ final class AppContainer: ObservableObject {
             let selectedSessionID,
             let selectedRuntime = sessionRuntimes[selectedSessionID],
             selectedRuntime.host.id == host.id,
-            selectedRuntime.session.state != .connected,
-            selectedRuntime.session.state != .connecting
+            selectedRuntime.session.state == .failed
         {
             await closeSession(id: selectedSessionID)
         }
@@ -1854,7 +1887,7 @@ final class AppContainer: ObservableObject {
         isSceneInBackground = false
         isForegroundRecoveryInProgress = false
         hasObservedTransportError = false
-        clearConnectionFailures(forHostID: host.id)
+        clearConnectionFailure(forSessionID: session.id)
         await cancelVoiceRecording()
         resetVoiceState()
         fallbackExplicitDisconnect = false
@@ -2069,6 +2102,7 @@ final class AppContainer: ObservableObject {
             // this exact runtime after the activation await.
             _ = synchronizeSelectedSessionProjection(for: runtime)
             pendingConnectingSessions.removeValue(forKey: session.id)
+            clearUnadmittedConnectionFailures(forHostID: host.id)
             var preloadedMetadata: SessionRestorationMetadata?
             var hasLoadedMetadata = false
             if isInitialSession {
@@ -2174,7 +2208,7 @@ final class AppContainer: ObservableObject {
                 if let custom = self.customPortForwardingManager {
                     pfManager = custom
                 } else if self.isDemo {
-                    pfManager = self.portForwardingManager ?? DemoPortForwardingManager()
+                    pfManager = DemoPortForwardingManager()
                 } else if let live = connection as? LiveSSHConnection {
                     pfManager = PortForwardingManager(connection: live)
                 } else {
@@ -2850,7 +2884,7 @@ final class AppContainer: ObservableObject {
             if let custom = self.customPortForwardingManager {
                 pfManager = custom
             } else if self.isDemo {
-                pfManager = self.portForwardingManager ?? DemoPortForwardingManager()
+                pfManager = DemoPortForwardingManager()
             } else if let live = connection as? LiveSSHConnection {
                 pfManager = PortForwardingManager(connection: live)
             } else {
@@ -3867,7 +3901,7 @@ final class AppContainer: ObservableObject {
         }
         pendingTrustChallenge = nil
         if let hostID = pendingTrustHost?.id {
-            clearConnectionFailures(forHostID: hostID)
+            clearUnadmittedConnectionFailures(forHostID: hostID)
         }
         pendingTrustHost = nil
         lastSFTPFailure = nil
@@ -3878,11 +3912,11 @@ final class AppContainer: ObservableObject {
     func rejectPendingHostKey() {
         let rejectedHost = pendingTrustHost
         if let hostID = rejectedHost?.id {
-            clearConnectionFailures(forHostID: hostID)
+            clearUnadmittedConnectionFailures(forHostID: hostID)
         }
         pendingTrustChallenge = nil
         pendingTrustHost = nil
-        if sessionRuntimes.isEmpty || activeHost?.id == rejectedHost?.id {
+        if sessionRuntimes.isEmpty {
             activeSession?.state = .disconnected
             redactor = Redactor()
         }
@@ -3947,7 +3981,7 @@ final class AppContainer: ObservableObject {
             && (sessionRuntimes.isEmpty || activeHost?.id == host.id)
     }
 
-    private func rebindAuxiliaryResourcesIfNeeded() async {
+    func rebindAuxiliaryResourcesIfNeeded() async {
         guard let selectedID = selectedSessionID,
             let runtime = sessionRuntimes[selectedID],
             runtime.session.state == .connected,
@@ -3969,7 +4003,7 @@ final class AppContainer: ObservableObject {
         } else if let custom = customPortForwardingManager {
             manager = custom
         } else if isDemo {
-            manager = portForwardingManager ?? DemoPortForwardingManager()
+            manager = DemoPortForwardingManager()
         } else if let live = ownerConnection as? LiveSSHConnection {
             manager = PortForwardingManager(connection: live)
         } else {
@@ -6628,6 +6662,7 @@ final class AppContainer: ObservableObject {
 
     public func openSecondarySFTP(for host: Host) {
         guard openSessions.count <= 1, canUseSelectedAuxiliaryFeatures else { return }
+        secondaryPaneSessionID = (host.id == activeHost?.id) ? selectedSessionID : nil
         secondaryPaneMode = .sftp(host)
         if sftpHostID != host.id || sftpRepository == nil {
             sftpSetupGeneration &+= 1
@@ -6641,11 +6676,13 @@ final class AppContainer: ObservableObject {
 
     public func openSecondaryTerminal(for host: Host) {
         sftpSetupGeneration &+= 1
+        secondaryPaneSessionID = (host.id == activeHost?.id) ? selectedSessionID : nil
         secondaryPaneMode = .terminal(host)
     }
 
     public func closeSecondaryPane() {
         sftpSetupGeneration &+= 1
+        secondaryPaneSessionID = nil
         secondaryPaneMode = .none
     }
 
@@ -7331,6 +7368,7 @@ final class AppContainer: ObservableObject {
         let capturedHostID = capturedRuntime?.host.id ?? activeHost?.id
         let capturedSFTPHostID = sftpHostID
         let cacheKey = DirectoryCacheKey(
+            sessionID: capturedSessionID,
             hostID: capturedSFTPHostID ?? capturedHostID,
             path: path
         )
@@ -7457,9 +7495,11 @@ final class AppContainer: ObservableObject {
         if let path {
             let cacheHostID = sftpHostID ?? activeHost?.id
             directoryCache.removeValue(
-                forKey: DirectoryCacheKey(hostID: cacheHostID, path: path))
+                forKey: DirectoryCacheKey(
+                    sessionID: selectedSessionID, hostID: cacheHostID, path: path))
             directoryCache.removeValue(
-                forKey: DirectoryCacheKey(hostID: cacheHostID, path: path.parent))
+                forKey: DirectoryCacheKey(
+                    sessionID: selectedSessionID, hostID: cacheHostID, path: path.parent))
         } else {
             directoryCache.removeAll()
         }
@@ -8712,6 +8752,10 @@ final class AppContainer: ObservableObject {
 
     public func saveHost(_ host: Host) async throws {
         try await catalog.save(host)
+        for runtime in sessionRuntimes.values where runtime.host.id == host.id {
+            runtime.updateHost(host)
+        }
+        if activeHost?.id == host.id { activeHost = host }
         catalogUpdateToken = UUID()
         await reconcileCatalogIdentities()
         try await syncSharedCatalogAndTrust()
@@ -8986,6 +9030,14 @@ final class AppContainer: ObservableObject {
 
     // MARK: - Server Telemetry
 
+    public func telemetry(for host: Host, sessionID: UUID? = nil) -> ServerTelemetry? {
+        if let targetSessionID = sessionID ?? selectedSessionID {
+            guard sessionRuntimes[targetSessionID]?.host.id == host.id else { return nil }
+            return latestTelemetry[targetSessionID]
+        }
+        return latestTelemetry[host.id]
+    }
+
     public func fetchTelemetry(for host: Host) async {
         if isDemo {
             let demo = ServerTelemetry(
@@ -8995,7 +9047,7 @@ final class AppContainer: ObservableObject {
                 loadAverage: (0.21, 0.15, 0.10),
                 uptimeSeconds: 388800
             )
-            latestTelemetry[host.id] = demo
+            latestTelemetry[(selectedSessionRuntime?.host.id == host.id ? selectedSessionID : nil) ?? host.id] = demo
             return
         }
 
@@ -9011,7 +9063,7 @@ final class AppContainer: ObservableObject {
             sessionRuntimes[sessionID] === runtime,
             ObjectIdentifier(runtime.connection as AnyObject) == connectionIdentity
         else { return }
-        latestTelemetry[host.id] = telemetry
+        latestTelemetry[sessionID] = telemetry
     }
 
     public func startTelemetryPolling(for host: Host) {
@@ -9023,7 +9075,7 @@ final class AppContainer: ObservableObject {
                 loadAverage: (0.21, 0.15, 0.10),
                 uptimeSeconds: 388800
             )
-            latestTelemetry[host.id] = demo
+            latestTelemetry[(selectedSessionRuntime?.host.id == host.id ? selectedSessionID : nil) ?? host.id] = demo
             return
         }
 
@@ -9043,7 +9095,7 @@ final class AppContainer: ObservableObject {
                     runtime.session.state == .connected,
                     ObjectIdentifier(runtime.connection as AnyObject) == connectionIdentity
                 else { return }
-                self.latestTelemetry[host.id] = telemetry
+                self.latestTelemetry[sessionID] = telemetry
             }
         }
     }

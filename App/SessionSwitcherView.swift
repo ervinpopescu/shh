@@ -9,7 +9,7 @@ struct SessionSwitcherBar: View {
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 ForEach(container.openSessions) { session in
                     SessionTabItem(
                         session: session,
@@ -30,23 +30,31 @@ struct SessionSwitcherBar: View {
                 Button(action: {
                     showingHostPicker = true
                 }) {
-                    Label("New Session", systemImage: "plus")
-                        .font(.caption.weight(.medium))
-                        .padding(.horizontal, 10)
-                        .frame(minHeight: 44)
-                        .background(Color(.secondarySystemFill))
-                        .clipShape(Capsule())
+                    HStack(spacing: 4) {
+                        Image(systemName: "plus")
+                            .font(.caption.weight(.semibold))
+                        Text("New")
+                            .font(.caption.weight(.medium))
+                    }
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 9)
+                    .frame(minHeight: 28)
+                    .background(
+                        Color(.tertiarySystemFill),
+                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    )
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
                 }
-                .frame(minWidth: 44, minHeight: 44)
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
                 .accessibilityLabel("Open new session")
                 .accessibilityIdentifier("session-switcher-add-button")
                 .disabled(container.openSessions.count >= AppContainer.maximumConcurrentSessions)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
+            .padding(.horizontal, 10)
         }
         .background(Color(.secondarySystemBackground))
+        .overlay(alignment: .bottom) { Divider() }
         .sheet(isPresented: $showingHostPicker) {
             NewSessionHostPickerSheet()
                 .environmentObject(container)
@@ -63,8 +71,8 @@ struct SessionTabItem: View {
     let onSelect: () -> Void
     let onClose: () -> Void
 
-    private var hostName: String {
-        container.host(for: session.id)?.name ?? "Terminal"
+    private var displayName: String {
+        container.sessionDisplayName(for: session.id)
     }
 
     private var statusColor: Color {
@@ -85,19 +93,19 @@ struct SessionTabItem: View {
     }
 
     var body: some View {
-        HStack(spacing: 2) {
+        HStack(spacing: 0) {
             Button(action: onSelect) {
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     Circle()
                         .fill(statusColor)
-                        .frame(width: 7, height: 7)
+                        .frame(width: 6, height: 6)
 
-                    Text(hostName)
-                        .font(.caption.weight(isSelected ? .semibold : .regular))
+                    Text(displayName)
+                        .font(.caption.weight(isSelected ? .semibold : .medium))
                         .lineLimit(1)
                         .foregroundStyle(isSelected ? Color.primary : Color.secondary)
                 }
-                .padding(.leading, 10)
+                .padding(.leading, 9)
                 .padding(.trailing, 4)
                 .frame(minWidth: 44, minHeight: 44)
                 .contentShape(Rectangle())
@@ -105,35 +113,42 @@ struct SessionTabItem: View {
             .buttonStyle(.plain)
             .accessibilityElement(children: .combine)
             .accessibilityLabel(
-                "Session \(hostName), \(statusText)"
+                "Session \(displayName), \(statusText)"
             )
             .accessibilityHint("Double tap to switch to this session")
             .accessibilityIdentifier("session-tab-\(session.id)")
             .accessibilityAddTraits(isSelected ? [.isSelected, .isButton] : [.isButton])
-            .accessibilityAction(named: "Close session \(hostName)") {
+            .accessibilityAction(named: "Close session \(displayName)") {
                 onClose()
             }
 
             Button(action: onClose) {
-                Image(systemName: "xmark.circle.fill")
-                    .font(.caption)
-                    .foregroundStyle(Color.secondary.opacity(0.8))
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Color.secondary.opacity(0.85))
                     .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Close session \(hostName)")
+            .accessibilityLabel("Close session \(displayName)")
             .accessibilityHint("Closes this session")
             .accessibilityIdentifier("session-close-\(session.id)")
             .accessibilityAddTraits(.isButton)
         }
-        .padding(.trailing, 2)
-        .background(isSelected ? Color.accentColor.opacity(0.15) : Color(.tertiarySystemFill))
-        .overlay(
-            Capsule()
-                .stroke(isSelected ? Color.accentColor : Color.clear, lineWidth: 1.5)
-        )
-        .clipShape(Capsule())
+        .background {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(isSelected ? Color.accentColor.opacity(0.16) : Color(.tertiarySystemFill))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(
+                            isSelected
+                                ? Color.accentColor.opacity(0.55)
+                                : Color(.separator).opacity(0.35),
+                            lineWidth: isSelected ? 1 : 0.5
+                        )
+                )
+                .frame(minHeight: 28)
+        }
         .accessibilityElement(children: .contain)
     }
 }
