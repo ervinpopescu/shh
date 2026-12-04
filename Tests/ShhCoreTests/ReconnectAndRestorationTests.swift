@@ -125,6 +125,8 @@ final class ReconnectAndRestorationTests: XCTestCase {
     // MARK: - Reconnect Coordinator: Backoff & Jitter Bounds
 
     func testReconnectCoordinatorBaseBackoffProgression() {
+        XCTAssertEqual(ReconnectCoordinator.baseDelay(for: -1), 0.0)
+        XCTAssertEqual(ReconnectCoordinator.baseDelay(for: 0), 0.0)
         XCTAssertEqual(ReconnectCoordinator.baseDelay(for: 1), 1.0)
         XCTAssertEqual(ReconnectCoordinator.baseDelay(for: 2), 2.0)
         XCTAssertEqual(ReconnectCoordinator.baseDelay(for: 3), 4.0)
@@ -136,12 +138,19 @@ final class ReconnectAndRestorationTests: XCTestCase {
     }
 
     func testReconnectCoordinatorJitterBounds() {
+        XCTAssertEqual(ReconnectCoordinator.defaultJitter(-1.0), 0.0)
+        XCTAssertEqual(ReconnectCoordinator.defaultJitter(0.0), 0.0)
+
         let expectedBases: [TimeInterval] = [1.0, 2.0, 4.0, 8.0, 16.0]
+        var sawPositiveJitter = false
 
         for (index, base) in expectedBases.enumerated() {
             let attempt = index + 1
             for _ in 0..<200 {
                 let jitterOffset = ReconnectCoordinator.defaultJitter(base)
+                if jitterOffset > 0.0 {
+                    sawPositiveJitter = true
+                }
                 XCTAssertGreaterThanOrEqual(jitterOffset, 0.0, "Jitter must never be negative")
                 let maxAllowedJitter = min(1.0, base * 0.25)
                 XCTAssertLessThanOrEqual(
@@ -155,6 +164,7 @@ final class ReconnectAndRestorationTests: XCTestCase {
                 XCTAssertLessThanOrEqual(totalDelay, 32.0, "Total delay must never exceed 32s cap")
             }
         }
+        XCTAssertTrue(sawPositiveJitter)
     }
 
     // MARK: - Reconnect Coordinator: Max Attempts & Retries
@@ -396,6 +406,95 @@ final class ReconnectAndRestorationTests: XCTestCase {
         XCTAssertTrue(ReconnectCoordinator.isRetryableError(TransportError.timeout))
         XCTAssertFalse(ReconnectCoordinator.isRetryableError(TransportError.cancelled))
         XCTAssertFalse(ReconnectCoordinator.isRetryableError(TransportError.authenticationRequired))
+
+        struct GenericError: Error {}
+        XCTAssertTrue(ReconnectCoordinator.isRetryableError(GenericError()))
+    }
+
+    func testReconnectCoordinatorClockFailureCancelsCurrentGeneration() async {
+        let coordinator = ReconnectCoordinator(
+            maxAttempts: 3,
+            clock: { _ in
+                throw CancellationError()
+            },
+            jitter: ReconnectCoordinator.zeroJitter
+        )
+        let attemptsRecorded = ManagedAtomicIntArray()
+
+        let task = await coordinator.start { attempt in
+            await attemptsRecorded.append(attempt)
+        }
+        await task.value
+
+        let attempts = await attemptsRecorded.get()
+        let finalState = await coordinator.state
+        XCTAssertTrue(attempts.isEmpty)
+        XCTAssertEqual(finalState, .cancelled)
+    }
+
+    func testReconnectCoordinatorStaleFinishDoesNotClearNewerActiveTask() async {
+        let gen1StartedGate = TestGate()
+        let gen1FinishGate = TestGate()
+        let gen2StartedGate = TestGate()
+        let gen2FinishGate = TestGate()
+        let attemptCounter = ManagedAtomicIntArray()
+        let gen2CancelledBox = ManagedAtomicBoolBox()
+
+        let coordinator = ReconnectCoordinator(
+            maxAttempts: 1,
+            clock: { _ in
+                let count = await attemptCounter.get().count
+                if count >= 1 {
+                    await gen2StartedGate.open()
+                    await gen2FinishGate.wait()
+                    await gen2CancelledBox.set(Task.isCancelled)
+                }
+            },
+            jitter: ReconnectCoordinator.zeroJitter
+        )
+
+        let task1 = await coordinator.start { _ in
+            await attemptCounter.append(1)
+            await gen1StartedGate.open()
+            await gen1FinishGate.wait()
+        }
+        await gen1StartedGate.wait()
+
+        let task2 = await coordinator.start { _ in }
+        await gen2StartedGate.wait()
+
+        // Finish generation 1 while generation 2 is suspended; stale finish must not clear activeTask
+        await gen1FinishGate.open()
+        await task1.value
+
+        await coordinator.cancel()
+        await gen2FinishGate.open()
+        await task2.value
+
+        let wasCancelled = await gen2CancelledBox.get()
+        let finalState = await coordinator.state
+        XCTAssertEqual(wasCancelled, true)
+        XCTAssertEqual(finalState, .cancelled)
+    }
+
+    func testReconnectCoordinatorZeroMaxAttemptsPerformsNoAttempts() async {
+        let coordinator = ReconnectCoordinator(
+            maxAttempts: 0,
+            clock: { _ in },
+            jitter: ReconnectCoordinator.zeroJitter
+        )
+        let attemptsRecorded = ManagedAtomicIntArray()
+
+        let task = await coordinator.start { attempt in
+            await attemptsRecorded.append(attempt)
+            throw TransportError.networkUnavailable
+        }
+        await task.value
+
+        let attempts = await attemptsRecorded.get()
+        let finalState = await coordinator.state
+        XCTAssertTrue(attempts.isEmpty)
+        XCTAssertEqual(finalState, .idle)
     }
 
     // MARK: - Restoration Metadata & In-Memory Store
@@ -441,6 +540,18 @@ private actor ManagedAtomicIntArray {
 
     func get() -> [Int] {
         values
+    }
+}
+
+private actor ManagedAtomicBoolBox {
+    private var value: Bool?
+
+    func set(_ newValue: Bool) {
+        value = newValue
+    }
+
+    func get() -> Bool? {
+        value
     }
 }
 

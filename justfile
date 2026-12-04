@@ -121,6 +121,23 @@ unit:
     export DEVELOPER_DIR="{{ xcode_developer_dir }}"
     swift test --enable-code-coverage
 
+# Run mutation testing on a Swift package target or file.
+mutate target="ShhCore" file="" limit="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export DEVELOPER_DIR="{{ xcode_developer_dir }}"
+    target="{{ target }}"; target="${target#target=}"
+    file="{{ file }}"; file="${file#file=}"
+    limit="{{ limit }}"; limit="${limit#limit=}"
+    args=(--target "$target")
+    if [[ -n "$file" ]]; then
+        args+=(--file "$file")
+    fi
+    if [[ -n "$limit" ]]; then
+        args+=(--limit "$limit")
+    fi
+    exec python3 bin/swift-mutate.py "${args[@]}"
+
 # Run formatting, lint, and host tests - the fast local quality gate.
 check:
     #!/usr/bin/env bash
