@@ -67,6 +67,8 @@ public struct ShhTerminalView: UIViewRepresentable {
             controller.persistentHostView = uiView
             uiView.terminalDelegate = coordinator
             controller.attachEngine(uiView, firstResponder: uiView)
+        } else if uiView.appliedTheme != controller.terminalTheme {
+            uiView.setTheme(controller.terminalTheme)
         }
         uiView.updateSizeIfNeeded()
     }
@@ -165,6 +167,7 @@ public final class ShhInternalTerminalHostView: TerminalView, TerminalEngineBrid
     TerminalFirstResponderBridge, UIGestureRecognizerDelegate
 {
     weak var controller: ShhTerminalController?
+    internal private(set) var appliedTheme: TerminalThemePreset?
     private var pinchBasePointSize: Double?
     internal var scrollGesture: UIPanGestureRecognizer!
     private var scrollReducer = TerminalScrollIntentReducer()
@@ -504,7 +507,15 @@ public final class ShhInternalTerminalHostView: TerminalView, TerminalEngineBrid
     }
 
     func setTheme(_ theme: TerminalThemePreset) {
+        appliedTheme = theme
         let palette = theme.palette
+        overrideUserInterfaceStyle = palette.isLight ? .light : .dark
+        indicatorStyle = palette.isLight ? .black : .white
+        keyboardAppearance = palette.isLight ? .light : .dark
+        // SwiftTerm clears draw(_:) over layer.backgroundColor via nativeBackgroundColor;
+        // setting UIView.backgroundColor makes UIKit's backing store opaque black.
+        backgroundColor = nil
+        isOpaque = false
         nativeForegroundColor = UIColor(terminalColor: palette.foreground)
         nativeBackgroundColor = UIColor(terminalColor: palette.background)
         caretColor = UIColor(terminalColor: palette.cursor)
@@ -516,7 +527,9 @@ public final class ShhInternalTerminalHostView: TerminalView, TerminalEngineBrid
                 SwiftTerm.Color(
                     red8: UInt16(color.red), green8: UInt16(color.green), blue8: UInt16(color.blue))
             })
-        backgroundColor = UIColor(terminalColor: palette.background)
+        if isFirstResponder {
+            reloadInputViews()
+        }
         setNeedsDisplay()
     }
 

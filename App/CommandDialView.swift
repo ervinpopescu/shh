@@ -3,15 +3,124 @@ import ShhTerminal
 import SwiftUI
 import UIKit
 
-private enum ShhDialPalette {
-    static let base = Color(red: 0x1E / 255, green: 0x1E / 255, blue: 0x2E / 255)
-    static let mantle = Color(red: 0x18 / 255, green: 0x18 / 255, blue: 0x25 / 255)
-    static let surface = Color(red: 0x31 / 255, green: 0x32 / 255, blue: 0x44 / 255)
-    static let text = Color(red: 0xCD / 255, green: 0xD6 / 255, blue: 0xF4 / 255)
-    static let quiet = Color(red: 0xA6 / 255, green: 0xAD / 255, blue: 0xC8 / 255)
-    static let lavender = Color(red: 0xB4 / 255, green: 0xBE / 255, blue: 0xFE / 255)
-    static let blue = Color(red: 0x89 / 255, green: 0xB4 / 255, blue: 0xFA / 255)
-    static let green = Color(red: 0xA6 / 255, green: 0xE3 / 255, blue: 0xA1 / 255)
+struct ShhDialPalette: Equatable, Sendable {
+    let isLight: Bool
+    let baseColor: TerminalColor
+    let mantleColor: TerminalColor
+    let surfaceColor: TerminalColor
+    let textColor: TerminalColor
+    let quietColor: TerminalColor
+    let primaryAccentColor: TerminalColor
+    let sessionAccentColor: TerminalColor
+    let connectedColor: TerminalColor
+
+    var base: Color { Self.color(baseColor) }
+    var mantle: Color { Self.color(mantleColor) }
+    var surface: Color { Self.color(surfaceColor) }
+    var text: Color { Self.color(textColor) }
+    var quiet: Color { Self.color(quietColor) }
+    var primaryAccent: Color { Self.color(primaryAccentColor) }
+    var sessionAccent: Color { Self.color(sessionAccentColor) }
+    var connected: Color { Self.color(connectedColor) }
+
+    init(theme: TerminalThemePreset) {
+        let palette = theme.palette
+        let isLight = palette.isLight
+        let black = TerminalColor(red: 0, green: 0, blue: 0)
+        let white = TerminalColor(red: 255, green: 255, blue: 255)
+        let extreme = isLight ? black : white
+
+        let baseColor = palette.background
+        let mantleColor = palette.background.blended(with: black, amount: isLight ? 0.06 : 0.20)
+        let surfaceColor =
+            isLight
+            ? palette.background.blended(with: white, amount: 0.65)
+            : palette.background.blended(with: palette.foreground, amount: 0.11)
+
+        let textColor = Self.ensuringContrast(
+            palette.foreground,
+            against: [surfaceColor, baseColor],
+            minimum: 4.5,
+            toward: extreme
+        )
+        let quietColor = Self.ensuringContrast(
+            textColor.blended(with: surfaceColor, amount: 0.28),
+            against: [surfaceColor, baseColor],
+            minimum: 4.0,
+            toward: extreme
+        )
+
+        let rawPrimary = palette.ansi.count > 4 ? palette.ansi[4] : palette.cursor
+        let rawSession = palette.ansi.count > 6 ? palette.ansi[6] : palette.cursor
+        let rawConnected = palette.ansi.count > 2 ? palette.ansi[2] : palette.foreground
+
+        self.isLight = isLight
+        self.baseColor = baseColor
+        self.mantleColor = mantleColor
+        self.surfaceColor = surfaceColor
+        self.textColor = textColor
+        self.quietColor = quietColor
+        self.primaryAccentColor = Self.ensuringContrast(
+            rawPrimary,
+            against: [surfaceColor, baseColor],
+            minimum: 4.5,
+            toward: extreme
+        )
+        self.sessionAccentColor = Self.ensuringContrast(
+            rawSession,
+            against: [surfaceColor, baseColor],
+            minimum: 4.5,
+            toward: extreme
+        )
+        self.connectedColor = Self.ensuringContrast(
+            rawConnected,
+            against: [baseColor],
+            minimum: 3.0,
+            toward: extreme
+        )
+    }
+
+    func highlightedForegroundColor(on accent: TerminalColor) -> TerminalColor {
+        let baseContrast = accent.contrastRatio(with: baseColor)
+        let textContrast = accent.contrastRatio(with: textColor)
+        if max(baseContrast, textContrast) >= 4.5 {
+            return baseContrast >= textContrast ? baseColor : textColor
+        }
+        let black = TerminalColor(red: 0, green: 0, blue: 0)
+        let white = TerminalColor(red: 255, green: 255, blue: 255)
+        return accent.contrastRatio(with: white) >= accent.contrastRatio(with: black)
+            ? white : black
+    }
+
+    func highlightedForeground(on accent: TerminalColor) -> Color {
+        Self.color(highlightedForegroundColor(on: accent))
+    }
+
+    private static func color(_ value: TerminalColor) -> Color {
+        Color(
+            red: Double(value.red) / 255,
+            green: Double(value.green) / 255,
+            blue: Double(value.blue) / 255
+        )
+    }
+
+    private static func ensuringContrast(
+        _ color: TerminalColor,
+        against backgrounds: [TerminalColor],
+        minimum: Double,
+        toward target: TerminalColor
+    ) -> TerminalColor {
+        if backgrounds.allSatisfy({ color.contrastRatio(with: $0) >= minimum }) {
+            return color
+        }
+        for step in 1...20 {
+            let candidate = color.blended(with: target, amount: Double(step) / 20.0)
+            if backgrounds.allSatisfy({ candidate.contrastRatio(with: $0) >= minimum }) {
+                return candidate
+            }
+        }
+        return target
+    }
 }
 
 struct SystemDialHaptics: DialHaptics {
@@ -38,11 +147,31 @@ struct CommandDialTrigger: View {
     @Binding var isOpen: Bool
     let size: CommandDialSize
     let placement: CommandDialPlacement
+    let terminalTheme: TerminalThemePreset
     let onOpen: () -> Void
     let onClose: () -> Void
     let onDrag: (DialPointerEvent) -> Void
 
+    init(
+        isOpen: Binding<Bool>,
+        size: CommandDialSize,
+        placement: CommandDialPlacement,
+        terminalTheme: TerminalThemePreset = .default,
+        onOpen: @escaping () -> Void,
+        onClose: @escaping () -> Void,
+        onDrag: @escaping (DialPointerEvent) -> Void
+    ) {
+        self._isOpen = isOpen
+        self.size = size
+        self.placement = placement
+        self.terminalTheme = terminalTheme
+        self.onOpen = onOpen
+        self.onClose = onClose
+        self.onDrag = onDrag
+    }
+
     private var dimension: CGFloat { size == .compact ? 54 : 60 }
+    private var palette: ShhDialPalette { ShhDialPalette(theme: terminalTheme) }
 
     var body: some View {
         Button {
@@ -55,12 +184,17 @@ struct CommandDialTrigger: View {
         } label: {
             ZStack {
                 Circle()
-                    .fill(ShhDialPalette.surface)
-                    .overlay(Circle().stroke(ShhDialPalette.lavender.opacity(0.85), lineWidth: 1.5))
-                    .shadow(color: .black.opacity(0.35), radius: 8, y: 3)
+                    .fill(palette.surface)
+                    .overlay(
+                        Circle().stroke(palette.primaryAccent.opacity(0.85), lineWidth: 1.5)
+                    )
+                    .shadow(
+                        color: .black.opacity(palette.isLight ? 0.16 : 0.35),
+                        radius: 8, y: 3
+                    )
                 Image(systemName: isOpen ? "xmark" : "command")
                     .font(.system(size: size == .compact ? 19 : 22, weight: .semibold))
-                    .foregroundStyle(ShhDialPalette.lavender)
+                    .foregroundStyle(palette.primaryAccent)
             }
             .frame(width: dimension, height: dimension)
             .contentShape(Circle())
@@ -97,6 +231,7 @@ struct CommandDialSurface: View {
     let hostLabel: String
     let paneLabel: String
     let connectionStatus: String
+    let terminalTheme: TerminalThemePreset
     let onAction: (DialActionIdentifier) -> Void
     let onDismiss: () -> Void
     let haptics: any DialHaptics
@@ -110,9 +245,16 @@ struct CommandDialSurface: View {
     @State private var gesturePreviousLocation: CGPoint?
     @State private var gestureChangedLevel = false
 
+    private var palette: ShhDialPalette { ShhDialPalette(theme: terminalTheme) }
+
+    private var accentColor: TerminalColor {
+        navigation.path.first?.contains("session") == true
+            ? palette.sessionAccentColor : palette.primaryAccentColor
+    }
+
     private var accent: Color {
         navigation.path.first?.contains("session") == true
-            ? ShhDialPalette.blue : ShhDialPalette.lavender
+            ? palette.sessionAccent : palette.primaryAccent
     }
 
     /// The parent supplies `surfaceLocalSafeAreaInsets` in this surface's coordinate space.
@@ -123,6 +265,7 @@ struct CommandDialSurface: View {
         triggerDrag: DialPointerEvent? = nil, placement: CommandDialPlacement,
         size: CommandDialSize, hostLabel: String, paneLabel: String,
         connectionStatus: String = "Disconnected",
+        terminalTheme: TerminalThemePreset = .default,
         onAction: @escaping (DialActionIdentifier) -> Void,
         onDismiss: @escaping () -> Void, haptics: any DialHaptics = NoopDialHaptics(),
         surfaceLocalSafeAreaInsets: EdgeInsets = EdgeInsets()
@@ -135,6 +278,7 @@ struct CommandDialSurface: View {
         self.hostLabel = hostLabel
         self.paneLabel = paneLabel
         self.connectionStatus = connectionStatus
+        self.terminalTheme = terminalTheme
         self.onAction = onAction
         self.onDismiss = onDismiss
         self.haptics = haptics
@@ -174,7 +318,7 @@ struct CommandDialSurface: View {
                 containerSize: proxy.size,
                 safeAreaInsets: surfaceSafeAreaInsets)
             ZStack {
-                ShhDialPalette.mantle
+                palette.mantle
                     .opacity(contrast == .increased ? 0.88 : 0.72)
                     .ignoresSafeArea()
                     .contentShape(Rectangle())
@@ -592,22 +736,22 @@ extension CommandDialSurface {
                 .foregroundStyle(accent)
             Text(breadcrumb)
                 .font(.system(.caption, design: .monospaced).weight(.semibold))
-                .foregroundStyle(ShhDialPalette.text)
+                .foregroundStyle(palette.text)
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
             Spacer(minLength: 6)
             Circle()
-                .fill(connectionStatus == "Connected" ? ShhDialPalette.green : .orange)
+                .fill(connectionStatus == "Connected" ? palette.connected : .orange)
                 .frame(width: 6, height: 6)
                 .accessibilityHidden(true)
             Text(connectionStatus)
                 .font(.caption2.weight(.semibold))
-                .foregroundStyle(ShhDialPalette.quiet)
+                .foregroundStyle(palette.quiet)
                 .lineLimit(1)
         }
         .padding(.horizontal, 10)
         .frame(minHeight: 34)
-        .background(ShhDialPalette.base.opacity(0.9), in: Capsule())
+        .background(palette.base.opacity(0.9), in: Capsule())
         .overlay(Capsule().stroke(accent.opacity(0.26), lineWidth: 1))
         .accessibilityElement(children: .combine)
         .accessibilityLabel(
@@ -658,7 +802,7 @@ extension CommandDialSurface {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(node.title).font(.headline).multilineTextAlignment(.leading)
                     if let subtitle = node.subtitle {
-                        Text(subtitle).font(.subheadline).foregroundStyle(ShhDialPalette.quiet)
+                        Text(subtitle).font(.subheadline).foregroundStyle(palette.quiet)
                     }
                 }
                 Spacer(minLength: 8)
@@ -669,11 +813,11 @@ extension CommandDialSurface {
                 }
             }
             .foregroundStyle(
-                node.isEnabled ? ShhDialPalette.text : ShhDialPalette.quiet.opacity(0.5)
+                node.isEnabled ? palette.text : palette.quiet.opacity(0.5)
             )
             .padding(14)
             .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
-            .background(ShhDialPalette.surface, in: RoundedRectangle(cornerRadius: 16))
+            .background(palette.surface, in: RoundedRectangle(cornerRadius: 16))
             .overlay(RoundedRectangle(cornerRadius: 16).stroke(accent.opacity(0.35), lineWidth: 1))
         }
         .buttonStyle(.plain)
@@ -695,7 +839,7 @@ extension CommandDialSurface {
             .font(.headline)
             .foregroundStyle(accent)
             .frame(maxWidth: .infinity, minHeight: 52)
-            .background(ShhDialPalette.base, in: RoundedRectangle(cornerRadius: 16))
+            .background(palette.base, in: RoundedRectangle(cornerRadius: 16))
             .overlay(RoundedRectangle(cornerRadius: 16).stroke(accent.opacity(0.5), lineWidth: 1))
         }
         .buttonStyle(.plain)
@@ -729,7 +873,7 @@ extension CommandDialSurface {
             }
         } label: {
             ZStack {
-                Circle().fill(ShhDialPalette.surface)
+                Circle().fill(palette.surface)
                     .overlay(Circle().stroke(accent, lineWidth: 1.8))
                     .shadow(color: accent.opacity(0.2), radius: 14, y: 4)
                 VStack(spacing: 2) {
@@ -772,19 +916,21 @@ extension CommandDialSurface {
                     .lineLimit(2)
                     .minimumScaleFactor(0.72)
             }
-            .foregroundStyle(highlighted ? ShhDialPalette.base : ShhDialPalette.text)
+            .foregroundStyle(
+                highlighted ? palette.highlightedForeground(on: accentColor) : palette.text
+            )
             .padding(.horizontal, 7)
             .frame(width: width, height: height)
             .background(
                 RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .fill(highlighted ? accent : ShhDialPalette.surface)
+                    .fill(highlighted ? accent : palette.surface)
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 20, style: .continuous)
                     .strokeBorder(
                         highlighted ? accent : accent.opacity(0.42), lineWidth: highlighted ? 2 : 1)
             )
-            .shadow(color: .black.opacity(0.32), radius: 8, y: 4)
+            .shadow(color: .black.opacity(palette.isLight ? 0.16 : 0.32), radius: 8, y: 4)
             .contentShape(RoundedRectangle(cornerRadius: 20))
         }
         .buttonStyle(.plain)

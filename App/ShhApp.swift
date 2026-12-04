@@ -30,8 +30,23 @@ struct ShhApp: App {
             RootView()
                 .appDynamicTypeRange()
                 .environmentObject(container)
+                .onAppear {
+                    #if canImport(UIKit)
+                    container.applyAppearanceToWindows()
+                    #endif
+                }
+                .onChange(of: container.appearance) { _, _ in
+                    #if canImport(UIKit)
+                    container.applyAppearanceToWindows()
+                    #endif
+                }
                 .onChange(of: scenePhase) { _, newPhase in
                     container.handleScenePhaseChange(newPhase)
+                    #if canImport(UIKit)
+                    if newPhase == .active {
+                        container.applyAppearanceToWindows()
+                    }
+                    #endif
                 }
                 .preferredColorScheme(preferredColorScheme(for: container.appearance))
         }
@@ -1722,6 +1737,7 @@ struct SessionView: View {
                         hostLabel: container.activeHost?.name ?? "No host",
                         paneLabel: "Primary terminal",
                         connectionStatus: commandDialConnectionStatus,
+                        terminalTheme: container.terminalTheme,
                         onAction: handleDialAction,
                         onDismiss: dismissCommandDial,
                         haptics: container.commandDialPreferences.hapticsEnabled
@@ -1736,6 +1752,7 @@ struct SessionView: View {
                         isOpen: $isCommandDialOpen,
                         size: container.commandDialPreferences.size,
                         placement: container.commandDialPreferences.placement,
+                        terminalTheme: container.terminalTheme,
                         onOpen: openCommandDial,
                         onClose: dismissCommandDial,
                         onDrag: { commandDialTriggerDrag = $0 }
@@ -2545,8 +2562,10 @@ struct SessionView: View {
                 SFTPBrowserView(host: host)
             case .terminal:
                 ShhTerminalView(controller: container.secondaryTerminalController)
+                    .padding(.top, 4)
+                    .padding(.horizontal, 4)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Color.black)
+                    .background(terminalColor(container.terminalTheme.palette.background))
                     .accessibilityElement(children: .contain)
                     .accessibilityLabel("Secondary terminal surface")
             }
@@ -2604,8 +2623,10 @@ struct SessionView: View {
     private var terminalSurfaceArea: some View {
         ShhTerminalView(controller: container.terminalController)
             .id(container.selectedSessionID)
+            .padding(.top, 4)
+            .padding(.horizontal, 4)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(Color.black)
+            .background(terminalColor(container.terminalTheme.palette.background))
             .accessibilityElement(children: .contain)
             .accessibilityLabel("Terminal surface")
     }
