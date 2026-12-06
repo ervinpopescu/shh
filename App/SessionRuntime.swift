@@ -83,10 +83,15 @@ final class SessionRuntime {
         }
     }
 
-    let host: Host
+    private(set) var host: Host
     let terminalController: ShhTerminalController
     let herdr = HerdrRuntimeState()
     let transfers = TransferRuntimeState()
+    func updateHost(_ host: Host) {
+        guard self.host.id == host.id else { return }
+        self.host = host
+    }
+
     private(set) var session: TerminalSession
     private(set) var connection: any SSHConnection
     private(set) var redactor: Redactor

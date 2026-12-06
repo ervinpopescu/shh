@@ -1676,6 +1676,9 @@ final class AppContainerTests: XCTestCase {
             XCTAssertEqual(container.activeSession?.state, .connected)
             await container.disconnect()
             XCTAssertEqual(container.activeSession?.state, .disconnected)
+            // Explicit disconnect preserves the admitted session for the switcher.
+            // Close it here so this lifecycle stress test does not exhaust the multi-session limit.
+            await container.closeSession(id: try XCTUnwrap(container.selectedSessionID))
         }
 
         await container.connect(to: host)

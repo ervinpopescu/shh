@@ -75,9 +75,21 @@ enum AppSection: String, CaseIterable, Identifiable {
     }
 }
 
+private struct CollapseSidebarKey: EnvironmentKey {
+    static let defaultValue: () -> Void = {}
+}
+
+extension EnvironmentValues {
+    var collapseSidebar: () -> Void {
+        get { self[CollapseSidebarKey.self] }
+        set { self[CollapseSidebarKey.self] = newValue }
+    }
+}
+
 struct RootView: View {
     @EnvironmentObject private var container: AppContainer
     @State private var section: AppSection? = .hosts
+    @State private var columnVisibility: NavigationSplitViewVisibility = .automatic
 
     init() {
         if ProcessInfo.processInfo.arguments.contains("--keys") {
@@ -88,12 +100,13 @@ struct RootView: View {
     }
 
     var body: some View {
-        NavigationSplitView {
+        NavigationSplitView(columnVisibility: $columnVisibility) {
             List(AppSection.allCases, selection: $section) { item in
                 NavigationLink(value: item) {
                     Label(item.rawValue, systemImage: item.systemImage)
                 }
             }
+            .listStyle(.sidebar)
             .navigationTitle("Shh")
         } detail: {
             NavigationStack {
@@ -107,7 +120,11 @@ struct RootView: View {
                 case .settings: SettingsView()
                 }
             }
+            .environment(\.collapseSidebar) {
+                columnVisibility = .detailOnly
+            }
         }
+        .navigationSplitViewStyle(.balanced)
         .hostKeyApprovalAlert(container: container)
         .appDynamicTypeRange()
         .onOpenURL { url in
@@ -306,6 +323,7 @@ struct HostDetailView: View {
     @State private var showEditor = false
     @State private var showPortForwarding = false
     @State private var bastionHops: [String] = []
+    @State private var isShowingSession = false
 
     var body: some View {
         Form {
@@ -406,8 +424,57 @@ struct HostDetailView: View {
                 .listRowBackground(Color.clear)
             }
 
+            if !hostSessions.isEmpty {
+                Section("Open Sessions") {
+                    ForEach(Array(hostSessions.enumerated()), id: \.element.id) { index, session in
+                        HStack(spacing: 8) {
+                            Button {
+                                openSession(session)
+                            } label: {
+                                HStack(spacing: 8) {
+                                    Circle()
+                                        .fill(sessionStatusColor(session.state))
+                                        .frame(width: 8, height: 8)
+                                    Text("Session #\(index + 1)")
+                                        .foregroundStyle(.primary)
+                                    Text(session.state.rawValue.capitalized)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                    if container.selectedSessionID == session.id {
+                                        Text("Active")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(Color.accentColor)
+                                    }
+                                }
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityIdentifier("host-detail-open-session-\(session.id)")
+
+                            Button {
+                                Task { await container.closeSession(id: session.id) }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(.secondary)
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("Close session #\(index + 1)")
+                            .accessibilityIdentifier("host-detail-close-session-\(session.id)")
+                        }
+                    }
+                }
+            }
+
             Section {
-                Button("Connect", systemImage: "bolt.horizontal") {
+                Button(
+                    hostSessions.isEmpty ? "Connect" : "New session",
+                    systemImage: hostSessions.isEmpty
+                        ? "bolt.horizontal" : "plus.rectangle.on.rectangle"
+                ) {
                     Task { await container.connect(to: host) }
                 }
                 .disabled(isConnectDisabled)
@@ -416,25 +483,108 @@ struct HostDetailView: View {
         }
         .navigationTitle(host.name)
         .navigationBarTitleDisplayMode(.inline)
+        .navigationDestination(isPresented: $isShowingSession) {
+            SessionView()
+        }
         .task {
             bastionHops = await container.resolveBastionNames(for: host)
         }
         .sheet(isPresented: $showEditor) { HostEditorView(existing: host).environmentObject(container) }
         .sheet(isPresented: $showPortForwarding) { PortForwardingSheet().environmentObject(container) }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if container.openSessions.contains(where: { $0.hostID == host.id }) {
-                HStack(spacing: 0) {
-                    Spacer(minLength: 0)
-                    NavigationLink("Open session", destination: SessionView())
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.large)
-                    Spacer(minLength: 0)
+            if !hostSessions.isEmpty {
+                HStack(spacing: 8) {
+                    if hostSessions.count > 1 {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(Array(hostSessions.enumerated()), id: \.element.id) {
+                                    index, session in
+                                    Button {
+                                        openSession(session)
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Circle()
+                                                .fill(sessionStatusColor(session.state))
+                                                .frame(width: 6, height: 6)
+                                            Text("#\(index + 1)")
+                                                .font(.caption.weight(.semibold))
+                                        }
+                                        .padding(.horizontal, 8)
+                                        .frame(minHeight: 30)
+                                        .background(
+                                            container.selectedSessionID == session.id
+                                                ? Color.accentColor.opacity(0.18)
+                                                : Color(.tertiarySystemFill),
+                                            in: RoundedRectangle(
+                                                cornerRadius: 7, style: .continuous)
+                                        )
+                                        .frame(minWidth: 44, minHeight: 44)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel(
+                                        "Open session #\(index + 1), \(session.state.rawValue)"
+                                    )
+                                    .accessibilityIdentifier(
+                                        "host-detail-session-chip-\(session.id)")
+                                }
+                            }
+                        }
+                    } else {
+                        Spacer(minLength: 0)
+                    }
+
+                    Button {
+                        if let target = preferredHostSession {
+                            openSession(target)
+                        }
+                    } label: {
+                        Text("Open session")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .background(
+                                Color.accentColor,
+                                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            )
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    if hostSessions.count == 1 {
+                        Spacer(minLength: 0)
+                    }
                 }
                 .frame(maxWidth: .infinity)
-                .padding()
+                .padding(.horizontal, 16)
+                .padding(.vertical, 8)
                 .background(Color(uiColor: .systemBackground))
                 .overlay(alignment: .top) { Divider() }
             }
+        }
+    }
+
+    private var hostSessions: [TerminalSession] {
+        container.openSessions.filter { $0.hostID == host.id }
+    }
+
+    private var preferredHostSession: TerminalSession? {
+        hostSessions.first(where: { $0.id == container.selectedSessionID }) ?? hostSessions.last
+    }
+
+    private func openSession(_ session: TerminalSession) {
+        container.selectSession(id: session.id)
+        Task { await container.rebindAuxiliaryResourcesIfNeeded() }
+        isShowingSession = true
+    }
+
+    private func sessionStatusColor(_ state: TerminalSessionState) -> Color {
+        switch state {
+        case .connected: return .green
+        case .connecting: return .yellow
+        case .failed, .disconnected: return .red
         }
     }
 
@@ -1390,6 +1540,7 @@ private struct SessionNavigationChromeModifier: ViewModifier {
 // swiftlint:disable:next type_body_length
 struct SessionView: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.collapseSidebar) private var collapseSidebar
     @EnvironmentObject private var container: AppContainer
     @State private var command = ""
     @State private var pendingSnippet: Snippet?
@@ -1477,7 +1628,6 @@ struct SessionView: View {
             // Multi-Session Switcher Bar
             if !container.openSessions.isEmpty {
                 SessionSwitcherBar()
-                Divider()
             }
 
             // Search Bar (if presented)
@@ -1583,14 +1733,27 @@ struct SessionView: View {
                         .accessibilityLabel(connectionStatusText)
 
                     if let host = container.activeHost {
-                        Text(host.name)
-                            .font(.subheadline.weight(.semibold))
-                            .lineLimit(1)
                         if horizontalSizeClass != .compact {
-                            Text("\(host.username)@\(host.hostname)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                            ViewThatFits(in: .horizontal) {
+                                HStack(spacing: 6) {
+                                    Text(host.name)
+                                        .font(.subheadline.weight(.semibold))
+                                        .fixedSize(horizontal: true, vertical: false)
+                                    Text("\(host.username)@\(host.hostname)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
+                                Text(host.name)
+                                    .font(.subheadline.weight(.semibold))
+                                    .lineLimit(1)
+                                    .layoutPriority(1)
+                            }
+                        } else {
+                            Text(host.name)
+                                .font(.subheadline.weight(.semibold))
                                 .lineLimit(1)
+                                .layoutPriority(1)
                         }
                     } else {
                         Text(
@@ -1620,7 +1783,7 @@ struct SessionView: View {
                             .accessibilityIdentifier("mosh-connected-indicator")
                     }
 
-                    if container.openSessions.count <= 1 && container.activeForwardersCount > 0 {
+                    if container.activeForwardersCount > 0 {
                         Button(action: {
                             showPortForwarding = true
                         }) {
@@ -1638,9 +1801,7 @@ struct SessionView: View {
                         .accessibilityIdentifier("session-forwarders-indicator")
                     }
 
-                    if container.openSessions.count <= 1,
-                        let errorMsg = container.forwardingErrorMessage
-                    {
+                    if let errorMsg = container.forwardingErrorMessage {
                         Button(action: {
                             showPortForwarding = true
                         }) {
@@ -1807,28 +1968,16 @@ struct SessionView: View {
                     Button(action: {
                         showMultiplexer = true
                     }) {
-                        Label(
-                            container.openSessions.count > 1
-                                ? "Multiplexer (Single-session only)"
-                                : "Multiplexer",
-                            systemImage: "rectangle.3.group"
-                        )
+                        Label("Multiplexer", systemImage: "rectangle.3.group")
                     }
-                    .disabled(container.openSessions.count > 1)
                     .accessibilityIdentifier("open-multiplexer-button")
                     .accessibilityLabel("Open remote multiplexer sheet")
 
                     Button(action: {
                         showPortForwarding = true
                     }) {
-                        Label(
-                            container.openSessions.count > 1
-                                ? "Port Forwarding (Single-session only)"
-                                : "Port Forwarding",
-                            systemImage: "arrow.triangle.swap"
-                        )
+                        Label("Port Forwarding", systemImage: "arrow.triangle.swap")
                     }
-                    .disabled(container.openSessions.count > 1)
                     .accessibilityIdentifier("open-port-forwarding-button")
                     .accessibilityLabel("Open port forwarding sheet")
 
@@ -1836,13 +1985,10 @@ struct SessionView: View {
                         showTelemetry = true
                     }) {
                         Label(
-                            container.openSessions.count > 1
-                                ? "Server Telemetry (Single-session only)"
-                                : "Server Telemetry",
+                            "Server Telemetry",
                             systemImage: "gauge.with.dots.needle.bottom.50percent"
                         )
                     }
-                    .disabled(container.openSessions.count > 1)
                     .accessibilityIdentifier("open-telemetry-button")
                     .accessibilityLabel("Open server telemetry monitoring sheet")
 
@@ -1996,6 +2142,9 @@ struct SessionView: View {
             }
         }
         .onAppear {
+            if horizontalSizeClass == .regular {
+                collapseSidebar()
+            }
             container.terminalController.onRiskyPasteRequested = { text in
                 pendingRiskyPaste = text
             }
@@ -4921,7 +5070,7 @@ struct ServerTelemetrySheet: View {
         NavigationStack {
             VStack(spacing: 16) {
                 if let host = container.activeHost {
-                    let telemetry = container.latestTelemetry[host.id]
+                    let telemetry = container.telemetry(for: host)
                     if let telemetry {
                         ServerTelemetryCard(telemetry: telemetry) {
                             Task { await container.fetchTelemetry(for: host) }
