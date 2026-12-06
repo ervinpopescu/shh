@@ -134,6 +134,11 @@ struct RootView: View {
                 section = .sessions
             }
         }
+        .onChange(of: container.pendingHerdrNavigationTarget) { _, target in
+            if target != nil {
+                section = .sessions
+            }
+        }
     }
 }
 
@@ -1618,6 +1623,38 @@ struct SessionView: View {
     }
 
     var body: some View {
+        applyingSessionLifecycle(to: sessionBodyContent)
+    }
+
+    @ViewBuilder
+    private var herdrAttentionBadge: some View {
+        if let sessionID = container.selectedSessionID {
+            let unread = container.unreadHerdrNotifications(for: sessionID)
+            if let latest = unread.first {
+                Button(action: {
+                    Task { await container.handleHerdrNotificationTap(latest.key) }
+                }) {
+                    Label(
+                        "\(unread.count)",
+                        systemImage: "bell.badge.fill"
+                    )
+                    .font(.caption2.bold())
+                    .foregroundStyle(
+                        unread.contains(where: { $0.kind == .blocked })
+                            ? .orange : .green
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(
+                    "\(unread.count) Herdr agent alert\(unread.count == 1 ? "" : "s")"
+                )
+                .accessibilityIdentifier("herdr-attention-indicator")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var sessionBodyContent: some View {
         VStack(spacing: 0) {
             // Live Network Roaming Recovery Indicator Banner
             roamingRecoveryBanner
@@ -1813,6 +1850,8 @@ struct SessionView: View {
                         .accessibilityLabel("Port forwarding alert: \(errorMsg)")
                         .accessibilityIdentifier("session-forwarders-error-indicator")
                     }
+
+                    herdrAttentionBadge
                 }
             }
 
@@ -2141,31 +2180,45 @@ struct SessionView: View {
                 .accessibilityLabel("Exit Zen Mode")
             }
         }
-        .onAppear {
-            if horizontalSizeClass == .regular {
-                collapseSidebar()
+    }
+
+    private func applyingSessionLifecycle<Content: View>(to content: Content) -> some View {
+        content
+            .onAppear {
+                if horizontalSizeClass == .regular {
+                    collapseSidebar()
+                }
+                container.terminalController.onRiskyPasteRequested = { text in
+                    pendingRiskyPaste = text
+                }
+                if let target = container.pendingHerdrNavigationTarget,
+                    container.selectedSessionID == target.sessionID
+                {
+                    showMultiplexer = true
+                }
             }
-            container.terminalController.onRiskyPasteRequested = { text in
-                pendingRiskyPaste = text
+            .onChange(of: container.pendingHerdrNavigationTarget) { _, target in
+                if let target, container.selectedSessionID == target.sessionID {
+                    showMultiplexer = true
+                }
             }
-        }
-        .task {
-            dialSnippets = (try? await container.catalog.snippets()) ?? []
-        }
-        .onChange(of: isCommandDialOpen) { _, open in
-            if !open { commandDialNavigation.dismiss() }
-        }
-        .onChange(of: container.activeSession?.id) { _, _ in
-            container.terminalController.onRiskyPasteRequested = { text in
-                pendingRiskyPaste = text
+            .task {
+                dialSnippets = (try? await container.catalog.snippets()) ?? []
             }
-            isCommandDialOpen = false
-            commandDialNavigation.dismiss()
-        }
-        .onDisappear {
-            isCommandDialOpen = false
-            commandDialNavigation.dismiss()
-        }
+            .onChange(of: isCommandDialOpen) { _, open in
+                if !open { commandDialNavigation.dismiss() }
+            }
+            .onChange(of: container.activeSession?.id) { _, _ in
+                container.terminalController.onRiskyPasteRequested = { text in
+                    pendingRiskyPaste = text
+                }
+                isCommandDialOpen = false
+                commandDialNavigation.dismiss()
+            }
+            .onDisappear {
+                isCommandDialOpen = false
+                commandDialNavigation.dismiss()
+            }
     }
 
     @ViewBuilder
@@ -3252,6 +3305,9 @@ struct MultiplexerPicker: View {
             }
             .task {
                 loadHostPreferences()
+                if container.pendingHerdrNavigationTarget != nil {
+                    selected = .herdr
+                }
                 if container.activeSession?.state == .connected, selected == .tmux {
                     await container.refreshTmuxState()
                 }
@@ -3259,6 +3315,11 @@ struct MultiplexerPicker: View {
             .onDisappear {
                 herdrToolbarRefreshTask?.cancel()
                 herdrToolbarRefreshTask = nil
+            }
+            .onChange(of: container.pendingHerdrNavigationTarget) { _, target in
+                if target != nil {
+                    selected = .herdr
+                }
             }
             .onChange(of: selected) { _, newSelection in
                 herdrToolbarRefreshTask?.cancel()
@@ -3626,6 +3687,7 @@ struct HerdrAgentCardView: View {
     let onReadOutput: () -> Void
     let onSendCommand: () -> Void
     let onSplitPane: () -> Void
+    var isFocused: Bool = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -3736,7 +3798,11 @@ struct HerdrAgentCardView: View {
         .cornerRadius(12)
         .overlay(
             RoundedRectangle(cornerRadius: 12)
-                .stroke(Color(uiColor: .separator).opacity(0.5), lineWidth: 1)
+                .stroke(
+                    isFocused
+                        ? Color.accentColor : Color(uiColor: .separator).opacity(0.5),
+                    lineWidth: isFocused ? 2 : 1
+                )
         )
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("herdr-agent-card-\(pane.id)")
@@ -4283,12 +4349,19 @@ struct HerdrAgentCardsView: View {
                         }
                     }
                 }
+                routePendingNavigationTargetIfReady()
             }
             .onDisappear {
                 initialLoadTask?.cancel()
                 initialLoadTask = nil
                 container.stopHerdrPolling()
                 container.clearHerdrActionError()
+            }
+            .onChange(of: container.pendingHerdrNavigationTarget) { _, _ in
+                routePendingNavigationTargetIfReady()
+            }
+            .onChange(of: container.herdrWorkspaces) { _, _ in
+                routePendingNavigationTargetIfReady()
             }
             .onChange(of: container.activeHerdrContextKey) { _, _ in
                 selectedOutputPane = nil
@@ -4607,11 +4680,11 @@ struct HerdrAgentCardsView: View {
                                     ],
                                     spacing: 12
                                 ) {
-                                    ForEach(workspace.panes) { pane in paneCard(pane) }
+                                    ForEach(workspace.panes) { pane in paneCard(pane, in: workspace) }
                                 }
                             } else {
                                 VStack(spacing: 12) {
-                                    ForEach(workspace.panes) { pane in paneCard(pane) }
+                                    ForEach(workspace.panes) { pane in paneCard(pane, in: workspace) }
                                 }
                             }
                         }
@@ -4622,7 +4695,7 @@ struct HerdrAgentCardsView: View {
         }
     }
 
-    private func paneCard(_ pane: HerdrPane) -> some View {
+    private func paneCard(_ pane: HerdrPane, in workspace: HerdrWorkspace) -> some View {
         HerdrAgentCardView(
             pane: pane,
             isSplitting: container.splittingHerdrPaneIDs.contains(pane.id),
@@ -4635,10 +4708,31 @@ struct HerdrAgentCardsView: View {
                 Task {
                     await container.splitHerdrPane(paneID: target.pane.id, context: target.context)
                 }
-            }
+            },
+            isFocused: isFocusedPane(pane, in: workspace)
         )
     }
 
+    private func isFocusedPane(_ pane: HerdrPane, in workspace: HerdrWorkspace) -> Bool {
+        guard let focused = container.focusedHerdrPaneKey,
+            container.selectedSessionID == focused.sessionID,
+            container.activeHerdrSessionName == focused.herdrSessionName
+        else { return false }
+        return focused.workspaceID == workspace.id && focused.paneID == pane.id
+    }
+
+    private func routePendingNavigationTargetIfReady() {
+        guard let target = container.pendingHerdrNavigationTarget,
+            container.selectedSessionID == target.sessionID,
+            container.activeHerdrSessionName == target.herdrSessionName
+        else { return }
+        guard
+            let workspace = container.herdrWorkspaces.first(where: { $0.id == target.workspaceID }),
+            let pane = workspace.panes.first(where: { $0.id == target.paneID })
+        else { return }
+        selectedOutputPane = container.herdrPaneTarget(for: pane)
+        container.consumePendingHerdrNavigationTarget()
+    }
     private var herdrStatusAccessibilityLabel: String {
         switch container.herdrAvailability {
         case .available(let version):
@@ -4988,6 +5082,40 @@ struct SettingsView: View {
                 }
                 .accessibilityIdentifier("settings-vault-backup-navigation-link")
             }
+            Section("Herdr Notifications") {
+                Toggle(
+                    isOn: Binding(
+                        get: { container.herdrNotificationsEnabled },
+                        set: { container.setHerdrNotificationsEnabled($0) }
+                    )
+                ) {
+                    Label {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Agent Notifications")
+                            Text(
+                                "Alert when Herdr agents need attention or finish. Notification text never includes terminal output or secrets."
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        }
+                    } icon: {
+                        Image(systemName: "bell.badge.fill")
+                    }
+                }
+                .accessibilityIdentifier("settings-herdr-notifications-toggle")
+
+                if container.herdrNotificationsEnabled
+                    && container.herdrNotificationAuthorizationStatus == .denied
+                {
+                    Label(
+                        "Notifications are disabled in iOS Settings.",
+                        systemImage: "exclamationmark.triangle.fill"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .accessibilityIdentifier("settings-herdr-notifications-denied-notice")
+                }
+            }
             Section("Security") {
                 Toggle("Require biometric presence (hook)", isOn: .constant(false))
                 Label(
@@ -5019,6 +5147,9 @@ struct SettingsView: View {
         }
         .navigationTitle("Settings")
         .navigationBarTitleDisplayMode(.inline)
+        .task {
+            await container.refreshHerdrNotificationAuthorization()
+        }
     }
 }
 

@@ -1,8 +1,54 @@
 import SwiftUI
+import UserNotifications
 import XCTest
 @testable import Shh
 import ShhCore
 import ShhTerminal
+
+private final class SpyHerdrNotificationDeliverer: HerdrNotificationDelivering, @unchecked Sendable {
+    private let lock = NSLock()
+    var status: HerdrNotificationAuthorizationStatus = .authorized
+    var requestAuthorizationCount = 0
+    var deliveredEvents: [HerdrNotificationEvent] = []
+    var removedSessionIDs: [UUID] = []
+    private var tapHandler: (@MainActor @Sendable (HerdrNotificationKey) -> Void)?
+
+    func authorizationStatus() async -> HerdrNotificationAuthorizationStatus {
+        lock.withLock { status }
+    }
+
+    func requestAuthorizationIfNeeded() async -> HerdrNotificationAuthorizationStatus {
+        lock.withLock {
+            requestAuthorizationCount += 1
+            return status
+        }
+    }
+
+    func deliver(_ event: HerdrNotificationEvent) async {
+        lock.withLock {
+            deliveredEvents.append(event)
+        }
+    }
+
+    func removeDeliveredNotifications(forSessionID sessionID: UUID) async {
+        lock.withLock {
+            removedSessionIDs.append(sessionID)
+        }
+    }
+
+    func setTapHandler(_ handler: @escaping @MainActor @Sendable (HerdrNotificationKey) -> Void) {
+        lock.withLock {
+            tapHandler = handler
+        }
+    }
+
+    func simulateTap(_ key: HerdrNotificationKey) async {
+        let handler = lock.withLock { tapHandler }
+        if let handler {
+            await handler(key)
+        }
+    }
+}
 private actor HerdrCommandRecorder {
     private var values = [String]()
     func append(_ value: String) { values.append(value) }
@@ -1795,5 +1841,406 @@ final class HerdrAppTests: XCTestCase {
         let usedDiscoveredBinary = await recorder.contains(
             "'\(discoveredBinary)' pane split 'p-1' --direction 'right'")
         XCTAssertTrue(usedDiscoveredBinary)
+    }
+
+    // MARK: - 6. Herdr Notifications, Opt-Out, Tap Routing & Cleanup
+
+    func testHerdrNotificationsEmitOnTransitionAndDeduplicateAcrossPolling() async throws {
+        let mock = MockSSHConnection()
+        let transport = ControllableTransport()
+        transport.onConnect = { _ in mock }
+        let spy = SpyHerdrNotificationDeliverer()
+        let suiteName = "HerdrNotificationTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let container = AppContainer(
+            transport: transport,
+            reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
+            reconnectCoordinator: ReconnectCoordinator(
+                clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter
+            ),
+            herdrNotificationDeliverer: spy,
+            preferenceDefaults: defaults
+        )
+
+        let phase = LockedValue<Int>(0)
+        mock.onExecuteCommand = { cmd in
+            if cmd == HerdrCommand.probe || cmd == "herdr --version" {
+                return SSHCommandResult(exitCode: 0, stdout: "herdr 0.9.5\n")
+            }
+            if cmd.contains("workspace list") {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: #"{"workspaces":[{"workspace_id":"ws-1","label":"App"}]}"#
+                )
+            }
+            if cmd.contains("pane list") {
+                switch phase.value {
+                case 0:
+                    let json =
+                        "{\"panes\":["
+                        + "{\"pane_id\":\"p-build\",\"workspace_id\":\"ws-1\","
+                        + "\"label\":\"Builder\",\"agent_status\":\"working\"},"
+                        + "{\"pane_id\":\"p-old\",\"workspace_id\":\"ws-1\","
+                        + "\"label\":\"Legacy\",\"agent_status\":"
+                        + "{\"status\":\"blocked\",\"reason\":\"Already blocked\"}}"
+                        + "]}"
+                    return SSHCommandResult(exitCode: 0, stdout: json)
+                case 1:
+                    let json =
+                        "{\"panes\":["
+                        + "{\"pane_id\":\"p-build\",\"workspace_id\":\"ws-1\","
+                        + "\"label\":\"Builder\",\"agent_status\":"
+                        + "{\"status\":\"blocked\",\"reason\":\"Approval needed\"}},"
+                        + "{\"pane_id\":\"p-old\",\"workspace_id\":\"ws-1\","
+                        + "\"label\":\"Legacy\",\"agent_status\":"
+                        + "{\"status\":\"blocked\",\"reason\":\"Already blocked\"}}"
+                        + "]}"
+                    return SSHCommandResult(exitCode: 0, stdout: json)
+                case 2:
+                    let json =
+                        "{\"panes\":["
+                        + "{\"pane_id\":\"p-build\",\"workspace_id\":\"ws-1\","
+                        + "\"label\":\"Builder\",\"agent_status\":\"working\"},"
+                        + "{\"pane_id\":\"p-old\",\"workspace_id\":\"ws-1\","
+                        + "\"label\":\"Legacy\",\"agent_status\":"
+                        + "{\"status\":\"blocked\",\"reason\":\"Still blocked\"}}"
+                        + "]}"
+                    return SSHCommandResult(exitCode: 0, stdout: json)
+                default:
+                    let json =
+                        "{\"panes\":["
+                        + "{\"pane_id\":\"p-build\",\"workspace_id\":\"ws-1\","
+                        + "\"label\":\"Builder\",\"agent_status\":"
+                        + "{\"status\":\"completed\",\"summary\":\"Done\"}},"
+                        + "{\"pane_id\":\"p-old\",\"workspace_id\":\"ws-1\","
+                        + "\"label\":\"Legacy\",\"agent_status\":"
+                        + "{\"status\":\"blocked\",\"reason\":\"Still blocked\"}}"
+                        + "]}"
+                    return SSHCommandResult(exitCode: 0, stdout: json)
+                }
+            }
+            if cmd.contains("wait agent-status") {
+                return SSHCommandResult(exitCode: 0, stdout: "completed: Done\n")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "")
+        }
+
+        let host = try Host(name: "Notify Host", hostname: "notify.test", username: "dev")
+        await container.connect(to: host)
+
+        // Initial load must suppress both working and pre-existing blocked pane.
+        await container.refreshHerdrState()
+        XCTAssertTrue(spy.deliveredEvents.isEmpty)
+        XCTAssertTrue(container.unreadHerdrNotifications.isEmpty)
+
+        // Poll 1: p-build transitions working -> blocked.
+        phase.value = 1
+        await container.refreshHerdrState()
+        XCTAssertEqual(spy.deliveredEvents.count, 1)
+        XCTAssertEqual(spy.deliveredEvents.first?.kind, .blocked)
+        XCTAssertEqual(spy.deliveredEvents.first?.key.paneID, "p-build")
+        XCTAssertEqual(container.unreadHerdrNotifications.count, 1)
+
+        // Repeated poll of same blocked state must NOT duplicate.
+        await container.refreshHerdrState()
+        XCTAssertEqual(spy.deliveredEvents.count, 1)
+
+        // Returning to working clears unread alert for p-build.
+        phase.value = 2
+        await container.refreshHerdrState()
+        XCTAssertTrue(container.unreadHerdrNotifications.isEmpty)
+        XCTAssertEqual(spy.deliveredEvents.count, 1)
+
+        // waitAgentStatus transitions p-build working -> completed; refresh deduplicates.
+        phase.value = 3
+        let state = try await container.waitHerdrAgentStatus(paneID: "p-build", status: "done")
+        XCTAssertTrue(state.isCompleted)
+        XCTAssertEqual(spy.deliveredEvents.count, 2)
+        XCTAssertEqual(spy.deliveredEvents.last?.kind, .completed)
+        XCTAssertEqual(container.unreadHerdrNotifications.count, 1)
+    }
+
+    func testHerdrNotificationsOptOutTogglePersistsAndSuppressesDelivery() async throws {
+        let mock = MockSSHConnection()
+        let transport = ControllableTransport()
+        transport.onConnect = { _ in mock }
+        let spy = SpyHerdrNotificationDeliverer()
+        let suiteName = "HerdrNotificationOptOutTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let phase = LockedValue<Int>(0)
+        mock.onExecuteCommand = { cmd in
+            if cmd == HerdrCommand.probe || cmd == "herdr --version" {
+                return SSHCommandResult(exitCode: 0, stdout: "herdr 0.9.5\n")
+            }
+            if cmd.contains("workspace list") {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: #"{"workspaces":[{"workspace_id":"ws-1","label":"App"}]}"#
+                )
+            }
+            if cmd.contains("pane list") {
+                let status =
+                    phase.value == 0 ? "working" : (phase.value == 1 ? "blocked" : "completed")
+                let json =
+                    "{\"panes\":[{\"pane_id\":\"p-1\",\"workspace_id\":\"ws-1\","
+                    + "\"label\":\"Agent\",\"agent_status\":\"\(status)\"}]}"
+                return SSHCommandResult(exitCode: 0, stdout: json)
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "")
+        }
+
+        let container = AppContainer(
+            transport: transport,
+            reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
+            reconnectCoordinator: ReconnectCoordinator(
+                clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter
+            ),
+            herdrNotificationDeliverer: spy,
+            preferenceDefaults: defaults
+        )
+        XCTAssertTrue(container.herdrNotificationsEnabled)
+
+        container.setHerdrNotificationsEnabled(false)
+        XCTAssertFalse(container.herdrNotificationsEnabled)
+        XCTAssertEqual(
+            defaults.object(forKey: AppContainer.herdrNotificationsPreferenceKey) as? Bool,
+            false
+        )
+
+        // New container reads persisted opt-out preference.
+        let restoredContainer = AppContainer(
+            transport: transport,
+            reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
+            reconnectCoordinator: ReconnectCoordinator(
+                clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter
+            ),
+            herdrNotificationDeliverer: spy,
+            preferenceDefaults: defaults
+        )
+        XCTAssertFalse(restoredContainer.herdrNotificationsEnabled)
+
+        let host = try Host(name: "OptOut Host", hostname: "optout.test", username: "dev")
+        await restoredContainer.connect(to: host)
+        await restoredContainer.refreshHerdrState()
+
+        // Transition while disabled -> suppressed.
+        phase.value = 1
+        await restoredContainer.refreshHerdrState()
+        XCTAssertTrue(spy.deliveredEvents.isEmpty)
+
+        // Re-enable -> requests authorization and delivers only subsequent transitions.
+        restoredContainer.setHerdrNotificationsEnabled(true)
+        try await eventually {
+            spy.requestAuthorizationCount >= 1
+        }
+        await restoredContainer.refreshHerdrState()
+        XCTAssertTrue(
+            spy.deliveredEvents.isEmpty,
+            "Must not replay transitions from while disabled"
+        )
+
+        phase.value = 2
+        await restoredContainer.refreshHerdrState()
+        XCTAssertEqual(spy.deliveredEvents.count, 1)
+        XCTAssertEqual(spy.deliveredEvents[0].kind, .completed)
+    }
+
+    func testHerdrNotificationTapRoutesToMatchingSessionContextAndWorkspace() async throws {
+        let mockA = MockSSHConnection()
+        let mockB = MockSSHConnection()
+        let transport = ControllableTransport()
+        transport.onConnect = { host in
+            host.hostname == "alpha.test" ? mockA : mockB
+        }
+        let spy = SpyHerdrNotificationDeliverer()
+        let container = AppContainer(
+            transport: transport,
+            reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
+            reconnectCoordinator: ReconnectCoordinator(
+                clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter
+            ),
+            herdrNotificationDeliverer: spy
+        )
+
+        let handler: @Sendable (String) async -> SSHCommandResult = { cmd in
+            if cmd == HerdrCommand.sessionList.renderedCommand {
+                let json =
+                    "{\"sessions\":[{\"name\":\"default\",\"default\":true,\"running\":true},"
+                    + "{\"name\":\"review\",\"default\":false,\"running\":true}]}"
+                return SSHCommandResult(exitCode: 0, stdout: json)
+            }
+            if cmd.contains("--version") {
+                return SSHCommandResult(exitCode: 0, stdout: "herdr 0.9.5\n")
+            }
+            if cmd.contains("workspace list") {
+                let json =
+                    "{\"workspaces\":[{\"workspace_id\":\"ws-review\","
+                    + "\"label\":\"Review\",\"pane_count\":1}]}"
+                return SSHCommandResult(exitCode: 0, stdout: json)
+            }
+            if cmd.contains("pane list") {
+                let json =
+                    "{\"panes\":[{\"pane_id\":\"pane-agent\",\"workspace_id\":\"ws-review\","
+                    + "\"label\":\"Agent\",\"agent_status\":\"blocked\"}]}"
+                return SSHCommandResult(exitCode: 0, stdout: json)
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "")
+        }
+        mockA.onExecuteCommand = handler
+        mockB.onExecuteCommand = handler
+
+        let hostA = try Host(name: "Alpha", hostname: "alpha.test", username: "dev")
+        let hostB = try Host(name: "Beta", hostname: "beta.test", username: "dev")
+        await container.connect(to: hostA)
+        let sessionA = try XCTUnwrap(container.selectedSessionID)
+        await container.connect(to: hostB)
+        let sessionB = try XCTUnwrap(container.selectedSessionID)
+        XCTAssertEqual(container.selectedSessionID, sessionB)
+
+        let targetKey = HerdrNotificationKey(
+            sessionID: sessionA,
+            herdrSessionName: "review",
+            workspaceID: "ws-review",
+            paneID: "pane-agent"
+        )
+        let handled = await container.handleHerdrNotificationTap(userInfo: targetKey.userInfo)
+        XCTAssertTrue(handled)
+        XCTAssertEqual(container.selectedSessionID, sessionA)
+        XCTAssertEqual(container.activeHerdrSessionName, "review")
+        XCTAssertEqual(container.activeHerdrWorkspaceID, "ws-review")
+        XCTAssertEqual(container.focusedHerdrPaneKey, targetKey)
+        XCTAssertEqual(container.pendingHerdrNavigationTarget, targetKey)
+
+        container.consumePendingHerdrNavigationTarget()
+        XCTAssertNil(container.pendingHerdrNavigationTarget)
+
+        // Unknown / closed session tap must return false safely.
+        let unknownHandled = await container.handleHerdrNotificationTap(
+            HerdrNotificationKey(
+                sessionID: UUID(),
+                herdrSessionName: nil,
+                workspaceID: "ws-x",
+                paneID: "p-x"
+            )
+        )
+        XCTAssertFalse(unknownHandled)
+    }
+
+    func testHerdrNotificationStateClearedOnDisconnectAndCloseSession() async throws {
+        let mockA = MockSSHConnection()
+        let mockB = MockSSHConnection()
+        let transport = ControllableTransport()
+        transport.onConnect = { host in
+            host.hostname == "alpha.test" ? mockA : mockB
+        }
+        let spy = SpyHerdrNotificationDeliverer()
+        let container = AppContainer(
+            transport: transport,
+            reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
+            reconnectCoordinator: ReconnectCoordinator(
+                clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter
+            ),
+            herdrNotificationDeliverer: spy
+        )
+
+        let phaseA = LockedValue<Int>(0)
+        mockA.onExecuteCommand = { cmd in
+            if cmd.contains("--version") {
+                return SSHCommandResult(exitCode: 0, stdout: "herdr 0.9.5\n")
+            }
+            if cmd.contains("workspace list") {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: #"{"workspaces":[{"workspace_id":"ws-a","label":"A","pane_count":1}]}"#
+                )
+            }
+            if cmd.contains("pane list") {
+                let status = phaseA.value == 0 ? "working" : "completed"
+                let json =
+                    "{\"panes\":[{\"pane_id\":\"p-a\",\"workspace_id\":\"ws-a\","
+                    + "\"label\":\"Agent A\",\"agent_status\":\"\(status)\"}]}"
+                return SSHCommandResult(exitCode: 0, stdout: json)
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "")
+        }
+        mockB.onExecuteCommand = { cmd in
+            if cmd.contains("--version") {
+                return SSHCommandResult(exitCode: 0, stdout: "herdr 0.9.5\n")
+            }
+            if cmd.contains("workspace list") {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: #"{"workspaces":[{"workspace_id":"ws-b","label":"B","pane_count":1}]}"#
+                )
+            }
+            if cmd.contains("pane list") {
+                let json =
+                    "{\"panes\":[{\"pane_id\":\"p-b\",\"workspace_id\":\"ws-b\","
+                    + "\"label\":\"Agent B\",\"agent_status\":\"blocked\"}]}"
+                return SSHCommandResult(exitCode: 0, stdout: json)
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "")
+        }
+
+        let hostA = try Host(name: "Alpha", hostname: "alpha.test", username: "dev")
+        let hostB = try Host(name: "Beta", hostname: "beta.test", username: "dev")
+
+        await container.connect(to: hostA)
+        let sessionA = try XCTUnwrap(container.selectedSessionID)
+        await container.refreshHerdrState()
+        phaseA.value = 1
+        await container.refreshHerdrState()
+        XCTAssertEqual(container.unreadHerdrNotifications(for: sessionA).count, 1)
+
+        await container.connect(to: hostB)
+        let sessionB = try XCTUnwrap(container.selectedSessionID)
+        await container.refreshHerdrState()
+
+        await container.closeSession(id: sessionA)
+        XCTAssertTrue(container.unreadHerdrNotifications(for: sessionA).isEmpty)
+        try await eventually {
+            spy.removedSessionIDs.contains(sessionA)
+        }
+        XCTAssertFalse(spy.removedSessionIDs.contains(sessionB))
+
+        await container.disconnect()
+        try await eventually {
+            spy.removedSessionIDs.contains(sessionB)
+        }
+        XCTAssertTrue(container.unreadHerdrNotifications.isEmpty)
+    }
+
+    func testUNHerdrNotificationDelivererRequestConstructionIsPrivacySafe() {
+        let sessionID = UUID()
+        let key = HerdrNotificationKey(
+            sessionID: sessionID,
+            herdrSessionName: "review",
+            workspaceID: "ws-1",
+            paneID: "pane-2"
+        )
+        let event = HerdrNotificationEvent(
+            id: key.stableIdentifier,
+            key: key,
+            kind: .blocked,
+            title: "Prod Host - Agent needs attention",
+            body: "[review] Backend / Migrator needs attention.",
+            hostName: "Prod Host",
+            workspaceLabel: "Backend",
+            paneLabel: "Migrator",
+            timestamp: Date()
+        )
+
+        let request = UNHerdrNotificationDeliverer.makeNotificationRequest(for: event)
+        XCTAssertEqual(request.identifier, key.stableIdentifier)
+        XCTAssertEqual(request.content.title, "Prod Host - Agent needs attention")
+        XCTAssertEqual(request.content.body, "[review] Backend / Migrator needs attention.")
+        XCTAssertEqual(
+            HerdrNotificationKey(userInfo: request.content.userInfo),
+            key
+        )
     }
 }
