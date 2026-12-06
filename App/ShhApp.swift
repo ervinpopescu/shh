@@ -11,13 +11,18 @@ struct ShhApp: App {
     @StateObject private var container: AppContainer
 
     init() {
+        let rootContainer: AppContainer
         if ProcessInfo.processInfo.arguments.contains("--demo")
             || ProcessInfo.processInfo.environment["SHH_DEMO_MODE"] == "1"
         {
-            _container = StateObject(wrappedValue: AppContainer.demo())
+            rootContainer = AppContainer.demo()
         } else {
-            _container = StateObject(wrappedValue: AppContainer())
+            rootContainer = AppContainer()
         }
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil {
+            rootContainer.liveActivityManager.endAll()
+        }
+        _container = StateObject(wrappedValue: rootContainer)
     }
 
     var body: some Scene {
