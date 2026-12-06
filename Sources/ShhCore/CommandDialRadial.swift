@@ -29,6 +29,8 @@ public struct DialRadialLayout: Equatable, Sendable {
     /// viewport's physical dimensions or with a search radius.
     public static let maximumGeometryCandidates = 12
     public static let minimumTargetDimension: CGFloat = 44
+    /// Keep >= 1pt between adjacent cards and the hub so Retina pixel rounding never causes subpixel overlap.
+    private static let minimumTargetSeparation: CGFloat = 1
 
     public let center: CGPoint
     public let orbitRadius: CGFloat
@@ -96,9 +98,12 @@ public struct DialRadialLayout: Equatable, Sendable {
             }
             if hubRadius > 0 {
                 let rectangle = rectangles[index]
-                let nearestX = min(max(center.x, rectangle.minX), rectangle.maxX)
-                let nearestY = min(max(center.y, rectangle.minY), rectangle.maxY)
-                if hypot(nearestX - center.x, nearestY - center.y) < hubRadius {
+                let hubRect = CGRect(
+                    x: center.x - hubRadius,
+                    y: center.y - hubRadius,
+                    width: hubRadius * 2,
+                    height: hubRadius * 2)
+                if rectangle.intersects(hubRect) {
                     return false
                 }
             }
@@ -111,7 +116,8 @@ public struct DialRadialLayout: Equatable, Sendable {
     /// the hub to remain visible when a child fan uses this center.
     public func fits(
         in bounds: CGSize, safeAreaInsets: DialLayoutInsets = DialLayoutInsets(),
-        hubRadius: CGFloat = 0, requireSeparatedTargets: Bool = true
+        hubRadius: CGFloat = 0, requireSeparatedTargets: Bool = true,
+        targetsBecomeHubs: Bool = true
     ) -> Bool {
         guard !requireSeparatedTargets || hasSeparatedTargets(hubRadius: hubRadius) else {
             return false
@@ -121,7 +127,7 @@ public struct DialRadialLayout: Equatable, Sendable {
             center.y >= safeAreaInsets.top + hubRadius,
             center.y <= bounds.height - safeAreaInsets.bottom - hubRadius
         else { return false }
-        if hubRadius > 0 {
+        if targetsBecomeHubs && hubRadius > 0 {
             guard
                 positions.allSatisfy({ point in
                     point.x >= safeAreaInsets.leading + hubRadius
@@ -160,6 +166,47 @@ public struct DialRadialLayout: Equatable, Sendable {
             }?.offset
     }
 
+    /// Maps a drag point outside the central hub to the nearest spoke by direct
+    /// card hit or angular-sector ray projection, enabling magnetic highlighting
+    /// before the pointer reaches the card radius.
+    public func spokeIndex(for point: CGPoint) -> Int? {
+        guard count > 0 else { return nil }
+        let dx = point.x - center.x
+        let dy = point.y - center.y
+        let distance = hypot(dx, dy)
+        guard distance > itemRadius * 1.15 else { return nil }
+        if let direct = index(at: point) {
+            return direct
+        }
+        let pointerAngle = atan2(dy, dx)
+        let spokeAngles = positions.map { atan2($0.y - center.y, $0.x - center.x) }
+        var minimumGap = CGFloat.pi
+        if spokeAngles.count > 1 {
+            for first in spokeAngles.indices {
+                for second in spokeAngles.indices where second > first {
+                    let gap = abs(
+                        atan2(
+                            sin(spokeAngles[second] - spokeAngles[first]),
+                            cos(spokeAngles[second] - spokeAngles[first])))
+                    if gap > 0.001 {
+                        minimumGap = min(minimumGap, gap)
+                    }
+                }
+            }
+        }
+        let maximumDelta = spokeAngles.count > 1 ? max(0.45, minimumGap * 0.68) : 0.65
+        var bestIndex: Int?
+        var bestDelta = CGFloat.greatestFiniteMagnitude
+        for (index, angle) in spokeAngles.enumerated() {
+            let delta = abs(atan2(sin(pointerAngle - angle), cos(pointerAngle - angle)))
+            if delta <= maximumDelta, delta < bestDelta {
+                bestDelta = delta
+                bestIndex = index
+            }
+        }
+        return bestIndex
+    }
+
     public static func corner(
         center: CGPoint, radius: CGFloat, itemRadius: CGFloat,
         itemSize: CGSize? = nil, count: Int, placement: CommandDialPlacement
@@ -193,11 +240,9 @@ public struct DialRadialLayout: Equatable, Sendable {
 
     /// Creates a corner arc whose rectangular targets fit inside the viewport.
     ///
-    /// This is a bounded geometry solver, not a pixel/radius search. It tries
-    /// twelve deterministic span/offset combinations and derives the smallest
-    /// orbit that can separate the rendered rectangles. If separation is
-    /// impossible in the measured viewport, the best in-bounds candidate is a
-    /// stable overlap fallback rather than an unbounded search.
+    /// Always solves a true uniform-radius radial arc first via the bounded
+    /// 12-candidate solver across spans up to 180 degrees. A non-radial
+    /// separated fan is used only when no uniform-radius arc can fit.
     public static func cornerFitting(
         center: CGPoint, preferredRadius: CGFloat, minimumRadius: CGFloat,
         itemRadius: CGFloat, itemSize: CGSize, count: Int,
@@ -206,37 +251,48 @@ public struct DialRadialLayout: Equatable, Sendable {
         requireSeparatedTargets: Bool = false
     ) -> Self {
         let actualCount = max(1, count)
-        if requireSeparatedTargets,
-            let separated = separatedFan(
-                center: center, itemRadius: itemRadius, itemSize: itemSize,
-                count: actualCount, placement: placement, bounds: bounds,
-                safeAreaInsets: safeAreaInsets)
-        {
-            return separated
-        }
         let baseStart: CGFloat = placement == .leading ? 0 : .pi
         let direction: CGFloat = placement == .leading ? -1 : 1
         let baseSpan = min(1.45, max(0.68, CGFloat(actualCount - 1) * 0.34))
-        let spans = [baseSpan, max(baseSpan, 1.9), 2.5, .pi]
-        let offsets = [CGFloat.zero, direction * 0.18, direction * 0.36]
+        let spans = [baseSpan, max(baseSpan, 1.54), 2.1, .pi]
+        let offsets = [CGFloat.zero, -direction * 0.10, direction * 0.24]
         let normalizedSize = CGSize(
             width: max(minimumTargetDimension, itemSize.width),
             height: max(minimumTargetDimension, itemSize.height))
-        let candidates = Array(offsets.enumerated().flatMap { offsetIndex, offset in
-            spans.enumerated().map { spanIndex, span in
-                let start = baseStart + offset
-                let end = start + direction * span
-                return boundedCandidate(
-                    GeometryRequest(
-                        center: center, preferredRadius: preferredRadius,
-                        minimumRadius: minimumRadius, itemRadius: itemRadius,
-                        itemSize: normalizedSize, count: actualCount,
-                        startAngle: start, endAngle: end, bounds: bounds,
-                        safeAreaInsets: safeAreaInsets,
-                        requireSeparatedTargets: requireSeparatedTargets),
-                    scoreBias: CGFloat(spanIndex) * 18 + CGFloat(offsetIndex) * 18)
+        let candidates = Array(
+            offsets.enumerated().flatMap { offsetIndex, offset in
+                spans.enumerated().map { spanIndex, span in
+                    let start = baseStart + offset
+                    let end = start + direction * span
+                    return boundedCandidate(
+                        GeometryRequest(
+                            center: center, preferredRadius: preferredRadius,
+                            minimumRadius: minimumRadius, itemRadius: itemRadius,
+                            itemSize: normalizedSize, count: actualCount,
+                            startAngle: start, endAngle: end, bounds: bounds,
+                            safeAreaInsets: safeAreaInsets,
+                            requireSeparatedTargets: requireSeparatedTargets,
+                            targetsBecomeHubs: true),
+                        scoreBias: CGFloat(spanIndex) * 18 + CGFloat(offsetIndex) * 18)
+                }
+            }.prefix(maximumGeometryCandidates))
+        if requireSeparatedTargets {
+            let angularValid = candidates.filter {
+                $0.layout.fits(
+                    in: bounds, safeAreaInsets: safeAreaInsets, hubRadius: itemRadius,
+                    requireSeparatedTargets: true)
             }
-        }.prefix(maximumGeometryCandidates))
+            if let best = angularValid.min(by: { $0.score < $1.score }) {
+                return best.layout
+            }
+            if let separated = separatedFan(
+                center: center, itemRadius: itemRadius, itemSize: normalizedSize,
+                count: actualCount, placement: placement, bounds: bounds,
+                safeAreaInsets: safeAreaInsets)
+            {
+                return separated
+            }
+        }
         return selectCandidate(
             candidates, bounds: bounds,
             safeAreaInsets: safeAreaInsets, hubRadius: itemRadius,
@@ -247,26 +303,19 @@ public struct DialRadialLayout: Equatable, Sendable {
                 placement: placement))
     }
 
-    /// Creates a fan around a selected parent. The fan points toward the
-    /// viewport interior and uses the same bounded solver as root geometry.
+    /// Creates a fan around a selected parent. Always solves a true uniform-radius
+    /// radial arc first before falling back to a non-radial separated layout.
     public static func inwardFan(
         center: CGPoint, preferredRadius: CGFloat, itemRadius: CGFloat,
         itemSize: CGSize? = nil, count: Int, placement: CommandDialPlacement,
         bounds: CGSize, safeAreaInsets: DialLayoutInsets = DialLayoutInsets(),
-        requireSeparatedTargets: Bool = false
+        requireSeparatedTargets: Bool = false,
+        targetsBecomeHubs: Bool = true
     ) -> Self {
         let requestedSize = itemSize ?? CGSize(width: itemRadius * 2, height: itemRadius * 2)
         let size = CGSize(
             width: max(minimumTargetDimension, requestedSize.width),
             height: max(minimumTargetDimension, requestedSize.height))
-        if requireSeparatedTargets,
-            let separated = separatedFan(
-                center: center, itemRadius: itemRadius, itemSize: size,
-                count: count, placement: placement, bounds: bounds,
-                safeAreaInsets: safeAreaInsets)
-        {
-            return separated
-        }
         guard count > 0 else {
             return Self(
                 center: center, orbitRadius: 0, itemRadius: itemRadius, itemSize: size,
@@ -278,28 +327,58 @@ public struct DialRadialLayout: Equatable, Sendable {
             y: max(safeAreaInsets.top + size.height, bounds.height * 0.45))
         let inwardAngle = atan2(target.y - center.y, target.x - center.x)
         let baseSpan = min(1.45, max(0.68, CGFloat(count - 1) * 0.34))
-        let spans = [baseSpan, max(baseSpan, 1.9), 2.5, .pi]
+        let spans = [baseSpan, max(baseSpan, 1.54), 2.2, .pi]
         let offsets: [CGFloat] = [-0.36, 0, 0.36]
-        let candidates = Array(offsets.enumerated().flatMap { offsetIndex, offset in
-            spans.enumerated().map { spanIndex, span in
-                boundedCandidate(
-                    GeometryRequest(
-                        center: center, preferredRadius: preferredRadius,
-                        minimumRadius: max(itemRadius, hypot(size.width / 2, size.height / 2)),
-                        itemRadius: itemRadius, itemSize: size, count: count,
-                        startAngle: inwardAngle + offset - span / 2,
-                        endAngle: inwardAngle + offset + span / 2,
-                        bounds: bounds, safeAreaInsets: safeAreaInsets,
-                        requireSeparatedTargets: requireSeparatedTargets),
-                    scoreBias: CGFloat(spanIndex) * 18 + CGFloat(offsetIndex) * 18)
+        let candidates = Array(
+            offsets.enumerated().flatMap { offsetIndex, offset in
+                spans.enumerated().map { spanIndex, span in
+                    boundedCandidate(
+                        GeometryRequest(
+                            center: center, preferredRadius: preferredRadius,
+                            minimumRadius: max(
+                                itemRadius, hypot(size.width / 2, size.height / 2)),
+                            itemRadius: itemRadius, itemSize: size, count: count,
+                            startAngle: inwardAngle + offset - span / 2,
+                            endAngle: inwardAngle + offset + span / 2,
+                            bounds: bounds, safeAreaInsets: safeAreaInsets,
+                            requireSeparatedTargets: requireSeparatedTargets,
+                            targetsBecomeHubs: targetsBecomeHubs),
+                        scoreBias: CGFloat(spanIndex) * 18 + CGFloat(offsetIndex) * 18)
+                }
+            }.prefix(maximumGeometryCandidates))
+        if requireSeparatedTargets {
+            let angularValid = candidates.filter {
+                $0.layout.fits(
+                    in: bounds, safeAreaInsets: safeAreaInsets, hubRadius: itemRadius,
+                    requireSeparatedTargets: true, targetsBecomeHubs: targetsBecomeHubs)
             }
-        }.prefix(maximumGeometryCandidates))
+            if let best = angularValid.min(by: { $0.score < $1.score }) {
+                return best.layout
+            }
+            if let extended = extendedInwardAngular(
+                center: center, preferredRadius: preferredRadius, itemRadius: itemRadius,
+                itemSize: size, count: count, inwardAngle: inwardAngle,
+                bounds: bounds, safeAreaInsets: safeAreaInsets,
+                targetsBecomeHubs: targetsBecomeHubs)
+            {
+                return extended
+            }
+            if let separated = separatedFan(
+                center: center, itemRadius: itemRadius, itemSize: size,
+                count: count, placement: placement, bounds: bounds,
+                safeAreaInsets: safeAreaInsets, targetsBecomeHubs: targetsBecomeHubs)
+            {
+                return separated
+            }
+        }
         return selectCandidate(
             candidates, bounds: bounds,
             safeAreaInsets: safeAreaInsets, hubRadius: itemRadius,
             requireSeparatedTargets: requireSeparatedTargets,
+            targetsBecomeHubs: targetsBecomeHubs,
             fallback: Self(
-                center: center, orbitRadius: max(itemRadius, hypot(size.width / 2, size.height / 2)),
+                center: center,
+                orbitRadius: max(itemRadius, hypot(size.width / 2, size.height / 2)),
                 itemRadius: itemRadius, itemSize: size,
                 startAngle: inwardAngle - baseSpan / 2,
                 endAngle: inwardAngle + baseSpan / 2, count: count))
@@ -322,6 +401,7 @@ public struct DialRadialLayout: Equatable, Sendable {
         let bounds: CGSize
         let safeAreaInsets: DialLayoutInsets
         let requireSeparatedTargets: Bool
+        let targetsBecomeHubs: Bool
     }
 
     private static func boundedCandidate(
@@ -339,25 +419,28 @@ public struct DialRadialLayout: Equatable, Sendable {
         let safeAreaInsets = request.safeAreaInsets
         let halfWidth = itemSize.width / 2
         let halfHeight = itemSize.height / 2
-        let minimumX = max(safeAreaInsets.leading + halfWidth, safeAreaInsets.leading + itemRadius)
-        let maximumX = min(
-            bounds.width - safeAreaInsets.trailing - halfWidth,
-            bounds.width - safeAreaInsets.trailing - itemRadius)
-        let minimumY = max(safeAreaInsets.top + halfHeight, safeAreaInsets.top + itemRadius)
-        let maximumY = min(
-            bounds.height - safeAreaInsets.bottom - halfHeight,
-            bounds.height - safeAreaInsets.bottom - itemRadius)
+        let centerEdgeX = request.targetsBecomeHubs ? max(halfWidth, itemRadius) : halfWidth
+        let centerEdgeY = request.targetsBecomeHubs ? max(halfHeight, itemRadius) : halfHeight
+        let minimumX = safeAreaInsets.leading + centerEdgeX
+        let maximumX = bounds.width - safeAreaInsets.trailing - centerEdgeX
+        let minimumY = safeAreaInsets.top + centerEdgeY
+        let maximumY = bounds.height - safeAreaInsets.bottom - centerEdgeY
         let maximumRadius = maximumOrbitRadius(
             center: center, startAngle: startAngle, endAngle: endAngle, count: count,
             minimumX: minimumX, maximumX: maximumX, minimumY: minimumY, maximumY: maximumY)
 
-        let separationRadius = request.requireSeparatedTargets
-            ? minimumAxisAlignedSeparationRadius(startAngle: startAngle, endAngle: endAngle,
+        let separationRadius =
+            request.requireSeparatedTargets
+            ? minimumAxisAlignedSeparationRadius(
+                startAngle: startAngle, endAngle: endAngle,
                 count: count, itemSize: itemSize) : 0
-        let hubClearanceRadius = request.requireSeparatedTargets
-            ? minimumHubClearanceRadius(startAngle: startAngle, endAngle: endAngle, count: count,
+        let hubClearanceRadius =
+            request.requireSeparatedTargets
+            ? minimumHubClearanceRadius(
+                startAngle: startAngle, endAngle: endAngle, count: count,
                 itemSize: itemSize, hubRadius: itemRadius) : 0
-        let requiredRadius = request.requireSeparatedTargets
+        let requiredRadius =
+            request.requireSeparatedTargets
             ? max(minimumRadius, separationRadius, hubClearanceRadius)
             : minimumRadius
         let radius = min(max(requiredRadius, preferredRadius), maximumRadius)
@@ -380,13 +463,15 @@ public struct DialRadialLayout: Equatable, Sendable {
             let angle = count > 1 ? startAngle + CGFloat(index) * step : (startAngle + endAngle) / 2
             let unit = CGPoint(x: cos(angle), y: sin(angle))
             if abs(unit.x) > 0.0001 {
-                let bound = unit.x > 0
+                let bound =
+                    unit.x > 0
                     ? (maximumX - center.x) / unit.x
                     : (minimumX - center.x) / unit.x
                 maximumRadius = min(maximumRadius, bound)
             }
             if abs(unit.y) > 0.0001 {
-                let bound = unit.y > 0
+                let bound =
+                    unit.y > 0
                     ? (maximumY - center.y) / unit.y
                     : (minimumY - center.y) / unit.y
                 maximumRadius = min(maximumRadius, bound)
@@ -398,12 +483,13 @@ public struct DialRadialLayout: Equatable, Sendable {
     private static func selectCandidate(
         _ candidates: [GeometryCandidate], bounds: CGSize,
         safeAreaInsets: DialLayoutInsets, hubRadius: CGFloat,
-        requireSeparatedTargets: Bool, fallback: Self
+        requireSeparatedTargets: Bool, targetsBecomeHubs: Bool = true, fallback: Self
     ) -> Self {
         let valid = candidates.filter {
             $0.layout.fits(
                 in: bounds, safeAreaInsets: safeAreaInsets, hubRadius: hubRadius,
-                requireSeparatedTargets: requireSeparatedTargets)
+                requireSeparatedTargets: requireSeparatedTargets,
+                targetsBecomeHubs: targetsBecomeHubs)
         }
         if let best = valid.min(by: { $0.score < $1.score }) {
             return best.layout
@@ -415,7 +501,7 @@ public struct DialRadialLayout: Equatable, Sendable {
         if let best = candidates.filter({
             $0.layout.fits(
                 in: bounds, safeAreaInsets: safeAreaInsets, hubRadius: hubRadius,
-                requireSeparatedTargets: false)
+                requireSeparatedTargets: false, targetsBecomeHubs: targetsBecomeHubs)
         }).min(by: { $0.score < $1.score }) {
             return best.layout
         }
@@ -427,18 +513,19 @@ public struct DialRadialLayout: Equatable, Sendable {
     /// a leaf action. The view keeps taps and release-to-activate separate.
     public func levelTransition(
         from previous: CGPoint, to location: CGPoint,
-        selectedGroup: Bool, hasParent: Bool
+        selectedGroup: Bool, hasParent: Bool, isBackArmed: Bool = true
     ) -> DialLevelTransition? {
         let oldDistance = hypot(previous.x - center.x, previous.y - center.y)
         let newDistance = hypot(location.x - center.x, location.y - center.y)
-        if hasParent && oldDistance > itemRadius * 1.15
+        if isBackArmed && hasParent && oldDistance > itemRadius * 1.15
             && newDistance <= itemRadius * 1.15
         {
             return .back
         }
-        if selectedGroup && oldDistance <= orbitRadius + itemRadius * 1.15
-            && newDistance > orbitRadius + itemRadius * 1.15
-        {
+        let outerInset = max(
+            18, min(itemRadius * 1.15, min(itemSize.width, itemSize.height) * 0.48))
+        let enterRadius = orbitRadius + outerInset
+        if selectedGroup && oldDistance <= enterRadius && newDistance > enterRadius {
             return .enter
         }
         return nil
@@ -446,8 +533,49 @@ public struct DialRadialLayout: Equatable, Sendable {
 
 }
 
-private extension DialRadialLayout {
-    static func angularFan(
+extension DialRadialLayout {
+    fileprivate static func extendedInwardAngular(
+        center: CGPoint, preferredRadius: CGFloat, itemRadius: CGFloat,
+        itemSize: CGSize, count: Int, inwardAngle: CGFloat,
+        bounds: CGSize, safeAreaInsets: DialLayoutInsets,
+        targetsBecomeHubs: Bool = true
+    ) -> Self? {
+        let usableCenter = CGPoint(
+            x: (safeAreaInsets.leading + bounds.width - safeAreaInsets.trailing) / 2,
+            y: (safeAreaInsets.top + bounds.height - safeAreaInsets.bottom) / 2)
+        let dx = usableCenter.x - center.x
+        let dy = usableCenter.y - center.y
+        var headings: [CGFloat] = [inwardAngle]
+        if hypot(dx, dy) > 0.001 { headings.append(atan2(dy, dx)) }
+        headings.append(contentsOf: [0, .pi, .pi / 2, -.pi / 2])
+        let spans: [CGFloat] = [1.54, 2.1, .pi, 3.66, 4.19]
+        let minimumRadius = max(itemRadius, hypot(itemSize.width / 2, itemSize.height / 2))
+        var best: GeometryCandidate?
+        for (headingIndex, heading) in headings.enumerated() {
+            for (spanIndex, span) in spans.enumerated() {
+                let candidate = boundedCandidate(
+                    GeometryRequest(
+                        center: center, preferredRadius: preferredRadius,
+                        minimumRadius: minimumRadius, itemRadius: itemRadius,
+                        itemSize: itemSize, count: count,
+                        startAngle: heading - span / 2, endAngle: heading + span / 2,
+                        bounds: bounds, safeAreaInsets: safeAreaInsets,
+                        requireSeparatedTargets: true,
+                        targetsBecomeHubs: targetsBecomeHubs),
+                    scoreBias: CGFloat(spanIndex) * 18 + CGFloat(headingIndex) * 12)
+                guard
+                    candidate.layout.fits(
+                        in: bounds, safeAreaInsets: safeAreaInsets, hubRadius: itemRadius,
+                        requireSeparatedTargets: true, targetsBecomeHubs: targetsBecomeHubs)
+                else { continue }
+                if best == nil || candidate.score < best!.score {
+                    best = candidate
+                }
+            }
+        }
+        return best?.layout
+    }
+    fileprivate static func angularFan(
         center: CGPoint, itemRadius: CGFloat, itemSize: CGSize, count: Int,
         bounds: CGSize, safeAreaInsets: DialLayoutInsets,
         minimumX: CGFloat, maximumX: CGFloat, minimumY: CGFloat, maximumY: CGFloat,
@@ -486,16 +614,18 @@ private extension DialRadialLayout {
             positions: positions)
     }
 
-    static func separatedFan(
+    fileprivate static func separatedFan(
         center: CGPoint, itemRadius: CGFloat, itemSize: CGSize, count: Int,
-        placement: CommandDialPlacement, bounds: CGSize, safeAreaInsets: DialLayoutInsets
+        placement: CommandDialPlacement, bounds: CGSize, safeAreaInsets: DialLayoutInsets,
+        targetsBecomeHubs: Bool = true
     ) -> Self? {
         guard count > 0 else { return nil }
         if placement == .trailing {
             return mirroredTrailingFan(
                 FanRequest(
                     center: center, itemRadius: itemRadius, itemSize: itemSize,
-                    count: count, bounds: bounds, safeAreaInsets: safeAreaInsets))
+                    count: count, bounds: bounds, safeAreaInsets: safeAreaInsets,
+                    targetsBecomeHubs: targetsBecomeHubs))
         }
         let halfWidth = itemSize.width / 2
         let halfHeight = itemSize.height / 2
@@ -503,10 +633,16 @@ private extension DialRadialLayout {
         let maximumX = bounds.width - safeAreaInsets.trailing - halfWidth
         let minimumY = safeAreaInsets.top + halfHeight
         let maximumY = bounds.height - safeAreaInsets.bottom - halfHeight
-        let minimumCenterX = max(minimumX, safeAreaInsets.leading + itemRadius)
-        let maximumCenterX = min(maximumX, bounds.width - safeAreaInsets.trailing - itemRadius)
-        let minimumCenterY = max(minimumY, safeAreaInsets.top + itemRadius)
-        let maximumCenterY = min(maximumY, bounds.height - safeAreaInsets.bottom - itemRadius)
+        let minimumCenterX =
+            targetsBecomeHubs ? max(minimumX, safeAreaInsets.leading + itemRadius) : minimumX
+        let maximumCenterX =
+            targetsBecomeHubs
+            ? min(maximumX, bounds.width - safeAreaInsets.trailing - itemRadius) : maximumX
+        let minimumCenterY =
+            targetsBecomeHubs ? max(minimumY, safeAreaInsets.top + itemRadius) : minimumY
+        let maximumCenterY =
+            targetsBecomeHubs
+            ? min(maximumY, bounds.height - safeAreaInsets.bottom - itemRadius) : maximumY
         guard minimumX <= maximumX, minimumY <= maximumY,
             minimumCenterX <= maximumCenterX, minimumCenterY <= maximumCenterY
         else { return nil }
@@ -523,10 +659,11 @@ private extension DialRadialLayout {
             bounds: bounds, safeAreaInsets: safeAreaInsets,
             minimumX: minimumX, maximumX: maximumX, minimumY: minimumY, maximumY: maximumY,
             minimumCenterY: minimumCenterY, maximumCenterY: maximumCenterY,
-            availableInteriorX: availableInteriorX), angular.fits(
+            availableInteriorX: availableInteriorX),
+            angular.fits(
                 in: bounds, safeAreaInsets: safeAreaInsets,
-                hubRadius: itemRadius, requireSeparatedTargets: true),
-            angular.hasRectangularHubClearance(radius: itemRadius)
+                hubRadius: itemRadius, requireSeparatedTargets: true,
+                targetsBecomeHubs: targetsBecomeHubs)
         {
             return angular
         }
@@ -534,7 +671,8 @@ private extension DialRadialLayout {
         let gap = max(1, min(itemRadius * 0.12, min(halfWidth, halfHeight) * 0.25))
         let nearHubX = center.x + direction * (itemRadius + halfWidth + gap)
         let horizontalLastX = nearHubX + direction * CGFloat(count - 1) * (itemSize.width + gap)
-        let horizontalFits = direction > 0
+        let horizontalFits =
+            direction > 0
             ? horizontalLastX + halfWidth <= maximumX
             : horizontalLastX - halfWidth >= minimumX
         let aboveHubMaximumY = center.y - itemRadius - halfHeight - gap
@@ -557,7 +695,8 @@ private extension DialRadialLayout {
         let heading = atan2(headingTarget.y - center.y, headingTarget.x - center.x)
         let amplitude = min(
             max(3, halfHeight * 0.35), max(0, (maximumY - minimumY) * 0.18))
-        let baseline = horizontalFits
+        let baseline =
+            horizontalFits
             ? center.y - itemRadius * 0.82
             : aboveHubMaximumY - amplitude / 2
         let curveCenter = min(
@@ -580,7 +719,7 @@ private extension DialRadialLayout {
             positions: positions)
         return layout.fits(
             in: bounds, safeAreaInsets: safeAreaInsets, hubRadius: itemRadius,
-            requireSeparatedTargets: true) ? layout : nil
+            requireSeparatedTargets: true, targetsBecomeHubs: targetsBecomeHubs) ? layout : nil
     }
 
     private struct FanRequest {
@@ -590,6 +729,7 @@ private extension DialRadialLayout {
         let count: Int
         let bounds: CGSize
         let safeAreaInsets: DialLayoutInsets
+        let targetsBecomeHubs: Bool
     }
 
     private static func mirroredTrailingFan(_ request: FanRequest) -> Self? {
@@ -600,10 +740,12 @@ private extension DialRadialLayout {
             trailing: request.safeAreaInsets.leading)
         let mirroredCenter = CGPoint(
             x: request.bounds.width - request.center.x, y: request.center.y)
-        guard let mirrored = separatedFan(
-            center: mirroredCenter, itemRadius: request.itemRadius,
-            itemSize: request.itemSize, count: request.count, placement: .leading,
-            bounds: request.bounds, safeAreaInsets: mirroredInsets)
+        guard
+            let mirrored = separatedFan(
+                center: mirroredCenter, itemRadius: request.itemRadius,
+                itemSize: request.itemSize, count: request.count, placement: .leading,
+                bounds: request.bounds, safeAreaInsets: mirroredInsets,
+                targetsBecomeHubs: request.targetsBecomeHubs)
         else { return nil }
         let reflectedPositions = mirrored.positions.map {
             CGPoint(x: request.bounds.width - $0.x, y: $0.y)
@@ -615,17 +757,7 @@ private extension DialRadialLayout {
             endAngle: .pi - mirrored.endAngle, positions: reflectedPositions)
     }
 
-    func hasRectangularHubClearance(radius: CGFloat) -> Bool {
-        let hub = CGRect(
-            x: center.x - radius, y: center.y - radius,
-            width: radius * 2, height: radius * 2)
-        return positions.indices.allSatisfy { index in
-            guard let rectangle = targetRect(at: index) else { return false }
-            return !rectangle.intersects(hub)
-        }
-    }
-
-    init(
+    fileprivate init(
         center: CGPoint, orbitRadius: CGFloat, itemRadius: CGFloat,
         itemSize: CGSize, startAngle: CGFloat, endAngle: CGFloat,
         positions: [CGPoint]
@@ -640,19 +772,19 @@ private extension DialRadialLayout {
         self.positionOverrides = positions
     }
 
-    func point(atAngle angle: CGFloat) -> CGPoint {
+    fileprivate func point(atAngle angle: CGFloat) -> CGPoint {
         CGPoint(
             x: center.x + cos(angle) * orbitRadius,
             y: center.y + sin(angle) * orbitRadius)
     }
 
-    func distanceSquared(from lhs: CGPoint, to rhs: CGPoint) -> CGFloat {
+    fileprivate func distanceSquared(from lhs: CGPoint, to rhs: CGPoint) -> CGFloat {
         let dx = lhs.x - rhs.x
         let dy = lhs.y - rhs.y
         return dx * dx + dy * dy
     }
 
-    static func minimumAxisAlignedSeparationRadius(
+    fileprivate static func minimumAxisAlignedSeparationRadius(
         startAngle: CGFloat, endAngle: CGFloat, count: Int, itemSize: CGSize
     ) -> CGFloat {
         guard count > 1 else { return 0 }
@@ -664,15 +796,21 @@ private extension DialRadialLayout {
                 let secondAngle = startAngle + CGFloat(second) * step
                 let xDelta = abs(cos(firstAngle) - cos(secondAngle))
                 let yDelta = abs(sin(firstAngle) - sin(secondAngle))
-                let xRadius = xDelta > 0 ? itemSize.width / xDelta : .greatestFiniteMagnitude
-                let yRadius = yDelta > 0 ? itemSize.height / yDelta : .greatestFiniteMagnitude
+                let xRadius =
+                    xDelta > 0
+                    ? (itemSize.width + minimumTargetSeparation) / xDelta
+                    : .greatestFiniteMagnitude
+                let yRadius =
+                    yDelta > 0
+                    ? (itemSize.height + minimumTargetSeparation) / yDelta
+                    : .greatestFiniteMagnitude
                 required = max(required, min(xRadius, yRadius))
             }
         }
         return required
     }
 
-    static func minimumHubClearanceRadius(
+    fileprivate static func minimumHubClearanceRadius(
         startAngle: CGFloat, endAngle: CGFloat, count: Int,
         itemSize: CGSize, hubRadius: CGFloat
     ) -> CGFloat {
@@ -680,7 +818,8 @@ private extension DialRadialLayout {
         let step = count > 1 ? (endAngle - startAngle) / CGFloat(count - 1) : 0
         var required: CGFloat = 0
         for index in 0..<count {
-            let angle = count > 1
+            let angle =
+                count > 1
                 ? startAngle + CGFloat(index) * step : (startAngle + endAngle) / 2
             required = max(
                 required,
@@ -691,29 +830,19 @@ private extension DialRadialLayout {
         return required
     }
 
-    static func hubClearanceRadius(
+    fileprivate static func hubClearanceRadius(
         angle: CGFloat, halfWidth: CGFloat, halfHeight: CGFloat, hubRadius: CGFloat
     ) -> CGFloat {
         let cosine = abs(cos(angle))
         let sine = abs(sin(angle))
-        var candidates: [CGFloat] = []
-        if cosine > 0 {
-            let radius = (hubRadius + halfWidth) / cosine
-            if radius * sine <= halfHeight { candidates.append(radius) }
-        }
-        if sine > 0 {
-            let radius = (hubRadius + halfHeight) / sine
-            if radius * cosine <= halfWidth { candidates.append(radius) }
-        }
-        let projection = cosine * halfWidth + sine * halfHeight
-        let discriminant = projection * projection - halfWidth * halfWidth
-            - halfHeight * halfHeight + hubRadius * hubRadius
-        if discriminant >= 0 {
-            let radius = projection + sqrt(discriminant)
-            if radius * cosine >= halfWidth && radius * sine >= halfHeight {
-                candidates.append(radius)
-            }
-        }
-        return candidates.min() ?? .greatestFiniteMagnitude
+        let xRadius =
+            cosine > 0.000001
+            ? (hubRadius + minimumTargetSeparation + halfWidth) / cosine
+            : .greatestFiniteMagnitude
+        let yRadius =
+            sine > 0.000001
+            ? (hubRadius + minimumTargetSeparation + halfHeight) / sine
+            : .greatestFiniteMagnitude
+        return min(xRadius, yRadius)
     }
 }

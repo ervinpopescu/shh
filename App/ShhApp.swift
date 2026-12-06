@@ -1727,6 +1727,23 @@ struct SessionView: View {
                     terminalSurfaceArea
                 }
 
+                // Keep the trigger mounted across open transitions so an active
+                // DragGesture starting on the trigger stays alive continuously.
+                CommandDialTrigger(
+                    isOpen: $isCommandDialOpen,
+                    size: container.commandDialPreferences.size,
+                    placement: container.commandDialPreferences.placement,
+                    terminalTheme: container.terminalTheme,
+                    onOpen: openCommandDial,
+                    onClose: dismissCommandDial,
+                    onDrag: { commandDialTriggerDrag = $0 }
+                )
+                .padding(.horizontal, 8)
+                .padding(.bottom, 12)
+                .opacity(isCommandDialOpen ? 0 : 1)
+                .allowsHitTesting(!isCommandDialOpen)
+                .accessibilityHidden(isCommandDialOpen)
+
                 if isCommandDialOpen {
                     CommandDialSurface(
                         model: commandDialModel,
@@ -1747,18 +1764,6 @@ struct SessionView: View {
                         // contract is zero rather than a second window-safe-area reservation.
                         surfaceLocalSafeAreaInsets: EdgeInsets()
                     )
-                } else {
-                    CommandDialTrigger(
-                        isOpen: $isCommandDialOpen,
-                        size: container.commandDialPreferences.size,
-                        placement: container.commandDialPreferences.placement,
-                        terminalTheme: container.terminalTheme,
-                        onOpen: openCommandDial,
-                        onClose: dismissCommandDial,
-                        onDrag: { commandDialTriggerDrag = $0 }
-                    )
-                    .padding(.horizontal, 8)
-                    .padding(.bottom, 12)
                 }
             }
 

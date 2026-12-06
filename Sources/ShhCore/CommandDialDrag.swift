@@ -86,3 +86,147 @@ public struct CommandDialDrag: Equatable, Sendable {
         return parent
     }
 }
+
+public enum CommandDialPullOutcome: Equatable, Sendable {
+    case none
+    case highlighted(nodeID: String?)
+    case boundary
+    case navigated(nodeID: String)
+    case backed(restoredNodeID: String?)
+    case dispatched(DialNode)
+}
+
+/// Shared continuous pull-into-action state machine for the radial dial.
+/// Supports dragging from the closed trigger or open hub through multiple
+/// submenu levels and releasing on a highlighted action in one motion.
+public struct CommandDialPullSession: Equatable, Sendable {
+    public private(set) var highlightedNodeID: String?
+    public private(set) var lastHighlightedNodeID: String?
+    public private(set) var previousLocation: CGPoint?
+    public private(set) var pointerLocation: CGPoint?
+    public private(set) var isBackArmed = false
+
+    public init() {}
+
+    public mutating func reset() {
+        highlightedNodeID = nil
+        lastHighlightedNodeID = nil
+        previousLocation = nil
+        pointerLocation = nil
+        isBackArmed = false
+    }
+
+    public mutating func syncHighlight(to nodeID: String?) {
+        highlightedNodeID = nodeID
+        lastHighlightedNodeID = nodeID
+        isBackArmed = false
+    }
+
+    public mutating func process(
+        point: CGPoint, ended: Bool, layout: DialRadialLayout,
+        nodes: [DialNode], navigation: inout CommandDialNavigation
+    ) -> CommandDialPullOutcome {
+        let previous = previousLocation ?? point
+        previousLocation = point
+        pointerLocation = ended ? nil : point
+
+        var selectedGroup = nodes.first { $0.id == highlightedNodeID }
+        if selectedGroup == nil,
+            hypot(previous.x - layout.center.x, previous.y - layout.center.y)
+                > layout.itemRadius * 1.15,
+            let priorIndex = layout.spokeIndex(for: previous),
+            nodes.indices.contains(priorIndex),
+            nodes[priorIndex].isEnabled
+        {
+            selectedGroup = nodes[priorIndex]
+        }
+
+        let transition = layout.levelTransition(
+            from: previous, to: point,
+            selectedGroup: selectedGroup?.isEnabled == true
+                && !(selectedGroup?.children.isEmpty ?? true),
+            hasParent: !navigation.path.isEmpty,
+            isBackArmed: isBackArmed)
+        switch transition {
+        case .enter:
+            guard let selectedGroup,
+                nodes.contains(where: { $0.id == selectedGroup.id }),
+                case .navigated(let nodeID) = navigation.activate(selectedGroup)
+            else {
+                if ended { reset() }
+                return .none
+            }
+            highlightedNodeID = nil
+            lastHighlightedNodeID = nil
+            isBackArmed = false
+            if ended { reset() }
+            return .navigated(nodeID: nodeID)
+        case .back:
+            let restoredID = navigation.path.last
+            navigation.back()
+            highlightedNodeID = restoredID
+            lastHighlightedNodeID = restoredID
+            isBackArmed = false
+            if ended { reset() }
+            return .backed(restoredNodeID: restoredID)
+        case nil:
+            break
+        }
+
+        let distance = hypot(point.x - layout.center.x, point.y - layout.center.y)
+        if distance > layout.itemRadius * 1.5 {
+            isBackArmed = true
+        }
+
+        if let index = layout.spokeIndex(for: point), nodes.indices.contains(index) {
+            let node = nodes[index]
+            if node.isEnabled {
+                let changed = lastHighlightedNodeID != node.id
+                highlightedNodeID = node.id
+                lastHighlightedNodeID = node.id
+                if !ended {
+                    return changed ? .highlighted(nodeID: node.id) : .none
+                }
+            } else {
+                highlightedNodeID = nil
+                if !ended { return .boundary }
+            }
+        } else {
+            highlightedNodeID = nil
+            if !ended { return .none }
+        }
+
+        defer { reset() }
+        guard let index = layout.spokeIndex(for: point),
+            nodes.indices.contains(index),
+            highlightedNodeID == nodes[index].id,
+            nodes[index].children.isEmpty
+        else { return .none }
+        return .dispatched(nodes[index])
+    }
+}
+
+/// Guards the trigger button action against firing on the same touch that
+/// drove a simultaneous `DragGesture`, while leaving taps and keyboard
+/// shortcuts intact.
+public struct CommandDialTriggerGate: Equatable, Sendable {
+    public private(set) var didDrag = false
+    private var generation: UInt64 = 0
+
+    public init() {}
+
+    public mutating func beginDrag() {
+        generation &+= 1
+        didDrag = true
+    }
+
+    public func endDragToken() -> UInt64 { generation }
+
+    public mutating func clearDrag(token: UInt64) {
+        if generation == token {
+            didDrag = false
+        }
+    }
+
+    public func shouldHandleButtonTap() -> Bool { !didDrag }
+}
