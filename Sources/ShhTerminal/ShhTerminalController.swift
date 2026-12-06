@@ -89,19 +89,21 @@ public struct ShhTerminalConfiguration: Sendable {
     public var initialSize: TerminalSize
     public var initialFontSize: Double
     public var initialTheme: TerminalThemePreset
+    internal var hasExplicitInitialTheme: Bool
 
     public init(
         scrollbackLimit: Int = 5000,
         resizeDebounceInterval: TimeInterval = 0.150,
         initialSize: TerminalSize = TerminalSize(columns: 80, rows: 24),
         initialFontSize: Double = TerminalFontSize.defaultPointSize,
-        initialTheme: TerminalThemePreset = .default
+        initialTheme: TerminalThemePreset? = nil
     ) {
         self.scrollbackLimit = max(0, scrollbackLimit)
         self.resizeDebounceInterval = max(0, resizeDebounceInterval)
         self.initialSize = initialSize
         self.initialFontSize = TerminalFontSize.clamped(initialFontSize)
-        self.initialTheme = initialTheme
+        self.hasExplicitInitialTheme = initialTheme != nil
+        self.initialTheme = initialTheme ?? .default
     }
 }
 
@@ -218,7 +220,10 @@ public final class ShhTerminalController: ObservableObject {
         self.terminalFontSize = TerminalFontSize.clamped(
             fontSizeStore.load() ?? configuration.initialFontSize
         )
-        self.terminalTheme = themeStore.load() ?? configuration.initialTheme
+        self.terminalTheme =
+            configuration.hasExplicitInitialTheme
+            ? configuration.initialTheme
+            : (themeStore.load() ?? configuration.initialTheme)
 
         self.inputCoordinatorSubscription = self.inputCoordinator.objectWillChange
             .sink { [weak self] _ in

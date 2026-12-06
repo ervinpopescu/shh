@@ -26,4 +26,19 @@ final class TerminalThemeTests: XCTestCase {
         XCTAssertEqual(preferences.appearance, .system)
         XCTAssertEqual(preferences.terminalTheme, .catppuccinMocha)
     }
+
+    func testLightAndDarkClassificationAndContrastHelpers() {
+        XCTAssertTrue(TerminalThemePreset.catppuccinLatte.palette.isLight)
+        XCTAssertTrue(TerminalThemePreset.solarizedLight.palette.isLight)
+        XCTAssertFalse(TerminalThemePreset.catppuccinMocha.palette.isLight)
+        XCTAssertFalse(TerminalThemePreset.solarizedDark.palette.isLight)
+        XCTAssertFalse(TerminalThemePreset.nord.palette.isLight)
+        XCTAssertFalse(TerminalThemePreset.dracula.palette.isLight)
+
+        let black = TerminalColor(red: 0, green: 0, blue: 0)
+        let white = TerminalColor(red: 255, green: 255, blue: 255)
+        XCTAssertEqual(black.contrastRatio(with: white), 21.0, accuracy: 0.05)
+        XCTAssertEqual(black.blended(with: white, amount: 0), black)
+        XCTAssertEqual(black.blended(with: white, amount: 1), white)
+    }
 }

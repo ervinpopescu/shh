@@ -1390,7 +1390,34 @@ final class AppContainer: ObservableObject {
     func setAppearance(_ value: AppearanceSetting) {
         appearance = value
         UserDefaults.standard.set(value.rawValue, forKey: Self.appearancePreferenceKey)
+        #if canImport(UIKit)
+        applyAppearanceToWindows()
+        #endif
     }
+
+    #if canImport(UIKit)
+    static func uiUserInterfaceStyle(for appearance: AppearanceSetting) -> UIUserInterfaceStyle {
+        switch appearance {
+        case .system: return .unspecified
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+
+    static func applyAppearance(_ appearance: AppearanceSetting, to windows: [UIWindow]) {
+        let style = uiUserInterfaceStyle(for: appearance)
+        for window in windows where window.overrideUserInterfaceStyle != style {
+            window.overrideUserInterfaceStyle = style
+        }
+    }
+
+    func applyAppearanceToWindows() {
+        let windows = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows)
+        Self.applyAppearance(appearance, to: windows)
+    }
+    #endif
 
     private func persistCommandDialPreferences() {
         guard let data = try? JSONEncoder().encode(commandDialPreferences) else { return }
@@ -2461,6 +2488,7 @@ final class AppContainer: ObservableObject {
         session: TerminalSession,
         host: Host
     ) {
+        runtime.terminalController.setTerminalTheme(terminalTheme)
         transportRecoveryEpochs[session.id, default: 0] &+= 1
         runtime.onOutput = { [weak self] _ in
             guard let self else { return }

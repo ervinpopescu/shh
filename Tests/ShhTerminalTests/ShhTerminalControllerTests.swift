@@ -540,6 +540,32 @@ final class ShhTerminalControllerTests: XCTestCase {
         XCTAssertEqual(controller.size, TerminalSize(columns: 80, rows: 24))
     }
 
+    func testExplicitInitialThemeOverridesPersistedThemeStore() {
+        let defaults = UserDefaults(suiteName: "ShhTerminalTests.explicitInitialTheme")!
+        defaults.removePersistentDomain(forName: "ShhTerminalTests.explicitInitialTheme")
+        defer {
+            defaults.removePersistentDomain(forName: "ShhTerminalTests.explicitInitialTheme")
+        }
+
+        let store = UserDefaultsTerminalThemeStore(userDefaults: defaults)
+        store.save(.dracula)
+
+        let implicit = ShhTerminalController(themeStore: store)
+        XCTAssertEqual(implicit.terminalTheme, .dracula)
+
+        let explicitLight = ShhTerminalController(
+            configuration: ShhTerminalConfiguration(initialTheme: .catppuccinLatte),
+            themeStore: store
+        )
+        XCTAssertEqual(explicitLight.terminalTheme, .catppuccinLatte)
+
+        let explicitDefault = ShhTerminalController(
+            configuration: ShhTerminalConfiguration(initialTheme: .catppuccinMocha),
+            themeStore: store
+        )
+        XCTAssertEqual(explicitDefault.terminalTheme, .catppuccinMocha)
+    }
+
     func testDetachEngineIdentityProtection() {
         let controller = ShhTerminalController()
         let engine1 = StubTerminalEngine()
@@ -782,6 +808,114 @@ final class ShhTerminalControllerTests: XCTestCase {
 
         controller.feed(Data("Hosting Visible Bytes\r\n".utf8))
         XCTAssertTrue(hostView.currentTranscript(limit: 10).contains("Hosting Visible Bytes"))
+    }
+
+    func testSetThemeUpdatesUIKitStyleAndIndicatorsForLightAndDarkThemes() {
+        let defaults = UserDefaults(suiteName: "ShhTerminalTests.uikitTheme")!
+        defaults.removePersistentDomain(forName: "ShhTerminalTests.uikitTheme")
+        defer {
+            defaults.removePersistentDomain(forName: "ShhTerminalTests.uikitTheme")
+        }
+
+        let store = UserDefaultsTerminalThemeStore(userDefaults: defaults)
+        let controller = ShhTerminalController(
+            configuration: ShhTerminalConfiguration(initialTheme: .catppuccinMocha),
+            themeStore: store
+        )
+        let representable = ShhTerminalView(controller: controller)
+        let coordinator = representable.makeCoordinator()
+        let hostView = representable.makeUIView(coordinator: coordinator)
+
+        XCTAssertEqual(hostView.appliedTheme, .catppuccinMocha)
+        XCTAssertFalse(hostView.isOpaque)
+        XCTAssertEqual(hostView.overrideUserInterfaceStyle, .dark)
+        XCTAssertEqual(hostView.indicatorStyle, .white)
+        XCTAssertEqual(hostView.keyboardAppearance, .dark)
+        assertColorMatches(hostView.nativeBackgroundColor, TerminalThemePreset.catppuccinMocha.palette.background)
+        if let layerBackground = hostView.layer.backgroundColor {
+            assertColorMatches(UIColor(cgColor: layerBackground), TerminalThemePreset.catppuccinMocha.palette.background)
+        } else {
+            XCTFail("Expected layer.backgroundColor to reflect nativeBackgroundColor")
+        }
+
+        controller.setTerminalTheme(.catppuccinLatte)
+        XCTAssertEqual(hostView.appliedTheme, .catppuccinLatte)
+        XCTAssertFalse(hostView.isOpaque)
+        XCTAssertEqual(hostView.overrideUserInterfaceStyle, .light)
+        XCTAssertEqual(hostView.indicatorStyle, .black)
+        XCTAssertEqual(hostView.keyboardAppearance, .light)
+        assertColorMatches(hostView.nativeBackgroundColor, TerminalThemePreset.catppuccinLatte.palette.background)
+        if let layerBackground = hostView.layer.backgroundColor {
+            assertColorMatches(UIColor(cgColor: layerBackground), TerminalThemePreset.catppuccinLatte.palette.background)
+        } else {
+            XCTFail("Expected layer.backgroundColor to reflect nativeBackgroundColor")
+        }
+
+        controller.setTerminalTheme(.solarizedLight)
+        XCTAssertEqual(hostView.appliedTheme, .solarizedLight)
+        XCTAssertEqual(hostView.overrideUserInterfaceStyle, .light)
+        XCTAssertEqual(hostView.indicatorStyle, .black)
+        XCTAssertEqual(hostView.keyboardAppearance, .light)
+
+        controller.setTerminalTheme(.dracula)
+        XCTAssertEqual(hostView.appliedTheme, .dracula)
+        XCTAssertEqual(hostView.overrideUserInterfaceStyle, .dark)
+        XCTAssertEqual(hostView.indicatorStyle, .white)
+        XCTAssertEqual(hostView.keyboardAppearance, .dark)
+    }
+
+    func testUpdateUIViewPropagatesThemeChangesOnAlreadyAttachedHostView() {
+        let defaults = UserDefaults(suiteName: "ShhTerminalTests.updateUIViewTheme")!
+        defaults.removePersistentDomain(forName: "ShhTerminalTests.updateUIViewTheme")
+        defer {
+            defaults.removePersistentDomain(forName: "ShhTerminalTests.updateUIViewTheme")
+        }
+
+        let store = UserDefaultsTerminalThemeStore(userDefaults: defaults)
+        let controller = ShhTerminalController(
+            configuration: ShhTerminalConfiguration(initialTheme: .catppuccinMocha),
+            themeStore: store
+        )
+        let representable = ShhTerminalView(controller: controller)
+        let coordinator = representable.makeCoordinator()
+        let hostView = representable.makeUIView(coordinator: coordinator)
+        XCTAssertEqual(hostView.appliedTheme, .catppuccinMocha)
+
+        // Simulate stale theme on attached view, then verify updateUIView syncs it
+        hostView.setTheme(.nord)
+        XCTAssertEqual(hostView.appliedTheme, .nord)
+
+        controller.setTerminalTheme(.catppuccinLatte)
+        // Re-set stale theme directly on view without going through controller to test updateUIView path
+        hostView.setTheme(.nord)
+        XCTAssertEqual(hostView.appliedTheme, .nord)
+
+        representable.updateUIView(hostView, coordinator: coordinator)
+        XCTAssertEqual(hostView.appliedTheme, .catppuccinLatte)
+        XCTAssertEqual(hostView.overrideUserInterfaceStyle, .light)
+        XCTAssertEqual(hostView.indicatorStyle, .black)
+        XCTAssertEqual(hostView.keyboardAppearance, .light)
+
+        // Idempotent second pass keeps appliedTheme unchanged
+        representable.updateUIView(hostView, coordinator: coordinator)
+        XCTAssertEqual(hostView.appliedTheme, .catppuccinLatte)
+    }
+
+    private func assertColorMatches(
+        _ color: UIColor,
+        _ expected: TerminalColor,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        var red: CGFloat = 0
+        var green: CGFloat = 0
+        var blue: CGFloat = 0
+        var alpha: CGFloat = 0
+        XCTAssertTrue(color.getRed(&red, green: &green, blue: &blue, alpha: &alpha), file: file, line: line)
+        XCTAssertEqual(red, CGFloat(expected.red) / 255.0, accuracy: 0.01, file: file, line: line)
+        XCTAssertEqual(green, CGFloat(expected.green) / 255.0, accuracy: 0.01, file: file, line: line)
+        XCTAssertEqual(blue, CGFloat(expected.blue) / 255.0, accuracy: 0.01, file: file, line: line)
+        XCTAssertEqual(alpha, 1.0, accuracy: 0.01, file: file, line: line)
     }
     #endif
 }

@@ -20,6 +20,33 @@ public struct TerminalColor: Codable, Hashable, Sendable {
     }
 
     public var hex: String { String(format: "#%02X%02X%02X", red, green, blue) }
+
+    /// WCAG relative luminance in [0, 1].
+    public var relativeLuminance: Double {
+        func linear(_ channel: UInt8) -> Double {
+            let srgb = Double(channel) / 255.0
+            return srgb <= 0.04045 ? srgb / 12.92 : pow((srgb + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * linear(red) + 0.7152 * linear(green) + 0.0722 * linear(blue)
+    }
+
+    public func contrastRatio(with other: TerminalColor) -> Double {
+        let l1 = max(relativeLuminance, other.relativeLuminance)
+        let l2 = min(relativeLuminance, other.relativeLuminance)
+        return (l1 + 0.05) / (l2 + 0.05)
+    }
+
+    public func blended(with other: TerminalColor, amount: Double) -> TerminalColor {
+        let t = min(max(amount, 0), 1)
+        func mix(_ a: UInt8, _ b: UInt8) -> UInt8 {
+            UInt8((Double(a) + (Double(b) - Double(a)) * t).rounded())
+        }
+        return TerminalColor(
+            red: mix(red, other.red),
+            green: mix(green, other.green),
+            blue: mix(blue, other.blue)
+        )
+    }
 }
 
 public struct TerminalThemePalette: Codable, Hashable, Sendable {
@@ -38,6 +65,7 @@ public struct TerminalThemePalette: Codable, Hashable, Sendable {
     }
 
     public var ansiColors: [TerminalColor] { ansi }
+    public var isLight: Bool { background.relativeLuminance > 0.5 }
 }
 
 public enum TerminalThemePreset: String, CaseIterable, Codable, Hashable, Sendable, Identifiable {

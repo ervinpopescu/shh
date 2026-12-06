@@ -1747,6 +1747,102 @@ final class AppContainerTests: XCTestCase {
         XCTAssertEqual(container.secondaryTerminalController.terminalTheme, .catppuccinMocha)
     }
 
+    func testShhDialPaletteAdaptsToLightAndDarkThemes() {
+        let mocha = ShhDialPalette(theme: .catppuccinMocha)
+        let latte = ShhDialPalette(theme: .catppuccinLatte)
+        let solarizedLight = ShhDialPalette(theme: .solarizedLight)
+        let dracula = ShhDialPalette(theme: .dracula)
+
+        XCTAssertFalse(mocha.isLight)
+        XCTAssertFalse(dracula.isLight)
+        XCTAssertTrue(latte.isLight)
+        XCTAssertTrue(solarizedLight.isLight)
+
+        XCTAssertNotEqual(mocha.baseColor, latte.baseColor)
+        XCTAssertNotEqual(mocha.surfaceColor, latte.surfaceColor)
+        XCTAssertNotEqual(mocha.primaryAccentColor, dracula.primaryAccentColor)
+
+        for preset in TerminalThemePreset.allCases {
+            let palette = ShhDialPalette(theme: preset)
+            XCTAssertGreaterThanOrEqual(
+                palette.textColor.contrastRatio(with: palette.surfaceColor), 4.5,
+                "\(preset.rawValue) text on surface contrast")
+            XCTAssertGreaterThanOrEqual(
+                palette.textColor.contrastRatio(with: palette.baseColor), 4.5,
+                "\(preset.rawValue) text on base contrast")
+            XCTAssertGreaterThanOrEqual(
+                palette.primaryAccentColor.contrastRatio(with: palette.surfaceColor), 4.5,
+                "\(preset.rawValue) primary accent on surface contrast")
+            XCTAssertGreaterThanOrEqual(
+                palette.sessionAccentColor.contrastRatio(with: palette.surfaceColor), 4.5,
+                "\(preset.rawValue) session accent on surface contrast")
+            let highlightedPrimary = palette.highlightedForegroundColor(
+                on: palette.primaryAccentColor)
+            XCTAssertGreaterThanOrEqual(
+                highlightedPrimary.contrastRatio(with: palette.primaryAccentColor), 4.5,
+                "\(preset.rawValue) highlighted foreground on primary accent contrast")
+            let highlightedSession = palette.highlightedForegroundColor(
+                on: palette.sessionAccentColor)
+            XCTAssertGreaterThanOrEqual(
+                highlightedSession.contrastRatio(with: palette.sessionAccentColor), 4.5,
+                "\(preset.rawValue) highlighted foreground on session accent contrast")
+        }
+    }
+
+    func testInFlightConnectingSessionAppliesThemeChangedDuringConnect() async throws {
+        let savedTheme = UserDefaults.standard.string(
+            forKey: UserDefaultsTerminalThemeStore.storageKey)
+        defer {
+            if let savedTheme {
+                UserDefaults.standard.set(
+                    savedTheme, forKey: UserDefaultsTerminalThemeStore.storageKey)
+            } else {
+                UserDefaults.standard.removeObject(
+                    forKey: UserDefaultsTerminalThemeStore.storageKey)
+            }
+        }
+
+        let gate = TestGate()
+        let connection = MockSSHConnection()
+        let transport = ControllableTransport()
+        transport.onConnect = { _ in
+            await gate.wait()
+            return connection
+        }
+
+        let container = AppContainer(transport: transport)
+        container.setTerminalTheme(.catppuccinMocha)
+        let host = try Host(name: "Slow Host", hostname: "slow.invalid", username: "dev")
+
+        let connectTask = Task { @MainActor in
+            await container.connect(to: host)
+        }
+        await gate.waitForStart()
+
+        container.setTerminalTheme(.catppuccinLatte)
+        XCTAssertEqual(container.terminalTheme, .catppuccinLatte)
+
+        await gate.open()
+        await connectTask.value
+
+        XCTAssertEqual(container.activeSession?.state, .connected)
+        XCTAssertEqual(container.terminalController.terminalTheme, .catppuccinLatte)
+    }
+
+    #if canImport(UIKit)
+    func testApplyAppearanceUpdatesUIWindowOverrideUserInterfaceStyle() {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 480))
+        AppContainer.applyAppearance(.light, to: [window])
+        XCTAssertEqual(window.overrideUserInterfaceStyle, .light)
+
+        AppContainer.applyAppearance(.dark, to: [window])
+        XCTAssertEqual(window.overrideUserInterfaceStyle, .dark)
+
+        AppContainer.applyAppearance(.system, to: [window])
+        XCTAssertEqual(window.overrideUserInterfaceStyle, .unspecified)
+    }
+    #endif
+
     func testSetupSFTPRejectsNonSSHHostProfilesWithUnsupportedError() async throws {
         let container = AppContainer()
         let proxyJumpHost = try Host(
