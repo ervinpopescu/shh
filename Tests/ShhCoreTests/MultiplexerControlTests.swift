@@ -84,14 +84,17 @@ final class MultiplexerControlTests: XCTestCase {
     }
 
     func testHerdrControlUsesRootLevelNamedSessionSelector() throws {
-        let control = try HerdrControl(sessionName: "review team")
+        XCTAssertThrowsError(try HerdrControl(sessionName: "review team")) { error in
+            XCTAssertEqual(error as? MultiplexerControlError, .invalidIdentifier("review team"))
+        }
+        let control = try HerdrControl(sessionName: "review-team")
         XCTAssertEqual(
             try control.command(for: .herdr(.workspaceList)),
-            "herdr --session 'review team' workspace list"
+            "herdr --session 'review-team' workspace list"
         )
         XCTAssertEqual(
             try control.command(for: .herdr(.paneList(workspaceID: "wN"))),
-            "herdr --session 'review team' pane list --workspace 'wN'"
+            "herdr --session 'review-team' pane list --workspace 'wN'"
         )
     }
 
@@ -268,6 +271,9 @@ final class MultiplexerControlTests: XCTestCase {
         XCTAssertThrowsError(try TmuxControl(executable: "herdr"))
         XCTAssertThrowsError(try TmuxControl(executable: "/opt/bin/herdr"))
         XCTAssertThrowsError(try TmuxControl(executable: "/bin/tmux\n"))
+        XCTAssertThrowsError(try HerdrControl(executable: "tmux"))
+        XCTAssertThrowsError(try HerdrControl(executable: "/opt/bin/tmux"))
+        XCTAssertThrowsError(try HerdrControl(executable: "/bin/herdr\n"))
     }
 
     func testTmuxControlCommandsAndExecution() async throws {
@@ -423,6 +429,29 @@ final class MultiplexerControlTests: XCTestCase {
             XCTFail("Expected clientNotFound on empty client output")
         } catch {
             XCTAssertEqual(error as? MultiplexerControlError, .clientNotFound)
+        }
+    }
+
+    func testHerdrControlRejectsBackslashAndApostropheInRemoteNamesAndIdentifiers() throws {
+        XCTAssertThrowsError(try HerdrControl(sessionName: "bad\\name")) { error in
+            XCTAssertEqual(error as? MultiplexerControlError, .invalidIdentifier("bad\\name"))
+        }
+        XCTAssertThrowsError(try HerdrControl(sessionName: "bad'name")) { error in
+            XCTAssertEqual(error as? MultiplexerControlError, .invalidIdentifier("bad'name"))
+        }
+
+        let control = try HerdrControl()
+        XCTAssertThrowsError(try control.command(for: .herdr(.paneList(workspaceID: "ws\\1")))) { error in
+            XCTAssertEqual(error as? MultiplexerControlError, .invalidIdentifier("ws\\1"))
+        }
+        XCTAssertThrowsError(try control.command(for: .herdr(.paneList(workspaceID: "ws'1")))) { error in
+            XCTAssertEqual(error as? MultiplexerControlError, .invalidIdentifier("ws'1"))
+        }
+        XCTAssertThrowsError(try control.command(for: .herdr(.paneSplit(paneID: "p\\1", direction: "right")))) { error in
+            XCTAssertEqual(error as? MultiplexerControlError, .invalidIdentifier("p\\1"))
+        }
+        XCTAssertThrowsError(try control.command(for: .herdr(.paneRun(paneID: "p'1", command: "ls")))) { error in
+            XCTAssertEqual(error as? MultiplexerControlError, .invalidIdentifier("p'1"))
         }
     }
 }

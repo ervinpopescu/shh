@@ -22,11 +22,14 @@ extension LiveSSHConnection: SessionRuntimeRedactorInstallingConnection {}
 @MainActor
 final class HerdrRuntimeState {
     var sessionName: String?
+    var executable: String?
     var sessions: [HerdrSessionDescriptor] = []
     var availability: HerdrAvailability = .unavailable(reason: "Not connected")
     var workspaces: [HerdrWorkspace] = []
     var activeWorkspaceID: String?
     var error: String?
+    var actionError: String?
+    var splittingPaneIDs: Set<String> = []
     var isProbing = false
     var isPolling = false
     /// Changes whenever the named Herdr context changes, including A-B-A.
@@ -341,6 +344,7 @@ final class SessionRuntime {
         }
 
         connection = replacement
+        herdr.executable = nil
         redactor = replacementRedactor
         (replacement as? SessionRuntimeRedactorInstallingConnection)?.setRedactor(redactor)
         resizeGeneration &+= 1

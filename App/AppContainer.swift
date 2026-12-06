@@ -295,6 +295,7 @@ final class AppContainer: ObservableObject {
     @Published public var isPollingHerdr: Bool = false
     @Published public var herdrError: String? = nil
     @Published public var activeHerdrWorkspaceID: String? = nil
+    @Published public var splittingHerdrPaneIDs: Set<String> = []
     private(set) var herdrRefreshGeneration: Int = 0
     private var herdrPollingGeneration: Int = 0
     private var herdrPollingTask: Task<Void, Never>?
@@ -359,6 +360,23 @@ final class AppContainer: ObservableObject {
             sshSessionID: context.sessionID,
             herdrSessionName: context.herdrSessionName,
             workspaceID: workspaceID
+        )
+    }
+
+    private func validatedHerdrCommand(
+        _ command: HerdrCommand,
+        context: HerdrOperationContext,
+        executable: String
+    ) throws -> String {
+        if command != .version,
+            let sessionName = context.herdrSessionName,
+            !HerdrTargetContext.isSafeSessionName(sessionName)
+        {
+            throw MultiplexerControlError.invalidIdentifier(sessionName)
+        }
+        return try command.validatedCommand(
+            for: herdrTargetContext(context),
+            executable: executable
         )
     }
 
@@ -1015,7 +1033,8 @@ final class AppContainer: ObservableObject {
         herdrAvailability = state.availability
         herdrWorkspaces = state.workspaces
         activeHerdrWorkspaceID = state.activeWorkspaceID
-        herdrError = state.error
+        herdrError = state.actionError ?? state.error
+        splittingHerdrPaneIDs = state.splittingPaneIDs
         isProbingHerdr = state.isProbing
         isPollingHerdr = state.isPolling
         herdrRefreshGeneration = state.refreshGeneration
@@ -1024,6 +1043,25 @@ final class AppContainer: ObservableObject {
 
     private func advanceHerdrContext(for runtime: SessionRuntime) {
         runtime.herdr.contextGeneration &+= 1
+        runtime.herdr.splittingPaneIDs = []
+        projectHerdrState(from: runtime)
+    }
+
+    private func setHerdrError(_ message: String?, for runtime: SessionRuntime? = nil) {
+        if let runtime = runtime ?? selectedSessionRuntime {
+            runtime.herdr.actionError = message
+            projectHerdrState(from: runtime)
+        } else {
+            herdrError = message
+        }
+    }
+
+    func clearHerdrActionError() {
+        guard let runtime = selectedSessionRuntime else {
+            herdrError = nil
+            return
+        }
+        runtime.herdr.actionError = nil
         projectHerdrState(from: runtime)
     }
 
@@ -1124,6 +1162,8 @@ final class AppContainer: ObservableObject {
         let shouldResumeHerdrPolling = prepareForSessionSelection(id: id)
         let isSelectionChange = selectedSessionID != id
         if isSelectionChange {
+            selectedSessionID.flatMap { sessionRuntimes[$0] }?.herdr.actionError = nil
+            runtime.herdr.actionError = nil
             selectionGeneration &+= 1
             // Selection changes only the published projections. Runtime-owned
             // forwarding, SFTP, telemetry, and transfer work must continue for
@@ -1906,6 +1946,7 @@ final class AppContainer: ObservableObject {
             isProbingHerdr = false
             herdrAvailability = .unavailable(reason: "Not connected")
             herdrError = nil
+            splittingHerdrPaneIDs = []
             activeTmuxSessionID = nil
             tmuxSessions = []
             isTmuxServerRunning = false
@@ -2117,7 +2158,9 @@ final class AppContainer: ObservableObject {
                     return
                 }
                 if let metadata = preloadedMetadata, metadata.hostID == host.id {
-                    runtime.herdr.sessionName = metadata.herdrSessionName
+                    runtime.herdr.sessionName = metadata.herdrSessionName.flatMap {
+                        HerdrTargetContext.isSafeSessionName($0) ? $0 : nil
+                    }
                     _ = synchronizeSelectedSessionProjection(for: runtime)
                 }
             }
@@ -2458,6 +2501,7 @@ final class AppContainer: ObservableObject {
             runtime.herdr.workspaces = []
             runtime.herdr.activeWorkspaceID = nil
             runtime.herdr.error = nil
+            runtime.herdr.splittingPaneIDs = []
             await teardownAuxiliaryResources(
                 expectedSessionID: session.id,
                 expectedRuntime: runtime,
@@ -2854,7 +2898,10 @@ final class AppContainer: ObservableObject {
             return ownerHerdrSessionName != nil || persistedHerdrSessionName != nil
         }()
         if shouldRestoreHerdr {
-            runtime.herdr.sessionName = ownerHerdrSessionName ?? persistedHerdrSessionName
+            let candidateSessionName = ownerHerdrSessionName ?? persistedHerdrSessionName
+            runtime.herdr.sessionName = candidateSessionName.flatMap {
+                HerdrTargetContext.isSafeSessionName($0) ? $0 : nil
+            }
             await refreshHerdrState(for: runtime)
             guard
                 isCurrentRuntimeConnection(
@@ -5532,7 +5579,9 @@ final class AppContainer: ObservableObject {
                 let context = captureHerdrOperationContext(for: runtime)
                 guard isCurrentHerdrOperation(context) else { return false }
                 herdrContext = context
+                let executable = currentHerdrExecutable(for: runtime)
                 command = try HerdrControl(
+                    executable: executable,
                     sessionName: context.herdrSessionName
                 ).command(for: action)
             }
@@ -5718,6 +5767,220 @@ final class AppContainer: ObservableObject {
 
     // MARK: - Live Herdr Workspace & Agent Management
 
+    private struct HerdrResolution {
+        let availability: HerdrAvailability
+        let executable: String?
+        var cancelled = false
+
+        var isAvailable: Bool { availability.isAvailable }
+    }
+
+    private func isHerdrCancellation(_ error: Error) -> Bool {
+        Task.isCancelled || error is CancellationError || (error as? TransportError) == .cancelled
+    }
+
+    private func currentHerdrExecutable(for runtime: SessionRuntime) -> String {
+        runtime.herdr.executable ?? HerdrCommand.defaultBinary
+    }
+
+    private static func isHerdrCommandNotFound(_ result: SSHCommandResult) -> Bool {
+        result.exitCode == 127
+            || result.stderr.localizedCaseInsensitiveContains("command not found")
+    }
+
+    private func herdrProbeFailure(_ error: Error) -> String {
+        if let transportError = error as? TransportError, transportError == .timeout {
+            return
+                "Herdr probe timed out after 5 seconds. Check the remote shell startup and try again."
+        }
+        return "Could not execute the herdr probe over SSH: \(error.localizedDescription)"
+    }
+
+    private func resolveHerdrExecutable(
+        using executor: any SSHCommandExecuting,
+        context: HerdrOperationContext,
+        requireSelected: Bool = false,
+        refreshGeneration: Int? = nil
+    ) async -> HerdrResolution {
+        guard isCurrentHerdrOperation(context, requireSelected: requireSelected),
+            let runtime = sessionRuntimes[context.sessionID]
+        else {
+            return HerdrResolution(
+                availability: .unavailable(reason: "Session disconnected"), executable: nil)
+        }
+        let expectedGeneration = refreshGeneration ?? runtime.herdr.refreshGeneration
+        if let refreshGeneration, runtime.herdr.refreshGeneration != refreshGeneration {
+            return HerdrResolution(
+                availability: runtime.herdr.availability,
+                executable: runtime.herdr.executable,
+                cancelled: true
+            )
+        }
+
+        if let cached = runtime.herdr.executable {
+            do {
+                let result = try await executor.executeCommand(
+                    HerdrCommand.probe(executable: cached),
+                    timeout: 5.0
+                )
+                guard isCurrentHerdrOperation(context, requireSelected: requireSelected) else {
+                    return HerdrResolution(
+                        availability: .unavailable(reason: "Session disconnected"), executable: nil)
+                }
+                if let refreshGeneration, runtime.herdr.refreshGeneration != refreshGeneration {
+                    return HerdrResolution(
+                        availability: runtime.herdr.availability,
+                        executable: runtime.herdr.executable,
+                        cancelled: true
+                    )
+                }
+                if result.isSuccess {
+                    let availability = HerdrAvailability.parse(result: result)
+                    if availability.isAvailable {
+                        return HerdrResolution(availability: availability, executable: cached)
+                    }
+                } else if !Self.isHerdrCommandNotFound(result) {
+                    return HerdrResolution(
+                        availability: HerdrAvailability.parse(result: result), executable: nil)
+                }
+                if runtime.herdr.refreshGeneration == expectedGeneration {
+                    runtime.herdr.executable = nil
+                }
+            } catch {
+                if isHerdrCancellation(error) {
+                    return HerdrResolution(
+                        availability: runtime.herdr.availability,
+                        executable: runtime.herdr.executable,
+                        cancelled: true
+                    )
+                }
+                guard isCurrentHerdrOperation(context, requireSelected: requireSelected) else {
+                    return HerdrResolution(
+                        availability: .unavailable(reason: "Session disconnected"), executable: nil)
+                }
+                return HerdrResolution(
+                    availability: .unavailable(reason: herdrProbeFailure(error)), executable: nil)
+            }
+        }
+
+        do {
+            let direct = try await executor.executeCommand(
+                HerdrCommand.probe(),
+                timeout: 5.0
+            )
+            guard isCurrentHerdrOperation(context, requireSelected: requireSelected) else {
+                return HerdrResolution(
+                    availability: .unavailable(reason: "Session disconnected"), executable: nil)
+            }
+            if let refreshGeneration, runtime.herdr.refreshGeneration != refreshGeneration {
+                return HerdrResolution(
+                    availability: runtime.herdr.availability,
+                    executable: runtime.herdr.executable,
+                    cancelled: true
+                )
+            }
+            if direct.isSuccess {
+                let availability = HerdrAvailability.parse(result: direct)
+                if availability.isAvailable {
+                    if runtime.herdr.refreshGeneration == expectedGeneration {
+                        runtime.herdr.executable = HerdrCommand.defaultBinary
+                    }
+                    return HerdrResolution(
+                        availability: availability, executable: HerdrCommand.defaultBinary)
+                }
+            } else if !Self.isHerdrCommandNotFound(direct) {
+                return HerdrResolution(
+                    availability: HerdrAvailability.parse(result: direct), executable: nil)
+            }
+        } catch {
+            if isHerdrCancellation(error) {
+                return HerdrResolution(
+                    availability: runtime.herdr.availability,
+                    executable: runtime.herdr.executable,
+                    cancelled: true
+                )
+            }
+            guard isCurrentHerdrOperation(context, requireSelected: requireSelected) else {
+                return HerdrResolution(
+                    availability: .unavailable(reason: "Session disconnected"), executable: nil)
+            }
+            return HerdrResolution(
+                availability: .unavailable(reason: herdrProbeFailure(error)), executable: nil)
+        }
+
+        do {
+            let discovery = try await executor.executeCommand(
+                HerdrExecutableDiscovery.loginPathCommand,
+                timeout: 5.0
+            )
+            guard isCurrentHerdrOperation(context, requireSelected: requireSelected) else {
+                return HerdrResolution(
+                    availability: .unavailable(reason: "Session disconnected"), executable: nil)
+            }
+            if let refreshGeneration, runtime.herdr.refreshGeneration != refreshGeneration {
+                return HerdrResolution(
+                    availability: runtime.herdr.availability,
+                    executable: runtime.herdr.executable,
+                    cancelled: true
+                )
+            }
+            guard
+                let discoveredPath = HerdrExecutableDiscovery.parseExecutablePath(
+                    result: discovery
+                )
+            else {
+                return HerdrResolution(
+                    availability: .unavailable(
+                        reason:
+                            "Herdr was not found in the SSH command PATH or standard remote directories (~/.local/bin, ~/bin, ~/.cargo/bin, /opt/homebrew/bin, /usr/local/bin, /usr/bin)."
+                    ),
+                    executable: nil
+                )
+            }
+            let result = try await executor.executeCommand(
+                HerdrCommand.probe(executable: discoveredPath),
+                timeout: 5.0
+            )
+            guard isCurrentHerdrOperation(context, requireSelected: requireSelected) else {
+                return HerdrResolution(
+                    availability: .unavailable(reason: "Session disconnected"), executable: nil)
+            }
+            if let refreshGeneration, runtime.herdr.refreshGeneration != refreshGeneration {
+                return HerdrResolution(
+                    availability: runtime.herdr.availability,
+                    executable: runtime.herdr.executable,
+                    cancelled: true
+                )
+            }
+            guard result.isSuccess else {
+                return HerdrResolution(
+                    availability: HerdrAvailability.parse(result: result), executable: nil)
+            }
+            let availability = HerdrAvailability.parse(result: result)
+            guard availability.isAvailable else {
+                return HerdrResolution(availability: availability, executable: nil)
+            }
+            if runtime.herdr.refreshGeneration == expectedGeneration {
+                runtime.herdr.executable = discoveredPath
+            }
+            return HerdrResolution(availability: availability, executable: discoveredPath)
+        } catch {
+            if isHerdrCancellation(error) {
+                return HerdrResolution(
+                    availability: runtime.herdr.availability,
+                    executable: runtime.herdr.executable,
+                    cancelled: true
+                )
+            }
+            guard isCurrentHerdrOperation(context, requireSelected: requireSelected) else {
+                return HerdrResolution(
+                    availability: .unavailable(reason: "Session disconnected"), executable: nil)
+            }
+            return HerdrResolution(
+                availability: .unavailable(reason: herdrProbeFailure(error)), executable: nil)
+        }
+    }
+
     /// Discovers named Herdr contexts on the selected SSH runtime. The omitted
     /// name remains the CLI's implicit default context.
     @discardableResult
@@ -5729,9 +5992,24 @@ final class AppContainer: ObservableObject {
         else { return [] }
         let context = captureHerdrOperationContext(for: runtime)
         do {
-            let result = try await executor.executeCommand(
-                HerdrCommand.sessionList.renderedCommand, timeout: 5.0)
+            var executable = currentHerdrExecutable(for: runtime)
+            var result = try await executor.executeCommand(
+                HerdrCommand.sessionList.renderedCommand(executable: executable), timeout: 5.0)
             guard isCurrentHerdrOperation(context) else { return [] }
+            if !result.isSuccess, Self.isHerdrCommandNotFound(result),
+                runtime.herdr.executable == nil
+            {
+                let resolution = await resolveHerdrExecutable(
+                    using: executor, context: context, requireSelected: true)
+                guard isCurrentHerdrOperation(context) else { return [] }
+                if resolution.isAvailable, let discovered = resolution.executable {
+                    executable = discovered
+                    result = try await executor.executeCommand(
+                        HerdrCommand.sessionList.renderedCommand(executable: executable),
+                        timeout: 5.0)
+                    guard isCurrentHerdrOperation(context) else { return [] }
+                }
+            }
             guard result.isSuccess else {
                 runtime.herdr.error = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
                 projectHerdrState(from: runtime)
@@ -5744,7 +6022,7 @@ final class AppContainer: ObservableObject {
             projectHerdrState(from: runtime)
             return sessions
         } catch {
-            guard isCurrentHerdrOperation(context) else { return [] }
+            guard !isHerdrCancellation(error), isCurrentHerdrOperation(context) else { return [] }
             runtime.herdr.error = error.localizedDescription
             projectHerdrState(from: runtime)
             return []
@@ -5775,23 +6053,45 @@ final class AppContainer: ObservableObject {
             projectHerdrState(from: runtime)
             return false
         }
-        let rememberedTarget = restorationTarget(for: runtime)
+        if let selectedName, !HerdrTargetContext.isSafeSessionName(selectedName) {
+            runtime.herdr.error =
+                MultiplexerControlError.invalidIdentifier(selectedName).localizedDescription
+            projectHerdrState(from: runtime)
+            return false
+        }
+        if selectedName == runtime.herdr.sessionName {
+            if !runtime.herdr.availability.isAvailable {
+                await refreshHerdrState(for: runtime)
+            }
+            return true
+        }
         runtime.herdr.sessionName = selectedName
-        runtime.herdr.contextGeneration &+= 1
+        advanceHerdrContext(for: runtime)
         runtime.herdr.activeWorkspaceID = nil
         runtime.herdr.workspaces = []
         runtime.herdr.error = nil
+        runtime.herdr.actionError = nil
+        runtime.herdr.splittingPaneIDs = []
         projectHerdrState(from: runtime)
+        let preservedTarget: LastUsedMultiplexerTarget? = {
+            if let existing = restorationTarget(for: runtime) {
+                if case .herdr = existing {
+                    return activeTmuxSessionID.flatMap(LastUsedMultiplexerTarget.tmuxTarget)
+                }
+                return existing
+            }
+            return nil
+        }()
         let context = captureHerdrOperationContext(for: runtime)
         guard isCurrentHerdrOperation(context) else { return false }
         if let host = activeHost, let session = activeSession {
             restorationTargetsBySessionID[session.id] = LiveSessionRestorationTarget(
-                hostID: host.id, target: rememberedTarget, herdrSessionName: selectedName)
+                hostID: host.id, target: preservedTarget, herdrSessionName: selectedName)
             await saveRestorationMetadata(
                 restorationMetadata(
                     hostID: host.id,
                     sessionID: session.id,
-                    target: rememberedTarget,
+                    target: preservedTarget,
                     herdrSessionName: selectedName
                 )
             )
@@ -5816,28 +6116,15 @@ final class AppContainer: ObservableObject {
             return avail
         }
         let context = captureHerdrOperationContext(for: runtime)
-        do {
-            let result = try await executor.executeCommand(
-                HerdrCommand.version.renderedCommand(for: herdrTargetContext(context)), timeout: 5.0
-            )
-            guard isCurrentHerdrOperation(context) else {
-                return .unavailable(reason: "Session disconnected")
-            }
-            let avail = HerdrAvailability.parse(result: result)
-            runtime.herdr.availability = avail
-            runtime.herdr.error = nil
-            projectHerdrState(from: runtime)
-            return avail
-        } catch {
-            guard isCurrentHerdrOperation(context) else {
-                return .unavailable(reason: "Session disconnected")
-            }
-            let avail = HerdrAvailability.unavailable(reason: error.localizedDescription)
-            runtime.herdr.availability = avail
-            runtime.herdr.error = error.localizedDescription
-            projectHerdrState(from: runtime)
-            return avail
+        let resolution = await resolveHerdrExecutable(
+            using: executor, context: context, requireSelected: true)
+        guard isCurrentHerdrOperation(context) else {
+            return .unavailable(reason: "Session disconnected")
         }
+        runtime.herdr.availability = resolution.availability
+        runtime.herdr.error = nil
+        projectHerdrState(from: runtime)
+        return resolution.availability
     }
 
     @discardableResult
@@ -5852,11 +6139,31 @@ final class AppContainer: ObservableObject {
         }
         let context = captureHerdrOperationContext(for: runtime)
         do {
-            let workspaceResult = try await executor.executeCommand(
-                HerdrCommand.workspaceList().renderedCommand(for: herdrTargetContext(context)),
+            var executable = currentHerdrExecutable(for: runtime)
+            let workspaceListCmd = try validatedHerdrCommand(
+                .workspaceList(), context: context, executable: executable)
+            var workspaceResult = try await executor.executeCommand(
+                workspaceListCmd,
                 timeout: 5.0
             )
             guard isCurrentHerdrOperation(context) else { return [] }
+            if !workspaceResult.isSuccess, Self.isHerdrCommandNotFound(workspaceResult),
+                runtime.herdr.executable == nil
+            {
+                let resolution = await resolveHerdrExecutable(
+                    using: executor, context: context, requireSelected: true)
+                guard isCurrentHerdrOperation(context) else { return [] }
+                if resolution.isAvailable, let discovered = resolution.executable {
+                    executable = discovered
+                    let retryCmd = try validatedHerdrCommand(
+                        .workspaceList(), context: context, executable: executable)
+                    workspaceResult = try await executor.executeCommand(
+                        retryCmd,
+                        timeout: 5.0
+                    )
+                    guard isCurrentHerdrOperation(context) else { return [] }
+                }
+            }
             guard workspaceResult.isSuccess else {
                 runtime.herdr.workspaces = []
                 let err = workspaceResult.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -5883,8 +6190,10 @@ final class AppContainer: ObservableObject {
                 return []
             }
             guard isCurrentHerdrOperation(context) else { return [] }
+            let paneListCmd = try validatedHerdrCommand(
+                .paneList(), context: context, executable: executable)
             let paneResult = try await executor.executeCommand(
-                HerdrCommand.paneList().renderedCommand(for: herdrTargetContext(context)),
+                paneListCmd,
                 timeout: 5.0
             )
             guard isCurrentHerdrOperation(context) else { return [] }
@@ -5938,22 +6247,27 @@ final class AppContainer: ObservableObject {
             let target = LastUsedMultiplexerTarget.herdrTarget(id),
             activeSession?.state == .connected
         else {
-            herdrError = "Not connected."
+            setHerdrError("Not connected.")
             return false
         }
         guard let workspace = herdrWorkspaces.first(where: { $0.id == id }) else {
-            herdrError =
-                "Herdr workspace is not available. Refresh and select an existing workspace."
+            setHerdrError(
+                "Herdr workspace is not available. Refresh and select an existing workspace.")
+            return false
+        }
+        guard HerdrTargetContext.isSafeIdentifier(workspace.id) else {
+            setHerdrError(
+                MultiplexerControlError.invalidIdentifier(workspace.id).localizedDescription)
             return false
         }
         guard let host = activeHost, let session = activeSession,
             let runtime = selectedSessionRuntime
         else { return false }
         let context = captureHerdrOperationContext(for: runtime)
-        activeHerdrWorkspaceID = workspace.id
+        runtime.herdr.actionError = nil
         runtime.herdr.activeWorkspaceID = workspace.id
         runtime.herdr.error = nil
-        herdrError = nil
+        projectHerdrState(from: runtime)
         let herdrSessionName = runtime.herdr.sessionName
         restorationTargetsBySessionID[session.id] = LiveSessionRestorationTarget(
             hostID: host.id, target: target, herdrSessionName: herdrSessionName)
@@ -5999,21 +6313,27 @@ final class AppContainer: ObservableObject {
             }
         }
         do {
-            let herdrContext = herdrTargetContext(context)
-            let version = try await executor.executeCommand(
-                HerdrCommand.version.renderedCommand(for: herdrContext), timeout: 5.0)
+            let resolution = await resolveHerdrExecutable(
+                using: executor, context: context, requireSelected: false,
+                refreshGeneration: refreshGeneration)
+            guard !Task.isCancelled, !resolution.cancelled else { return }
             guard isCurrentHerdrOperation(context, requireSelected: false),
                 runtime.herdr.refreshGeneration == refreshGeneration
             else { return }
-            runtime.herdr.availability = HerdrAvailability.parse(result: version)
-            guard runtime.herdr.availability.isAvailable else {
+            runtime.herdr.availability = resolution.availability
+            guard resolution.isAvailable, let executable = resolution.executable else {
                 runtime.herdr.workspaces = []
-                runtime.herdr.error = runtime.herdr.availability.unavailableReason
+                runtime.herdr.error = nil
+                stopHerdrPolling(for: runtime)
                 if selectedSessionID == sessionID { projectHerdrState(from: runtime) }
                 return
             }
+            let workspacesCmd = try validatedHerdrCommand(
+                .workspaceList(), context: context, executable: executable)
             let workspacesResult = try await executor.executeCommand(
-                HerdrCommand.workspaceList().renderedCommand(for: herdrContext), timeout: 5.0)
+                workspacesCmd,
+                timeout: 5.0)
+            guard !Task.isCancelled else { return }
             guard isCurrentHerdrOperation(context, requireSelected: false),
                 runtime.herdr.refreshGeneration == refreshGeneration
             else { return }
@@ -6025,9 +6345,15 @@ final class AppContainer: ObservableObject {
                 return
             }
             let workspaces = try HerdrOutputParser.parseWorkspaces(from: workspacesResult.stdout)
-            guard isCurrentHerdrOperation(context, requireSelected: false) else { return }
+            guard isCurrentHerdrOperation(context, requireSelected: false),
+                runtime.herdr.refreshGeneration == refreshGeneration
+            else { return }
+            let panesCmd = try validatedHerdrCommand(
+                .paneList(), context: context, executable: executable)
             let panesResult = try await executor.executeCommand(
-                HerdrCommand.paneList().renderedCommand(for: herdrContext), timeout: 5.0)
+                panesCmd,
+                timeout: 5.0)
+            guard !Task.isCancelled else { return }
             guard isCurrentHerdrOperation(context, requireSelected: false),
                 runtime.herdr.refreshGeneration == refreshGeneration
             else { return }
@@ -6039,7 +6365,9 @@ final class AppContainer: ObservableObject {
                 return
             }
             let panes = try HerdrOutputParser.parsePanes(from: panesResult.stdout)
-            guard isCurrentHerdrOperation(context, requireSelected: false) else { return }
+            guard isCurrentHerdrOperation(context, requireSelected: false),
+                runtime.herdr.refreshGeneration == refreshGeneration
+            else { return }
             let panesByWorkspace = Dictionary(grouping: panes) { $0.workspaceID }
             runtime.herdr.workspaces = workspaces.map { workspace in
                 var projection = workspace
@@ -6047,19 +6375,48 @@ final class AppContainer: ObservableObject {
                 return projection
             }
             runtime.herdr.error = nil
-        } catch {
+        } catch let parseError as HerdrParseError {
+            guard !isHerdrCancellation(parseError),
+                isCurrentHerdrOperation(context, requireSelected: false),
+                runtime.herdr.refreshGeneration == refreshGeneration
+            else { return }
+            runtime.herdr.workspaces = []
+            runtime.herdr.error = parseError.localizedDescription
+        } catch let identifierError as MultiplexerControlError {
             guard isCurrentHerdrOperation(context, requireSelected: false),
+                runtime.herdr.refreshGeneration == refreshGeneration
+            else { return }
+            runtime.herdr.workspaces = []
+            runtime.herdr.error = identifierError.localizedDescription
+            stopHerdrPolling(for: runtime)
+        } catch {
+            guard !isHerdrCancellation(error),
+                isCurrentHerdrOperation(context, requireSelected: false),
                 runtime.herdr.refreshGeneration == refreshGeneration
             else { return }
             runtime.herdr.availability = .unavailable(reason: error.localizedDescription)
             runtime.herdr.workspaces = []
-            runtime.herdr.error = error.localizedDescription
+            runtime.herdr.error = nil
+            stopHerdrPolling(for: runtime)
         }
         guard isCurrentHerdrOperation(context, requireSelected: false) else { return }
         if selectedSessionID == sessionID { projectHerdrState(from: runtime) }
     }
 
-    func startHerdrPolling(interval: TimeInterval = 3.0) {
+    private func stopHerdrPolling(for runtime: SessionRuntime) {
+        runtime.herdr.pollingGeneration += 1
+        runtime.herdr.pollingTask?.cancel()
+        runtime.herdr.pollingTask = nil
+        runtime.herdr.isPolling = false
+        if selectedSessionID == runtime.session.id {
+            herdrPollingGeneration += 1
+            herdrPollingTask?.cancel()
+            herdrPollingTask = nil
+            isPollingHerdr = false
+        }
+    }
+
+    func startHerdrPolling(interval: TimeInterval = 3.0, refreshImmediately: Bool = true) {
         stopHerdrPolling()
         guard let runtime = selectedSessionRuntime else { return }
         runtime.herdr.isPolling = true
@@ -6067,16 +6424,29 @@ final class AppContainer: ObservableObject {
         let generation = runtime.herdr.pollingGeneration
         isPollingHerdr = true
         herdrPollingGeneration = generation
-        herdrPollingTask = Task { @MainActor [weak self, weak runtime] in
+        let task = Task { @MainActor [weak self, weak runtime] in
             defer {
                 if let self, let runtime, runtime.herdr.pollingGeneration == generation {
                     runtime.herdr.isPolling = false
+                    runtime.herdr.pollingTask = nil
                     if self.selectedSessionID == runtime.session.id {
+                        if self.herdrPollingGeneration == generation {
+                            self.herdrPollingTask = nil
+                        }
                         self.projectHerdrState(from: runtime)
                     }
                 }
             }
+            var skipInitialRefresh = !refreshImmediately
             while !Task.isCancelled {
+                if skipInitialRefresh {
+                    skipInitialRefresh = false
+                    do {
+                        try await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+                    } catch {
+                        break
+                    }
+                }
                 guard let self, let runtime,
                     runtime.herdr.pollingGeneration == generation,
                     runtime.session.state == .connected,
@@ -6084,6 +6454,9 @@ final class AppContainer: ObservableObject {
                 else { break }
                 guard self.selectedSessionID == runtime.session.id else { break }
                 await self.refreshHerdrState(for: runtime)
+                guard runtime.herdr.pollingGeneration == generation,
+                    runtime.herdr.availability.isAvailable
+                else { break }
                 do {
                     try await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
                 } catch {
@@ -6091,6 +6464,8 @@ final class AppContainer: ObservableObject {
                 }
             }
         }
+        runtime.herdr.pollingTask = task
+        herdrPollingTask = task
     }
 
     func stopHerdrPolling() {
@@ -6114,12 +6489,14 @@ final class AppContainer: ObservableObject {
         context expectedContext: HerdrOperationContext? = nil
     ) async -> (success: Bool, error: String?) {
         guard canUseHerdrFeatures else {
-            return (false, "Not connected.")
+            let msg = "Not connected."
+            setHerdrError(msg)
+            return (false, msg)
         }
         let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             let msg = "Command cannot be empty."
-            herdrError = msg
+            setHerdrError(msg)
             return (false, msg)
         }
         guard let currentSession = activeSession, currentSession.state == .connected,
@@ -6127,38 +6504,74 @@ final class AppContainer: ObservableObject {
             let runtime = selectedSessionRuntime
         else {
             let msg = "Not connected."
-            herdrError = msg
+            setHerdrError(msg)
             return (false, msg)
         }
         let context = expectedContext ?? captureHerdrOperationContext(for: runtime)
         guard isCurrentHerdrOperation(context) else {
             return (false, "Herdr context changed")
         }
+        runtime.herdr.actionError = nil
+        projectHerdrState(from: runtime)
 
-        let rendered = HerdrCommand.paneRun(pane: paneID, command: trimmed)
-            .renderedCommand(for: herdrTargetContext(context))
+        let rendered: String
+        do {
+            rendered = try validatedHerdrCommand(
+                .paneRun(pane: paneID, command: trimmed),
+                context: context,
+                executable: currentHerdrExecutable(for: runtime)
+            )
+        } catch {
+            setHerdrError(error.localizedDescription, for: runtime)
+            return (false, error.localizedDescription)
+        }
         let policy = CommandPolicy()
         let risk = policy.classify(rendered)
 
         guard risk != .blocked else {
             let msg = "Safety policy blocked destructive command: '\(command)'."
-            herdrError = msg
+            setHerdrError(msg, for: runtime)
             return (false, msg)
         }
 
         if risk == .reviewRequired && !approved {
             let msg = "Command requires explicit approval: '\(command)'."
-            herdrError = msg
+            setHerdrError(msg, for: runtime)
             return (false, msg)
         }
 
         do {
-            let result = try await executor.executeCommand(rendered, timeout: 10.0)
+            var result = try await executor.executeCommand(rendered, timeout: 10.0)
             guard isCurrentHerdrOperation(context) else {
                 return (false, "Herdr context changed")
             }
+            if !result.isSuccess, Self.isHerdrCommandNotFound(result),
+                runtime.herdr.executable == nil
+            {
+                let resolution = await resolveHerdrExecutable(
+                    using: executor, context: context, requireSelected: true)
+                guard isCurrentHerdrOperation(context) else {
+                    return (false, "Herdr context changed")
+                }
+                if resolution.isAvailable, let discovered = resolution.executable {
+                    let retryCmd = try validatedHerdrCommand(
+                        .paneRun(pane: paneID, command: trimmed),
+                        context: context,
+                        executable: discovered
+                    )
+                    guard policy.canSend(retryCmd, approved: approved) else {
+                        let msg = "Safety policy blocked command: '\(command)'."
+                        setHerdrError(msg, for: runtime)
+                        return (false, msg)
+                    }
+                    result = try await executor.executeCommand(retryCmd, timeout: 10.0)
+                    guard isCurrentHerdrOperation(context) else {
+                        return (false, "Herdr context changed")
+                    }
+                }
+            }
             if result.isSuccess {
-                herdrError = nil
+                setHerdrError(nil, for: runtime)
                 await refreshHerdrState(for: runtime, expectedContext: context)
                 guard isCurrentHerdrOperation(context) else {
                     return (false, "Herdr context changed")
@@ -6170,14 +6583,14 @@ final class AppContainer: ObservableObject {
                 let msg =
                     !err.isEmpty
                     ? err : (!out.isEmpty ? out : "Command failed with code \(result.exitCode)")
-                herdrError = msg
+                setHerdrError(msg, for: runtime)
                 return (false, msg)
             }
         } catch {
             guard isCurrentHerdrOperation(context) else {
                 return (false, "Herdr context changed")
             }
-            herdrError = error.localizedDescription
+            setHerdrError(error.localizedDescription, for: runtime)
             return (false, error.localizedDescription)
         }
     }
@@ -6194,31 +6607,79 @@ final class AppContainer: ObservableObject {
             let runtime = selectedSessionRuntime
         else {
             let msg = "Not connected."
-            herdrError = msg
+            setHerdrError(msg)
             return (false, msg)
         }
         let context = expectedContext ?? captureHerdrOperationContext(for: runtime)
         guard isCurrentHerdrOperation(context) else {
             return (false, "Herdr context changed")
         }
+        runtime.herdr.actionError = nil
+        projectHerdrState(from: runtime)
+        guard !runtime.herdr.splittingPaneIDs.contains(paneID) else {
+            return (false, nil)
+        }
 
-        let cmd = HerdrCommand.paneSplit(pane: paneID, direction: direction)
-            .renderedCommand(for: herdrTargetContext(context))
+        let cmd: String
+        do {
+            cmd = try validatedHerdrCommand(
+                .paneSplit(pane: paneID, direction: direction),
+                context: context,
+                executable: currentHerdrExecutable(for: runtime)
+            )
+        } catch {
+            setHerdrError(error.localizedDescription, for: runtime)
+            return (false, error.localizedDescription)
+        }
         let policy = CommandPolicy()
         let risk = policy.classify(cmd)
         guard risk != .blocked else {
             let msg = "Safety policy blocked pane split."
-            herdrError = msg
+            setHerdrError(msg, for: runtime)
             return (false, msg)
         }
 
+        runtime.herdr.splittingPaneIDs.insert(paneID)
+        projectHerdrState(from: runtime)
+        defer {
+            if runtime.herdr.contextGeneration == context.generation {
+                runtime.herdr.splittingPaneIDs.remove(paneID)
+                projectHerdrState(from: runtime)
+            }
+        }
+
         do {
-            let result = try await executor.executeCommand(cmd, timeout: 5.0)
+            var result = try await executor.executeCommand(cmd, timeout: 5.0)
             guard isCurrentHerdrOperation(context) else {
                 return (false, "Herdr context changed")
             }
+            if !result.isSuccess, Self.isHerdrCommandNotFound(result),
+                runtime.herdr.executable == nil
+            {
+                let resolution = await resolveHerdrExecutable(
+                    using: executor, context: context, requireSelected: true)
+                guard isCurrentHerdrOperation(context) else {
+                    return (false, "Herdr context changed")
+                }
+                if resolution.isAvailable, let discovered = resolution.executable {
+                    let retryCmd = try validatedHerdrCommand(
+                        .paneSplit(pane: paneID, direction: direction),
+                        context: context,
+                        executable: discovered
+                    )
+                    guard policy.classify(retryCmd) != .blocked else {
+                        let msg = "Safety policy blocked pane split."
+                        setHerdrError(msg, for: runtime)
+                        return (false, msg)
+                    }
+                    result = try await executor.executeCommand(retryCmd, timeout: 5.0)
+                    guard isCurrentHerdrOperation(context) else {
+                        return (false, "Herdr context changed")
+                    }
+                }
+            }
             if result.isSuccess {
-                herdrError = nil
+                setHerdrError(nil, for: runtime)
                 await refreshHerdrState(for: runtime, expectedContext: context)
                 guard isCurrentHerdrOperation(context) else {
                     return (false, "Herdr context changed")
@@ -6227,14 +6688,14 @@ final class AppContainer: ObservableObject {
             } else {
                 let err = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
                 let msg = !err.isEmpty ? err : "Failed to split pane (exit code \(result.exitCode))"
-                herdrError = msg
+                setHerdrError(msg, for: runtime)
                 return (false, msg)
             }
         } catch {
             guard isCurrentHerdrOperation(context) else {
                 return (false, "Herdr context changed")
             }
-            herdrError = error.localizedDescription
+            setHerdrError(error.localizedDescription, for: runtime)
             return (false, error.localizedDescription)
         }
     }
@@ -6256,9 +6717,12 @@ final class AppContainer: ObservableObject {
             throw HerdrParseError.emptyOutput
         }
 
-        let cmd = HerdrCommand.paneRead(pane: paneID, source: source)
-            .renderedCommand(for: herdrTargetContext(context))
-        let result: SSHCommandResult
+        let cmd = try validatedHerdrCommand(
+            .paneRead(pane: paneID, source: source),
+            context: context,
+            executable: currentHerdrExecutable(for: runtime)
+        )
+        var result: SSHCommandResult
         do {
             result = try await executor.executeCommand(cmd, timeout: 5.0)
         } catch {
@@ -6269,6 +6733,26 @@ final class AppContainer: ObservableObject {
         }
         guard isCurrentHerdrOperation(context) else {
             throw HerdrParseError.emptyOutput
+        }
+        if !result.isSuccess, Self.isHerdrCommandNotFound(result),
+            runtime.herdr.executable == nil
+        {
+            let resolution = await resolveHerdrExecutable(
+                using: executor, context: context, requireSelected: true)
+            guard isCurrentHerdrOperation(context) else {
+                throw HerdrParseError.emptyOutput
+            }
+            if resolution.isAvailable, let discovered = resolution.executable {
+                let retryCmd = try validatedHerdrCommand(
+                    .paneRead(pane: paneID, source: source),
+                    context: context,
+                    executable: discovered
+                )
+                result = try await executor.executeCommand(retryCmd, timeout: 5.0)
+                guard isCurrentHerdrOperation(context) else {
+                    throw HerdrParseError.emptyOutput
+                }
+            }
         }
         guard result.isSuccess else {
             let err = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -6298,9 +6782,12 @@ final class AppContainer: ObservableObject {
             throw HerdrParseError.emptyOutput
         }
 
-        let cmd = HerdrCommand.waitAgentStatus(pane: paneID, status: status)
-            .renderedCommand(for: herdrTargetContext(context))
-        let result: SSHCommandResult
+        let cmd = try validatedHerdrCommand(
+            .waitAgentStatus(pane: paneID, status: status),
+            context: context,
+            executable: currentHerdrExecutable(for: runtime)
+        )
+        var result: SSHCommandResult
         do {
             result = try await executor.executeCommand(cmd, timeout: timeout)
         } catch {
@@ -6311,6 +6798,26 @@ final class AppContainer: ObservableObject {
         }
         guard isCurrentHerdrOperation(context) else {
             throw HerdrParseError.emptyOutput
+        }
+        if !result.isSuccess, Self.isHerdrCommandNotFound(result),
+            runtime.herdr.executable == nil
+        {
+            let resolution = await resolveHerdrExecutable(
+                using: executor, context: context, requireSelected: true)
+            guard isCurrentHerdrOperation(context) else {
+                throw HerdrParseError.emptyOutput
+            }
+            if resolution.isAvailable, let discovered = resolution.executable {
+                let retryCmd = try validatedHerdrCommand(
+                    .waitAgentStatus(pane: paneID, status: status),
+                    context: context,
+                    executable: discovered
+                )
+                result = try await executor.executeCommand(retryCmd, timeout: timeout)
+                guard isCurrentHerdrOperation(context) else {
+                    throw HerdrParseError.emptyOutput
+                }
+            }
         }
         guard result.isSuccess else {
             let err = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -6332,12 +6839,14 @@ final class AppContainer: ObservableObject {
         context expectedContext: HerdrOperationContext? = nil
     ) async -> (success: Bool, error: String?) {
         guard canUseHerdrFeatures else {
-            return (false, "Not connected.")
+            let msg = "Not connected."
+            setHerdrError(msg)
+            return (false, msg)
         }
         let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedLabel.isEmpty else {
             let msg = "Workspace label cannot be empty."
-            herdrError = msg
+            setHerdrError(msg)
             return (false, msg)
         }
         guard activeSession?.state == .connected,
@@ -6345,32 +6854,69 @@ final class AppContainer: ObservableObject {
             let runtime = selectedSessionRuntime
         else {
             let msg = "Not connected."
-            herdrError = msg
+            setHerdrError(msg)
             return (false, msg)
         }
         let context = expectedContext ?? captureHerdrOperationContext(for: runtime)
         guard isCurrentHerdrOperation(context) else {
             return (false, "Herdr context changed")
         }
+        runtime.herdr.actionError = nil
+        projectHerdrState(from: runtime)
 
-        let cleanCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "." : cwd
-        let cmd = HerdrCommand.workspaceCreate(cwd: cleanCwd, label: trimmedLabel)
-            .renderedCommand(for: herdrTargetContext(context))
+        let trimmedCwd = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanCwd = trimmedCwd.isEmpty ? "." : trimmedCwd
+        let cmd: String
+        do {
+            cmd = try validatedHerdrCommand(
+                .workspaceCreate(cwd: cleanCwd, label: trimmedLabel),
+                context: context,
+                executable: currentHerdrExecutable(for: runtime)
+            )
+        } catch {
+            setHerdrError(error.localizedDescription, for: runtime)
+            return (false, error.localizedDescription)
+        }
         let policy = CommandPolicy()
         let risk = policy.classify(cmd)
         guard risk != .blocked else {
             let msg = "Safety policy blocked workspace creation."
-            herdrError = msg
+            setHerdrError(msg, for: runtime)
             return (false, msg)
         }
 
         do {
-            let result = try await executor.executeCommand(cmd, timeout: 5.0)
+            var result = try await executor.executeCommand(cmd, timeout: 5.0)
             guard isCurrentHerdrOperation(context) else {
                 return (false, "Herdr context changed")
             }
+            if !result.isSuccess, Self.isHerdrCommandNotFound(result),
+                runtime.herdr.executable == nil
+            {
+                let resolution = await resolveHerdrExecutable(
+                    using: executor, context: context, requireSelected: true)
+                guard isCurrentHerdrOperation(context) else {
+                    return (false, "Herdr context changed")
+                }
+                if resolution.isAvailable, let discovered = resolution.executable {
+                    let retryCmd = try validatedHerdrCommand(
+                        .workspaceCreate(cwd: cleanCwd, label: trimmedLabel),
+                        context: context,
+                        executable: discovered
+                    )
+                    guard policy.classify(retryCmd) != .blocked else {
+                        let msg = "Safety policy blocked workspace creation."
+                        setHerdrError(msg, for: runtime)
+                        return (false, msg)
+                    }
+                    result = try await executor.executeCommand(retryCmd, timeout: 5.0)
+                    guard isCurrentHerdrOperation(context) else {
+                        return (false, "Herdr context changed")
+                    }
+                }
+            }
             if result.isSuccess {
-                herdrError = nil
+                setHerdrError(nil, for: runtime)
                 await refreshHerdrState(for: runtime, expectedContext: context)
                 guard isCurrentHerdrOperation(context) else {
                     return (false, "Herdr context changed")
@@ -6380,14 +6926,14 @@ final class AppContainer: ObservableObject {
                 let err = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
                 let msg =
                     !err.isEmpty ? err : "Failed to create workspace (exit code \(result.exitCode))"
-                herdrError = msg
+                setHerdrError(msg, for: runtime)
                 return (false, msg)
             }
         } catch {
             guard isCurrentHerdrOperation(context) else {
                 return (false, "Herdr context changed")
             }
-            herdrError = error.localizedDescription
+            setHerdrError(error.localizedDescription, for: runtime)
             return (false, error.localizedDescription)
         }
     }

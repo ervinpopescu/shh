@@ -244,14 +244,14 @@ final class HerdrTests: XCTestCase {
 
     func testNamedHerdrSessionCommandsUseRootSelectorAndDefaultOmitsIt() {
         let sshID = UUID()
-        let named = HerdrTargetContext(sshSessionID: sshID, herdrSessionName: "build team")
+        let named = HerdrTargetContext(sshSessionID: sshID, herdrSessionName: "build-team")
         XCTAssertEqual(
             HerdrCommand.workspaceList().renderedCommand(for: named),
-            "herdr --session 'build team' workspace list"
+            "herdr --session 'build-team' workspace list"
         )
         XCTAssertEqual(
             HerdrCommand.paneRun(pane: "w1:p1", command: "echo 'ok'").renderedCommand(for: named),
-            "herdr --session 'build team' pane run 'w1:p1' 'echo '\\''ok'\\'''"
+            "herdr --session 'build-team' pane run 'w1:p1' 'echo '\\''ok'\\'''"
         )
         XCTAssertEqual(
             HerdrCommand.workspaceList().renderedCommand(for: HerdrTargetContext(sshSessionID: sshID)),
@@ -493,6 +493,10 @@ final class HerdrTests: XCTestCase {
         let policy = CommandPolicy()
 
         XCTAssertEqual(policy.classify("herdr --version"), .safe)
+        XCTAssertEqual(policy.classify("herdr session list --json"), .safe)
+        XCTAssertEqual(policy.classify("herdr session list --json > report.txt"), .reviewRequired)
+        XCTAssertEqual(policy.classify("herdr session list\nrm -rf /"), .blocked)
+        XCTAssertEqual(policy.classify("herdr session list\r\nrm -rf /"), .blocked)
         XCTAssertEqual(policy.classify("herdr -v"), .safe)
         XCTAssertEqual(policy.classify("herdr workspace list"), .safe)
         XCTAssertEqual(policy.classify("herdr workspace list"), .safe)
@@ -520,6 +524,17 @@ final class HerdrTests: XCTestCase {
         XCTAssertEqual(policy.classify("herdr pane split p1 --direction right"), .reviewRequired)
         XCTAssertEqual(policy.classify("herdr pane run p1 'echo hello'"), .reviewRequired)
         XCTAssertEqual(policy.classify("herdr pane run p1 'git status'"), .reviewRequired)
+        XCTAssertEqual(policy.classify("herdr session stop list"), .reviewRequired)
+        XCTAssertEqual(policy.classify("herdr session delete list"), .reviewRequired)
+        XCTAssertEqual(policy.classify("herdr session attach list"), .reviewRequired)
+        XCTAssertEqual(policy.classify("herdr session ls"), .reviewRequired)
+        XCTAssertEqual(policy.classify("herdr session list extra"), .reviewRequired)
+        XCTAssertEqual(policy.classify("herdr --session list session stop"), .reviewRequired)
+        XCTAssertEqual(policy.classify("herdr --session review session list"), .reviewRequired)
+        XCTAssertFalse(policy.canSend("herdr session stop list", approved: false))
+        XCTAssertFalse(policy.canSend("herdr session delete list", approved: false))
+        XCTAssertTrue(policy.canSend("herdr session list", approved: false))
+        XCTAssertTrue(policy.canSend("herdr session list --json", approved: false))
 
         // Without approval, reviewRequired commands cannot be sent
         XCTAssertFalse(policy.canSend("herdr workspace create --cwd /app --label myapp", approved: false))
@@ -534,6 +549,7 @@ final class HerdrTests: XCTestCase {
         // rm -rf / inside pane run
         let rmBlock = "herdr pane run p1 'rm -rf /'"
         XCTAssertEqual(policy.classify(rmBlock), .blocked)
+        XCTAssertEqual(policy.classify("herdr kill-server > report.txt"), .blocked)
         XCTAssertFalse(policy.canSend(rmBlock, approved: false))
         XCTAssertFalse(policy.canSend(rmBlock, approved: true), "Approval must never override blocked commands")
 
@@ -588,6 +604,13 @@ final class HerdrTests: XCTestCase {
         let avail = HerdrAvailability.parse(result: probeResult)
         XCTAssertEqual(avail, .available(version: "herdr 0.1.0"))
 
+        // Session list
+        let sessionsResult = try await conn.executeCommand(HerdrCommand.sessionList.renderedCommand)
+        XCTAssertEqual(sessionsResult.exitCode, 0)
+        let sessions = try HerdrOutputParser.parseSessions(from: sessionsResult.stdout)
+        XCTAssertEqual(sessions.first?.name, "default")
+        XCTAssertEqual(sessions.first?.isDefault, true)
+
         // Workspaces list
         let listResult = try await conn.executeCommand("herdr workspace list")
         XCTAssertEqual(listResult.exitCode, 0)
@@ -627,5 +650,337 @@ final class HerdrTests: XCTestCase {
         let finalWorkspaces = try HerdrOutputParser.parseWorkspaces(from: workspacesAfterWait.stdout)
         let finalPane = finalWorkspaces.flatMap(\.panes).first(where: { $0.id == "pane-idle" })
         XCTAssertEqual(finalPane?.agentState.statusName, "completed")
+    }
+
+    // MARK: - 8. Herdr Executable Discovery & Path Policy Tests
+
+    #if os(macOS)  // Foundation.Process is unavailable on iOS test hosts.
+    func testLoginPathDiscoveryCommandFindsExecutableFromZshProfile() throws {
+        let zsh = "/bin/zsh"
+        guard FileManager.default.isExecutableFile(atPath: zsh) else {
+            throw XCTSkip("zsh is required to exercise the login-shell discovery script")
+        }
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("herdr-discovery-\(UUID().uuidString)")
+        let bin = root.appendingPathComponent("custom-bin")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executable = bin.appendingPathComponent("herdr")
+        try "#!/bin/sh\nprintf 'herdr 0.1.0\\n'\n".write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        let zshConfig = root.appendingPathComponent(".config/zsh")
+        try FileManager.default.createDirectory(at: zshConfig, withIntermediateDirectories: true)
+        let profile = """
+        printf 'Welcome from .zprofile\\n'
+        export PATH="\(bin.path):$PATH"
+        alias herdr='echo alias'
+        trap 'printf "Logout footer from zsh\\n"' EXIT
+        """
+        try profile.write(to: zshConfig.appendingPathComponent(".zprofile"), atomically: true, encoding: .utf8)
+        try "printf 'Goodbye from .zlogout\\n'\n".write(
+            to: zshConfig.appendingPathComponent(".zlogout"), atomically: true, encoding: .utf8)
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", HerdrExecutableDiscovery.loginPathCommand]
+        process.environment = [
+            "HOME": root.path, "SHELL": zsh, "ZDOTDIR": zshConfig.path, "PATH": "/usr/bin:/bin"
+        ]
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = Pipe()
+        try process.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        let stdout = String(decoding: data, as: UTF8.self)
+        XCTAssertEqual(process.terminationStatus, 0, stdout)
+        XCTAssertEqual(
+            HerdrExecutableDiscovery.parseExecutablePath(
+                result: SSHCommandResult(exitCode: process.terminationStatus, stdout: stdout)),
+            executable.path
+        )
+    }
+
+    func testLoginPathDiscoveryCommandRejectsIncompleteInnerLoginFrameInZshFixture() throws {
+        let zsh = "/bin/zsh"
+        guard FileManager.default.isExecutableFile(atPath: zsh) else {
+            throw XCTSkip("zsh is required to exercise the login-shell discovery script")
+        }
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("herdr-discovery-incomplete-\(UUID().uuidString)")
+        let fakeBin = root.appendingPathComponent("fake-bin")
+        try FileManager.default.createDirectory(at: fakeBin, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let unframedExecutable = fakeBin.appendingPathComponent("herdr")
+        try "#!/bin/sh\nprintf 'herdr 0.1.0\\n'\n".write(
+            to: unframedExecutable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o755], ofItemAtPath: unframedExecutable.path)
+        let zshConfig = root.appendingPathComponent(".config/zsh")
+        try FileManager.default.createDirectory(at: zshConfig, withIntermediateDirectories: true)
+        // Simulate a shell startup script that prints an unclosed inner begin frame and exits
+        // before the matching __SHH_HERDR_LOGIN_END__ marker.
+        let profile = """
+        printf '__SHH_HERDR_LOGIN_BEGIN__\\n\(unframedExecutable.path)\\n'
+        exit 0
+        """
+        try profile.write(to: zshConfig.appendingPathComponent(".zprofile"), atomically: true, encoding: .utf8)
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", HerdrExecutableDiscovery.loginPathCommand]
+        process.environment = [
+            "HOME": root.path, "SHELL": zsh, "ZDOTDIR": zshConfig.path, "PATH": "/usr/bin:/bin"
+        ]
+        let output = Pipe()
+        process.standardOutput = output
+        process.standardError = Pipe()
+        try process.run()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        let stdout = String(decoding: data, as: UTF8.self)
+        XCTAssertEqual(process.terminationStatus, 0, stdout)
+        XCTAssertNotEqual(
+            HerdrExecutableDiscovery.parseExecutablePath(
+                result: SSHCommandResult(exitCode: process.terminationStatus, stdout: stdout)),
+            unframedExecutable.path
+        )
+    }
+
+    func testLoginPathDiscoveryCommandSkipsFishHosts() throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("herdr-discovery-fish-\(UUID().uuidString)")
+        let localBin = root.appendingPathComponent(".local/bin")
+        try FileManager.default.createDirectory(at: localBin, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let executable = localBin.appendingPathComponent("herdr")
+        try "#!/bin/sh\nprintf 'herdr 0.1.0\\n'\n".write(
+            to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes(
+            [.posixPermissions: 0o755], ofItemAtPath: executable.path)
+
+        for fishShell in ["/opt/homebrew/bin/fish", "/usr/bin/fish", "fish"] {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            process.arguments = ["-c", HerdrExecutableDiscovery.loginPathCommand]
+            process.environment = ["HOME": root.path, "SHELL": fishShell, "PATH": "/usr/bin:/bin"]
+            let output = Pipe()
+            process.standardOutput = output
+            process.standardError = Pipe()
+            try process.run()
+            let data = output.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            let stdout = String(decoding: data, as: UTF8.self)
+            XCTAssertEqual(process.terminationStatus, 0, stdout)
+            XCTAssertNil(
+                HerdrExecutableDiscovery.parseExecutablePath(
+                    result: SSHCommandResult(exitCode: process.terminationStatus, stdout: stdout)),
+                "Fish login shell \(fishShell) must not discover herdr"
+            )
+        }
+    }
+
+    #endif
+
+    func testHerdrExecutableDiscoveryAndCommandRendering() {
+        XCTAssertTrue(
+            HerdrExecutableDiscovery.loginPathCommand.contains("*/fish|fish)"))
+        XCTAssertTrue(
+            HerdrExecutableDiscovery.loginPathCommand.hasPrefix("/bin/sh -lc "))
+        XCTAssertTrue(
+            HerdrExecutableDiscovery.loginPathCommand.contains("case \"$p\" in /*)"))
+        XCTAssertTrue(
+            HerdrExecutableDiscovery.loginPathCommand.contains("[ -x \"$p\" ]"))
+        XCTAssertTrue(
+            HerdrExecutableDiscovery.loginPathCommand.contains("$HOME/.local/bin"))
+        XCTAssertTrue(
+            HerdrExecutableDiscovery.loginPathCommand.contains("/opt/homebrew/bin"))
+        XCTAssertTrue(
+            HerdrExecutableDiscovery.loginPathCommand.contains("/usr/bin"))
+
+        let validOutput =
+            "\(HerdrExecutableDiscovery.beginSentinel)\n/Users/demo/.local/bin/herdr\n\(HerdrExecutableDiscovery.endSentinel)\n"
+        XCTAssertEqual(
+            HerdrExecutableDiscovery.parseExecutablePath(
+                result: SSHCommandResult(exitCode: 0, stdout: validOutput)
+            ),
+            "/Users/demo/.local/bin/herdr"
+        )
+        // Profile startup noise (MOTD / mesg n / locale warnings) outside sentinels is tolerated
+        XCTAssertEqual(
+            HerdrExecutableDiscovery.parseExecutablePath(
+                result: SSHCommandResult(
+                    exitCode: 0,
+                    stdout: "motd banner\n\(validOutput)logout noise\n",
+                    stderr: "mesg: ttyname failed: Inappropriate ioctl for device\n"
+                )
+            ),
+            "/Users/demo/.local/bin/herdr"
+        )
+        XCTAssertEqual(
+            HerdrExecutableDiscovery.parseExecutablePath(
+                result: SSHCommandResult(
+                    exitCode: 0,
+                    stdout:
+                        "\(HerdrExecutableDiscovery.beginSentinel)\n/Users/demo/.local/bin/herdr\n\(HerdrExecutableDiscovery.endSentinel)\nlogin-shell footer\n"
+                )
+            ),
+            "/Users/demo/.local/bin/herdr"
+        )
+        // Missing sentinels, extra lines inside sentinels, empty candidate, or non-zero exit fail
+        XCTAssertNil(
+            HerdrExecutableDiscovery.parseExecutablePath(
+                result: SSHCommandResult(
+                    exitCode: 1,
+                    stdout: validOutput
+                )
+            )
+        )
+        XCTAssertNil(
+            HerdrExecutableDiscovery.parseExecutablePath(
+                result: SSHCommandResult(
+                    exitCode: 0,
+                    stdout: "/Users/demo/.local/bin/herdr\n"
+                )
+            )
+        )
+        XCTAssertNil(
+            HerdrExecutableDiscovery.parseExecutablePath(
+                result: SSHCommandResult(
+                    exitCode: 0,
+                    stdout:
+                        "\(HerdrExecutableDiscovery.beginSentinel)\n\(HerdrExecutableDiscovery.endSentinel)\n"
+                )
+            )
+        )
+        XCTAssertNil(
+            HerdrExecutableDiscovery.parseExecutablePath(
+                result: SSHCommandResult(
+                    exitCode: 0,
+                    stdout:
+                        "\(HerdrExecutableDiscovery.beginSentinel)\nnoise\n/Users/demo/.local/bin/herdr\n\(HerdrExecutableDiscovery.endSentinel)\n"
+                )
+            )
+        )
+        XCTAssertNil(
+            HerdrExecutableDiscovery.parseExecutablePath(
+                result: SSHCommandResult(
+                    exitCode: 0,
+                    stdout:
+                        "\(HerdrExecutableDiscovery.beginSentinel)\n/usr/bin/tmux\n\(HerdrExecutableDiscovery.endSentinel)\n"
+                )
+            )
+        )
+        XCTAssertNil(
+            HerdrExecutableDiscovery.parseExecutablePath(
+                result: SSHCommandResult(
+                    exitCode: 0,
+                    stdout:
+                        "\(HerdrExecutableDiscovery.beginSentinel)\nherdr\n\(HerdrExecutableDiscovery.endSentinel)\n"
+                )
+            )
+        )
+        XCTAssertFalse(HerdrExecutableDiscovery.isSafeHerdrExecutablePath("herdr"))
+        XCTAssertFalse(HerdrExecutableDiscovery.isSafeHerdrExecutablePath("/usr/bin/tmux"))
+        XCTAssertFalse(HerdrExecutableDiscovery.isSafeHerdrExecutablePath("/tmp/herdr path"))
+        XCTAssertFalse(HerdrExecutableDiscovery.isSafeHerdrExecutablePath("/tmp/herdr\\name/herdr"))
+        XCTAssertFalse(HerdrExecutableDiscovery.isSafeHerdrExecutablePath("/tmp/herdr'name/herdr"))
+        XCTAssertTrue(
+            HerdrExecutableDiscovery.isSafeHerdrExecutablePath("/opt/homebrew/bin/herdr"))
+
+        let ctx = HerdrTargetContext(sshSessionID: UUID(), herdrSessionName: "review")
+        XCTAssertEqual(
+            HerdrCommand.workspaceList().renderedCommand(
+                for: nil, executable: "/opt/homebrew/bin/herdr"),
+            "'/opt/homebrew/bin/herdr' workspace list"
+        )
+        XCTAssertEqual(
+            HerdrCommand.workspaceList().renderedCommand(
+                for: ctx, executable: "/opt/homebrew/bin/herdr"),
+            "'/opt/homebrew/bin/herdr' --session 'review' workspace list"
+        )
+        XCTAssertEqual(
+            HerdrCommand.version.renderedCommand(
+                for: ctx, executable: "/opt/homebrew/bin/herdr"),
+            "'/opt/homebrew/bin/herdr' --version"
+        )
+        XCTAssertEqual(
+            HerdrCommand.probe(executable: "/Users/demo/.local/bin/herdr"),
+            "'/Users/demo/.local/bin/herdr' --version"
+        )
+
+        let policy = CommandPolicy()
+        XCTAssertEqual(
+            policy.classify("'/opt/homebrew/bin/herdr' --version"), .safe)
+        XCTAssertEqual(
+            policy.classify("'/opt/homebrew/bin/herdr' --session 'workspace' workspace list"),
+            .safe)
+        XCTAssertEqual(
+            policy.classify("'/opt/homebrew/bin/herdr' session list --json"), .safe)
+        XCTAssertEqual(
+            policy.classify("'/opt/homebrew/bin/herdr' --session 'review' pane run 'p1' 'cargo test'"),
+            .reviewRequired)
+        XCTAssertEqual(
+            policy.classify("'/opt/homebrew/bin/herdr' --session 'review' pane run 'p1' 'rm -rf /'"),
+            .blocked)
+    }
+
+    func testCommandPolicyBlocksBackslashCRLFBypassEvenWithApproval() {
+        let policy = CommandPolicy()
+        let commands = [
+            "herdr session list \\\r\nrm -rf /",
+            "herdr session list\\\r\nrm -rf /",
+            "ls -la \\\r\nrm -rf /",
+            "printf ok \\\r\ndd if=/dev/zero of=/dev/sda",
+        ]
+        for command in commands {
+            XCTAssertEqual(policy.classify(command), .blocked, command)
+            XCTAssertFalse(
+                policy.canSend(command, approved: true),
+                "Approval must never allow blocked command after backslash-CRLF: \(command)"
+            )
+        }
+        XCTAssertEqual(policy.classify("herdr session list \\\r\nshutdown now"), .reviewRequired)
+        XCTAssertFalse(policy.canSend("herdr session list \\\r\nshutdown now", approved: false))
+    }
+
+    func testHerdrTargetValidationRejectsBackslashAndApostrophe() {
+        let sshID = UUID()
+        let unsafeNames = ["bad\\session", "bad'session", "foo\\'; rm -rf / #"]
+        for name in unsafeNames {
+            XCTAssertFalse(HerdrTargetContext.isSafeSessionName(name), name)
+            XCTAssertFalse(HerdrTargetContext.isSafeIdentifier(name), name)
+            let context = HerdrTargetContext(sshSessionID: sshID, herdrSessionName: name, workspaceID: name, paneID: name)
+            XCTAssertNil(context.herdrSessionName, name)
+            XCTAssertNil(context.workspaceID, name)
+            XCTAssertNil(context.paneID, name)
+        }
+
+        XCTAssertFalse(HerdrTargetContext.isSafeSessionName("build team"))
+        XCTAssertFalse(HerdrTargetContext.isSafeSessionName("w1:p1"))
+        XCTAssertFalse(HerdrTargetContext.isSafeSessionName("a@b"))
+        XCTAssertFalse(HerdrTargetContext.isSafeSessionName("a+b"))
+        XCTAssertFalse(HerdrTargetContext.isSafeSessionName("a/b"))
+        XCTAssertFalse(HerdrTargetContext.isSafeSessionName(" review"))
+        XCTAssertFalse(HerdrTargetContext.isSafeSessionName("café"))
+
+        XCTAssertTrue(HerdrTargetContext.isSafeSessionName("build-team"))
+        XCTAssertTrue(HerdrTargetContext.isSafeSessionName(".hidden"))
+        XCTAssertTrue(HerdrTargetContext.isSafeSessionName("-dash"))
+        XCTAssertTrue(HerdrTargetContext.isSafeSessionName("a_b.c-1"))
+        XCTAssertTrue(HerdrTargetContext.isSafeIdentifier("w1:p1"))
+
+        XCTAssertThrowsError(try HerdrCommand.paneList(workspace: "ws\\1").validatedCommand()) { error in
+            XCTAssertEqual(error as? MultiplexerControlError, .invalidIdentifier("ws\\1"))
+        }
+        XCTAssertThrowsError(try HerdrCommand.paneList(workspace: "ws'1").validatedCommand()) { error in
+            XCTAssertEqual(error as? MultiplexerControlError, .invalidIdentifier("ws'1"))
+        }
+        XCTAssertThrowsError(try HerdrCommand.paneSplit(pane: "p\\1", direction: "right").validatedCommand()) { error in
+            XCTAssertEqual(error as? MultiplexerControlError, .invalidIdentifier("p\\1"))
+        }
+        XCTAssertThrowsError(try HerdrCommand.paneRun(pane: "p'1", command: "ls").validatedCommand()) { error in
+            XCTAssertEqual(error as? MultiplexerControlError, .invalidIdentifier("p'1"))
+        }
     }
 }

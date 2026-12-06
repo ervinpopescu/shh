@@ -7,6 +7,8 @@ private actor HerdrCommandRecorder {
     private var values = [String]()
     func append(_ value: String) { values.append(value) }
     func contains(_ value: String) -> Bool { values.contains(value) }
+    func count(_ value: String) -> Int { values.filter { $0 == value }.count }
+    func all() -> [String] { values }
 }
 
 private actor HerdrResponseGate {
@@ -85,7 +87,7 @@ final class HerdrAppTests: XCTestCase {
                     stdout: #"{"id":"cli:session:list","result":{"sessions":[{"name":"review","default":false,"running":true}]}}"#
                 )
             }
-            if command == "herdr --session 'review' --version" {
+            if command == "herdr --version" {
                 return SSHCommandResult(exitCode: 0, stdout: "herdr 0.9.5\n")
             }
             if command == "herdr --session 'review' workspace list" {
@@ -108,9 +110,11 @@ final class HerdrAppTests: XCTestCase {
         let selectedSession = await container.selectHerdrSession(name: "review")
         XCTAssertTrue(selectedSession)
         XCTAssertEqual(container.activeHerdrSessionName, "review")
-        let sawVersionCommand = await commands.contains("herdr --session 'review' --version")
+        let sawVersionCommand = await commands.contains("herdr --version")
+        let sawSessionScopedVersion = await commands.contains("herdr --session 'review' --version")
         let sawWorkspaceCommand = await commands.contains("herdr --session 'review' workspace list")
         XCTAssertTrue(sawVersionCommand)
+        XCTAssertFalse(sawSessionScopedVersion)
         XCTAssertTrue(sawWorkspaceCommand)
         XCTAssertEqual(container.herdrWorkspaces.first?.id, "wN")
         let contextOnlyMetadata = try await store.load()
@@ -996,5 +1000,800 @@ final class HerdrAppTests: XCTestCase {
         XCTAssertGreaterThan(hosting.view.bounds.width, 0)
         XCTAssertGreaterThan(hosting.view.bounds.height, 0)
         XCTAssertTrue(container.herdrAvailability.isAvailable)
+    }
+
+    func testHerdrLoginPathDiscoveryResolvesNonDefaultPathAndPreservesSession() async throws {
+        let mock = MockSSHConnection()
+        let transport = ControllableTransport()
+        transport.onConnect = { _ in mock }
+        let container = AppContainer(
+            transport: transport,
+            reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
+            reconnectCoordinator: ReconnectCoordinator(
+                clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
+        )
+        let host = try Host(name: "Zsh Herdr Host", hostname: "zsh-herdr.test", username: "user")
+        await container.connect(to: host)
+
+        let discoveredBinary = "/Users/dev/.local/bin/herdr"
+        let recorder = HerdrCommandRecorder()
+        mock.onExecuteCommand = { command in
+            await recorder.append(command)
+            if command == "herdr --version"
+                || command == HerdrCommand.sessionList.renderedCommand
+            {
+                return SSHCommandResult(
+                    exitCode: 127,
+                    stdout: "",
+                    stderr: "zsh:1: command not found: herdr\n"
+                )
+            }
+            if command == HerdrExecutableDiscovery.loginPathCommand {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout:
+                        "\(HerdrExecutableDiscovery.beginSentinel)\n\(discoveredBinary)\n\(HerdrExecutableDiscovery.endSentinel)\n"
+                )
+            }
+            if command == "'\(discoveredBinary)' --version" {
+                return SSHCommandResult(exitCode: 0, stdout: "herdr 0.9.5\n")
+            }
+            if command == "'\(discoveredBinary)' session list --json" {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout:
+                        #"{"id":"cli:session:list","result":{"sessions":[{"name":"review","default":false,"running":true}]}}"#
+                )
+            }
+            if command == "'\(discoveredBinary)' workspace list"
+                || command == "'\(discoveredBinary)' --session 'review' workspace list"
+            {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout:
+                        #"{"id":"cli:workspace:list","result":{"workspaces":[{"workspace_id":"ws-1","label":"review","pane_count":1}]}}"#
+                )
+            }
+            if command == "'\(discoveredBinary)' pane list"
+                || command == "'\(discoveredBinary)' --session 'review' pane list"
+            {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout:
+                        #"{"id":"cli:pane:list","result":{"panes":[{"pane_id":"p-1","workspace_id":"ws-1","label":"agent","agent_status":"idle"}]}}"#
+                )
+            }
+            if command == "'\(discoveredBinary)' --session 'review' pane read 'p-1' --source 'recent-unwrapped'" {
+                return SSHCommandResult(exitCode: 0, stdout: "discovered output\n")
+            }
+            if command == "'\(discoveredBinary)' --session 'review' pane split 'p-1' --direction 'right'" {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: #"{"pane_id":"p-2","workspace_id":"ws-1","label":"split","agent_status":"idle"}"#
+                )
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "")
+        }
+
+        await container.refreshHerdrState()
+        XCTAssertTrue(container.herdrAvailability.isAvailable)
+        XCTAssertEqual(container.herdrAvailability.version, "herdr 0.9.5")
+        XCTAssertNil(container.herdrError)
+        XCTAssertEqual(container.herdrWorkspaces.first?.id, "ws-1")
+
+        let sessions = await container.listHerdrSessions()
+        XCTAssertEqual(sessions.map(\.name), ["review"])
+        let sawDiscoveredSessionList = await recorder.contains(
+            "'\(discoveredBinary)' session list --json")
+        XCTAssertTrue(sawDiscoveredSessionList)
+
+        let selectedSession = await container.selectHerdrSession(name: "review")
+        XCTAssertTrue(selectedSession)
+        let sawSessionScopedProbe = await recorder.contains(
+            "'\(discoveredBinary)' --session 'review' --version")
+        XCTAssertFalse(sawSessionScopedProbe)
+
+        let selectedWorkspace = await container.selectHerdrWorkspace(id: "ws-1")
+        XCTAssertTrue(selectedWorkspace)
+        XCTAssertEqual(container.activeHerdrWorkspaceID, "ws-1")
+
+        let output = try await container.readHerdrPaneOutput(paneID: "p-1")
+        XCTAssertEqual(output, "discovered output\n")
+
+        let split = await container.splitHerdrPane(paneID: "p-1")
+        XCTAssertTrue(split.success)
+        let sawDiscoveredSplit = await recorder.contains(
+            "'\(discoveredBinary)' --session 'review' pane split 'p-1' --direction 'right'")
+        XCTAssertTrue(sawDiscoveredSplit)
+    }
+
+    func testHerdrUnavailableDeduplicatesErrorState() async throws {
+        let mock = MockSSHConnection()
+        let transport = ControllableTransport()
+        transport.onConnect = { _ in mock }
+        let container = AppContainer(
+            transport: transport,
+            reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
+            reconnectCoordinator: ReconnectCoordinator(
+                clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
+        )
+        let host = try Host(name: "Missing Herdr", hostname: "missing.test", username: "user")
+        await container.connect(to: host)
+
+        mock.onExecuteCommand = { command in
+            if command == "herdr --version" {
+                return SSHCommandResult(
+                    exitCode: 127,
+                    stdout: "",
+                    stderr: "zsh:1: command not found: herdr\n"
+                )
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "")
+        }
+
+        await container.refreshHerdrState()
+        XCTAssertFalse(container.herdrAvailability.isAvailable)
+        XCTAssertNil(
+            container.herdrError,
+            "Unavailable reason lives in herdrAvailability without duplicating herdrError")
+    }
+
+    func testDemoModeHerdrSessionsListWithoutError() async throws {
+        let container = AppContainer.demo()
+        let demoChallenge = HostKeyChallenge(
+            hostname: "demo.local", port: 22, algorithm: "ssh-ed25519",
+            fingerprint: "SHA256:demo-fingerprint")
+        await container.trustStore.save(demoChallenge)
+
+        let host = try Host(name: "Demo Herdr", hostname: "demo.local", username: "dev")
+        await container.connect(to: host)
+
+        await container.refreshHerdrState()
+        let sessions = await container.listHerdrSessions()
+        XCTAssertEqual(sessions.map(\.name), ["default"])
+        XCTAssertTrue(sessions.first?.isDefault ?? false)
+        XCTAssertNil(container.herdrError)
+
+        let selected = await container.selectHerdrWorkspace(id: "ws-main")
+        XCTAssertTrue(selected)
+        XCTAssertEqual(container.activeHerdrWorkspaceID, "ws-main")
+    }
+
+    func testSelectSameHerdrSessionIsNoOpAndSwitchClearsWorkspaceBeforeSavingMetadata() async throws {
+        let mock = MockSSHConnection()
+        let transport = ControllableTransport()
+        transport.onConnect = { _ in mock }
+        let store = InMemorySessionRestorationStore()
+        let container = AppContainer(
+            transport: transport,
+            restorationStore: store,
+            reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
+            reconnectCoordinator: ReconnectCoordinator(
+                clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
+        )
+        let host = try Host(name: "Switch Host", hostname: "switch.test", username: "user")
+        await container.connect(to: host)
+
+        let recorder = HerdrCommandRecorder()
+        mock.onExecuteCommand = { command in
+            await recorder.append(command)
+            if command == HerdrCommand.sessionList.renderedCommand {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout:
+                        #"{"sessions":[{"name":"A","default":false,"running":true},{"name":"B","default":false,"running":true}]}"#
+                )
+            }
+            if command == "herdr --version" {
+                return SSHCommandResult(exitCode: 0, stdout: "herdr 0.9.5\n")
+            }
+            if command == "herdr --session 'A' workspace list" {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout:
+                        #"{"workspaces":[{"workspace_id":"ws-a","label":"A","pane_count":1}]}"#
+                )
+            }
+            if command == "herdr --session 'A' pane list" {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout:
+                        #"{"panes":[{"pane_id":"p-a","workspace_id":"ws-a","label":"agent","agent_status":"idle"}]}"#
+                )
+            }
+            if command == "herdr --session 'B' workspace list" {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout:
+                        #"{"workspaces":[{"workspace_id":"ws-b","label":"B","pane_count":1}]}"#
+                )
+            }
+            if command == "herdr --session 'B' pane list" {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout:
+                        #"{"panes":[{"pane_id":"p-b","workspace_id":"ws-b","label":"agent","agent_status":"idle"}]}"#
+                )
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "")
+        }
+
+        _ = await container.listHerdrSessions()
+        let selectedA = await container.selectHerdrSession(name: "A")
+        XCTAssertTrue(selectedA)
+        let selectedWorkspaceA = await container.selectHerdrWorkspace(id: "ws-a")
+        XCTAssertTrue(selectedWorkspaceA)
+        XCTAssertEqual(container.activeHerdrWorkspaceID, "ws-a")
+
+        let beforeReselect = await recorder.all().count
+        let reselectedA = await container.selectHerdrSession(name: " A ")
+        XCTAssertTrue(reselectedA)
+        let afterReselect = await recorder.all().count
+        XCTAssertEqual(afterReselect, beforeReselect)
+        XCTAssertEqual(container.herdrWorkspaces.map(\.id), ["ws-a"])
+        XCTAssertEqual(container.activeHerdrWorkspaceID, "ws-a")
+
+        let selectedB = await container.selectHerdrSession(name: "B")
+        XCTAssertTrue(selectedB)
+        XCTAssertNil(container.activeHerdrWorkspaceID)
+        XCTAssertEqual(container.herdrWorkspaces.map(\.id), ["ws-b"])
+        let metadata = try await store.load()
+        XCTAssertEqual(metadata?.herdrSessionName, "B")
+        XCTAssertNil(metadata?.lastUsedMultiplexerTarget)
+    }
+
+    func testHerdrSplitPaneInFlightGuardPreventsDuplicateCommands() async throws {
+        let mock = MockSSHConnection()
+        let gate = HerdrResponseGate()
+        let recorder = HerdrCommandRecorder()
+        let transport = ControllableTransport()
+        transport.onConnect = { _ in mock }
+        let container = AppContainer(
+            transport: transport,
+            reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
+            reconnectCoordinator: ReconnectCoordinator(
+                clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
+        )
+        let host = try Host(name: "Split Guard Host", hostname: "split.test", username: "user")
+        await container.connect(to: host)
+
+        mock.onExecuteCommand = { command in
+            await recorder.append(command)
+            if command == "herdr --version" {
+                return SSHCommandResult(exitCode: 0, stdout: "herdr 0.9.5\n")
+            }
+            if command == "herdr workspace list" {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout:
+                        #"{"workspaces":[{"workspace_id":"ws-1","label":"main","pane_count":1}]}"#
+                )
+            }
+            if command == "herdr pane list" {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout:
+                        #"{"panes":[{"pane_id":"p-1","workspace_id":"ws-1","label":"agent","agent_status":"idle"}]}"#
+                )
+            }
+            if command == "herdr pane split 'p-1' --direction 'right'" {
+                await gate.waitIfDelayed()
+                return SSHCommandResult(exitCode: 0, stdout: "")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "")
+        }
+
+        await container.refreshHerdrState()
+        await gate.delayNext()
+        let firstSplit = Task { @MainActor in
+            await container.splitHerdrPane(paneID: "p-1")
+        }
+        await gate.waitForEntry()
+        XCTAssertTrue(container.splittingHerdrPaneIDs.contains("p-1"))
+
+        let duplicateSplit = await container.splitHerdrPane(paneID: "p-1")
+        XCTAssertFalse(duplicateSplit.success)
+        XCTAssertNil(duplicateSplit.error)
+
+        await gate.release()
+        let firstResult = await firstSplit.value
+        XCTAssertTrue(firstResult.success)
+        XCTAssertFalse(container.splittingHerdrPaneIDs.contains("p-1"))
+        let splitCount = await recorder.count("herdr pane split 'p-1' --direction 'right'")
+        XCTAssertEqual(splitCount, 1)
+    }
+
+    func testHerdrSplitGuardClearsWhenContextSwitchesAwayAndBack() async throws {
+        let mock = MockSSHConnection()
+        let gate = HerdrResponseGate()
+        let transport = ControllableTransport()
+        transport.onConnect = { _ in mock }
+        let container = AppContainer(
+            transport: transport,
+            reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
+            reconnectCoordinator: ReconnectCoordinator(
+                clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
+        )
+        let host = try Host(name: "Split Context Host", hostname: "split-context.test", username: "user")
+        await container.connect(to: host)
+        mock.onExecuteCommand = { command in
+            if command == "herdr --version" {
+                return SSHCommandResult(exitCode: 0, stdout: "herdr 0.9.5\\n")
+            }
+            if command == HerdrCommand.sessionList.renderedCommand {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: #"{"sessions":[{"name":"A","default":false,"running":true},{"name":"B","default":false,"running":true}]}"#)
+            }
+            if command == "herdr --session 'A' workspace list" {
+                return SSHCommandResult(exitCode: 0, stdout: #"{"workspaces":[{"workspace_id":"ws-a","label":"A","pane_count":1}]}"#)
+            }
+            if command == "herdr --session 'A' pane list" {
+                return SSHCommandResult(exitCode: 0, stdout: #"{"panes":[{"pane_id":"p-a","workspace_id":"ws-a","label":"agent","agent_status":"idle"}]}"#)
+            }
+            if command == "herdr --session 'B' workspace list" {
+                return SSHCommandResult(exitCode: 0, stdout: #"{"workspaces":[{"workspace_id":"ws-b","label":"B","pane_count":0}]}"#)
+            }
+            if command == "herdr --session 'B' pane list" {
+                return SSHCommandResult(exitCode: 0, stdout: #"{"panes":[]}"#)
+            }
+            if command == "herdr --session 'A' pane split 'p-a' --direction 'right'" {
+                await gate.waitIfDelayed()
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "")
+        }
+        _ = await container.listHerdrSessions()
+        let selectedA = await container.selectHerdrSession(name: "A")
+        XCTAssertTrue(selectedA)
+        await gate.delayNext()
+        let split = Task { @MainActor in await container.splitHerdrPane(paneID: "p-a") }
+        await gate.waitForEntry()
+        XCTAssertEqual(container.splittingHerdrPaneIDs, ["p-a"])
+        let selectedB = await container.selectHerdrSession(name: "B")
+        XCTAssertTrue(selectedB)
+        let returnedToA = await container.selectHerdrSession(name: "A")
+        XCTAssertTrue(returnedToA)
+        XCTAssertTrue(container.splittingHerdrPaneIDs.isEmpty)
+        await gate.release()
+        _ = await split.value
+        XCTAssertTrue(container.splittingHerdrPaneIDs.isEmpty)
+    }
+
+    func testHerdrCreateWorkspaceTrimsWorkingDirectoryAndProjectsErrors() async throws {
+        let mock = MockSSHConnection()
+        let recorder = HerdrCommandRecorder()
+        let transport = ControllableTransport()
+        transport.onConnect = { _ in mock }
+        let container = AppContainer(
+            transport: transport,
+            reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
+            reconnectCoordinator: ReconnectCoordinator(
+                clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
+        )
+        let host = try Host(name: "Create WS Trim", hostname: "trim.test", username: "user")
+        await container.connect(to: host)
+        let sessionID = try XCTUnwrap(container.selectedSessionID)
+        let runtime = try XCTUnwrap(container.runtime(for: sessionID))
+
+        mock.onExecuteCommand = { command in
+            await recorder.append(command)
+            if command == "herdr --version" {
+                return SSHCommandResult(exitCode: 0, stdout: "herdr 0.9.5\n")
+            }
+            if command == "herdr workspace list" {
+                return SSHCommandResult(exitCode: 0, stdout: "[]")
+            }
+            if command == "herdr pane list" {
+                return SSHCommandResult(exitCode: 0, stdout: "[]")
+            }
+            if command.contains("workspace create") {
+                if command.contains("fail-ws") {
+                    return SSHCommandResult(exitCode: 1, stdout: "", stderr: "create failed\n")
+                }
+                return SSHCommandResult(exitCode: 0, stdout: "")
+            }
+            if command.contains("pane split") {
+                return SSHCommandResult(exitCode: 1, stdout: "", stderr: "split failed\n")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "")
+        }
+
+        let trimmedResult = await container.createHerdrWorkspace(label: "web", cwd: "  /srv/web  ")
+        XCTAssertTrue(trimmedResult.success)
+        let sawTrimmed = await recorder.contains(
+            "herdr workspace create --cwd '/srv/web' --label 'web'")
+        XCTAssertTrue(sawTrimmed)
+
+        let blankCwdResult = await container.createHerdrWorkspace(label: "dot", cwd: "   \n ")
+        XCTAssertTrue(blankCwdResult.success)
+        let sawDot = await recorder.contains("herdr workspace create --cwd '.' --label 'dot'")
+        XCTAssertTrue(sawDot)
+
+        let createFail = await container.createHerdrWorkspace(label: "fail-ws", cwd: ".")
+        XCTAssertFalse(createFail.success)
+        XCTAssertEqual(container.herdrError, "create failed")
+        XCTAssertEqual(runtime.herdr.actionError, "create failed")
+
+        let splitFail = await container.splitHerdrPane(paneID: "p-missing")
+        XCTAssertFalse(splitFail.success)
+        XCTAssertEqual(container.herdrError, "split failed")
+        XCTAssertEqual(runtime.herdr.actionError, "split failed")
+        await container.refreshHerdrState()
+        XCTAssertEqual(container.herdrError, "split failed")
+        XCTAssertEqual(runtime.herdr.actionError, "split failed")
+
+        let selectFail = await container.selectHerdrWorkspace(id: "missing-ws")
+        XCTAssertFalse(selectFail)
+        XCTAssertEqual(
+            container.herdrError,
+            "Herdr workspace is not available. Refresh and select an existing workspace.")
+        XCTAssertEqual(runtime.herdr.actionError, container.herdrError)
+    }
+
+    func testCancelledHerdrRefreshPreservesHealthyState() async throws {
+        final class CancellationSwitch: @unchecked Sendable {
+            var shouldCancel = false
+        }
+        let cancellation = CancellationSwitch()
+        let mock = MockSSHConnection()
+        let transport = ControllableTransport()
+        transport.onConnect = { _ in mock }
+        let container = AppContainer(
+            transport: transport,
+            reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
+            reconnectCoordinator: ReconnectCoordinator(
+                clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
+        )
+        let host = try Host(name: "Cancelled Herdr Refresh", hostname: "cancel.test", username: "user")
+        await container.connect(to: host)
+        mock.onExecuteCommand = { command in
+            if command == "herdr --version" {
+                return SSHCommandResult(exitCode: 0, stdout: "herdr 0.9.5\\n")
+            }
+            if command == "herdr workspace list" {
+                if cancellation.shouldCancel { throw TransportError.cancelled }
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: #"{"workspaces":[{"workspace_id":"ws-1","label":"main","pane_count":1}]}"#)
+            }
+            if command == "herdr pane list" {
+                return SSHCommandResult(exitCode: 0, stdout: "[]")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "")
+        }
+
+        await container.refreshHerdrState()
+        XCTAssertTrue(container.herdrAvailability.isAvailable)
+        XCTAssertEqual(container.herdrWorkspaces.map(\.id), ["ws-1"])
+        cancellation.shouldCancel = true
+        await container.refreshHerdrState()
+        XCTAssertTrue(container.herdrAvailability.isAvailable)
+        XCTAssertEqual(container.herdrWorkspaces.map(\.id), ["ws-1"])
+        XCTAssertNil(container.herdrError)
+    }
+
+    func testHerdrPollingStopsWhenAvailabilityBecomesUnavailable() async throws {
+        let mock = MockSSHConnection()
+        let transport = ControllableTransport()
+        transport.onConnect = { _ in mock }
+        let container = AppContainer(
+            transport: transport,
+            reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
+            reconnectCoordinator: ReconnectCoordinator(
+                clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
+        )
+        let host = try Host(name: "Poll Stop Host", hostname: "pollstop.test", username: "user")
+        await container.connect(to: host)
+
+        final class ProbeCounter: @unchecked Sendable {
+            var count = 0
+        }
+        let counter = ProbeCounter()
+        mock.onExecuteCommand = { command in
+            if command == "herdr --version" {
+                counter.count += 1
+                if counter.count == 1 {
+                    return SSHCommandResult(exitCode: 0, stdout: "herdr 0.9.5\n")
+                }
+                return SSHCommandResult(exitCode: 127, stdout: "", stderr: "command not found\n")
+            }
+            if command == "herdr workspace list" {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: #"{"workspaces":[{"workspace_id":"ws-1","label":"main","pane_count":0}]}"#
+                )
+            }
+            if command == "herdr pane list" {
+                return SSHCommandResult(exitCode: 0, stdout: "[]")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "")
+        }
+
+        await container.refreshHerdrState()
+        XCTAssertTrue(container.herdrAvailability.isAvailable)
+
+        container.startHerdrPolling(interval: 0.03, refreshImmediately: false)
+        XCTAssertTrue(container.isPollingHerdr)
+
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertFalse(container.herdrAvailability.isAvailable)
+        XCTAssertFalse(container.isPollingHerdr)
+    }
+
+    func testHerdrRejectsSessionAndWorkspaceIdentifiersWithBackslashOrApostrophe() async throws {
+        let mock = MockSSHConnection()
+        let recorder = HerdrCommandRecorder()
+        let transport = ControllableTransport()
+        transport.onConnect = { _ in mock }
+        let container = AppContainer(
+            transport: transport,
+            reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
+            reconnectCoordinator: ReconnectCoordinator(
+                clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
+        )
+        let host = try Host(name: "Fish Herdr Host", hostname: "fish-herdr.test", username: "user")
+        await container.connect(to: host)
+
+        mock.onExecuteCommand = { command in
+            await recorder.append(command)
+            if command == "herdr --version" {
+                return SSHCommandResult(exitCode: 0, stdout: "herdr 0.9.5\n")
+            }
+            if command == HerdrCommand.sessionList.renderedCommand {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: #"{"sessions":[{"name":"default","default":true,"running":true},{"name":"bad\\session","default":false,"running":true},{"name":"bad'session","default":false,"running":true}]}"#
+                )
+            }
+            if command == "herdr workspace list" {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: #"{"workspaces":[{"workspace_id":"ws\\1","label":"bad-bs","pane_count":1},{"workspace_id":"ws'1","label":"bad-sq","pane_count":1}]}"#
+                )
+            }
+            if command == "herdr pane list" {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: #"{"panes":[{"pane_id":"p\\1","workspace_id":"ws\\1","label":"bs","agent_status":"idle"},{"pane_id":"p'1","workspace_id":"ws'1","label":"sq","agent_status":"idle"}]}"#
+                )
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "")
+        }
+
+        await container.refreshHerdrState()
+        _ = await container.listHerdrSessions()
+        let beforeCount = await recorder.all().count
+
+        let backslashSelected = await container.selectHerdrSession(name: "bad\\session")
+        XCTAssertFalse(backslashSelected)
+        XCTAssertNil(container.activeHerdrSessionName)
+        XCTAssertEqual(
+            container.herdrError,
+            MultiplexerControlError.invalidIdentifier("bad\\session").localizedDescription)
+
+        let apostropheSelected = await container.selectHerdrSession(name: "bad'session")
+        XCTAssertFalse(apostropheSelected)
+        XCTAssertNil(container.activeHerdrSessionName)
+        XCTAssertEqual(
+            container.herdrError,
+            MultiplexerControlError.invalidIdentifier("bad'session").localizedDescription)
+
+        let wsBackslash = await container.selectHerdrWorkspace(id: "ws\\1")
+        XCTAssertFalse(wsBackslash)
+        XCTAssertNil(container.activeHerdrWorkspaceID)
+
+        let wsApostrophe = await container.selectHerdrWorkspace(id: "ws'1")
+        XCTAssertFalse(wsApostrophe)
+        XCTAssertNil(container.activeHerdrWorkspaceID)
+
+        let splitBackslash = await container.splitHerdrPane(paneID: "p\\1")
+        XCTAssertFalse(splitBackslash.success)
+        XCTAssertEqual(
+            splitBackslash.error,
+            MultiplexerControlError.invalidIdentifier("p\\1").localizedDescription)
+
+        let runApostrophe = await container.runHerdrPaneCommand(
+            paneID: "p'1", command: "ls", approved: true)
+        XCTAssertFalse(runApostrophe.success)
+        XCTAssertEqual(
+            runApostrophe.error,
+            MultiplexerControlError.invalidIdentifier("p'1").localizedDescription)
+
+        do {
+            _ = try await container.readHerdrPaneOutput(paneID: "p\\1")
+            XCTFail("Expected invalidIdentifier error")
+        } catch {
+            XCTAssertEqual(error as? MultiplexerControlError, .invalidIdentifier("p\\1"))
+        }
+
+        let afterCount = await recorder.all().count
+        XCTAssertEqual(
+            afterCount, beforeCount,
+            "Unsafe session/workspace/pane names must be refused locally without executing SSH commands")
+    }
+
+    func testHerdrDefaultSessionOptionRemainsReachableAfterNamedContextRefreshFailure() async throws {
+        final class FailureMode: @unchecked Sendable {
+            var failReviewRefresh = false
+            var transportError = false
+        }
+        let mode = FailureMode()
+        let mock = MockSSHConnection()
+        let transport = ControllableTransport()
+        transport.onConnect = { _ in mock }
+        let container = AppContainer(
+            transport: transport,
+            reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
+            reconnectCoordinator: ReconnectCoordinator(
+                clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
+        )
+        let host = try Host(name: "Recoverable Herdr", hostname: "recover.test", username: "user")
+        await container.connect(to: host)
+
+        mock.onExecuteCommand = { command in
+            if command == "herdr --version" {
+                if mode.transportError {
+                    throw TransportError.timeout
+                }
+                return SSHCommandResult(exitCode: 0, stdout: "herdr 0.9.5\n")
+            }
+            if command == HerdrCommand.sessionList.renderedCommand {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: #"{"sessions":[{"name":"default","default":true,"running":true},{"name":"review","default":false,"running":true}]}"#
+                )
+            }
+            if command == "herdr --session 'review' workspace list" {
+                if mode.failReviewRefresh {
+                    return SSHCommandResult(exitCode: 0, stdout: "not json")
+                }
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: #"{"workspaces":[{"workspace_id":"ws-r","label":"review","pane_count":0}]}"#
+                )
+            }
+            if command == "herdr --session 'review' pane list" {
+                return SSHCommandResult(exitCode: 0, stdout: "[]")
+            }
+            if command == "herdr workspace list" {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: #"{"workspaces":[{"workspace_id":"ws-d","label":"default","pane_count":0}]}"#
+                )
+            }
+            if command == "herdr pane list" {
+                return SSHCommandResult(exitCode: 0, stdout: "[]")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "")
+        }
+
+        _ = await container.listHerdrSessions()
+        let selectedReview = await container.selectHerdrSession(name: "review")
+        XCTAssertTrue(selectedReview)
+        XCTAssertEqual(container.activeHerdrSessionName, "review")
+
+        // 1) Parse error in named context keeps availability and exposes error, keeping selector mounted
+        mode.failReviewRefresh = true
+        await container.refreshHerdrState()
+        XCTAssertTrue(container.herdrAvailability.isAvailable)
+        XCTAssertNotNil(container.herdrError)
+        XCTAssertTrue(HerdrAgentCardsView.showsSessionSelector(for: container))
+        XCTAssertEqual(HerdrAgentCardsView.sessionSelectorLabel(for: container), "Session: review")
+
+        // 2) Even if availability becomes unavailable while a named context is selected, selector stays reachable
+        mode.transportError = true
+        await container.refreshHerdrState()
+        XCTAssertFalse(container.herdrAvailability.isAvailable)
+        XCTAssertEqual(container.activeHerdrSessionName, "review")
+        XCTAssertTrue(HerdrAgentCardsView.showsSessionSelector(for: container))
+        XCTAssertEqual(HerdrAgentCardsView.sessionSelectorLabel(for: container), "Session: review")
+
+        let cardsView = HerdrAgentCardsView(isStandalone: true).environmentObject(container)
+        let hosting = UIHostingController(rootView: cardsView)
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 393, height: 852))
+        window.rootViewController = hosting
+        window.makeKeyAndVisible()
+        hosting.view.layoutIfNeeded()
+        XCTAssertGreaterThan(hosting.view.subviews.count, 0)
+
+        // Recovering back to Default via the selector's Default action succeeds once connected
+        mode.transportError = false
+        mode.failReviewRefresh = false
+        let returnedDefault = await HerdrAgentCardsView.selectDefaultSession(in: container)
+        XCTAssertTrue(returnedDefault)
+        XCTAssertNil(container.activeHerdrSessionName)
+        XCTAssertTrue(container.herdrAvailability.isAvailable)
+        XCTAssertTrue(HerdrAgentCardsView.showsSessionSelector(for: container))
+        XCTAssertEqual(HerdrAgentCardsView.sessionSelectorLabel(for: container), "Default session")
+        XCTAssertEqual(container.herdrWorkspaces.map(\.id), ["ws-d"])
+    }
+
+    func testOlderHerdrRefreshDoesNotOverwriteNewerExecutableCache() async throws {
+        let mock = MockSSHConnection()
+        let gate = HerdrResponseGate()
+        let recorder = HerdrCommandRecorder()
+        let transport = ControllableTransport()
+        transport.onConnect = { _ in mock }
+        let container = AppContainer(
+            transport: transport,
+            reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
+            reconnectCoordinator: ReconnectCoordinator(
+                clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
+        )
+        let host = try Host(name: "Stale Probe Host", hostname: "stale-probe.test", username: "user")
+        await container.connect(to: host)
+        let sessionID = try XCTUnwrap(container.selectedSessionID)
+        let runtime = try XCTUnwrap(container.runtime(for: sessionID))
+
+        final class ProbeState: @unchecked Sendable {
+            var directProbeCount = 0
+        }
+        let state = ProbeState()
+        let discoveredBinary = "/opt/homebrew/bin/herdr"
+
+        mock.onExecuteCommand = { command in
+            await recorder.append(command)
+            if command == "herdr --version" {
+                state.directProbeCount += 1
+                let count = state.directProbeCount
+                if count == 1 {
+                    // Older refresh (Gen 1) stalls on direct probe and eventually reports default binary
+                    await gate.waitIfDelayed()
+                    return SSHCommandResult(exitCode: 0, stdout: "herdr 0.9.5\n")
+                }
+                // Newer refresh (Gen 2) falls back to login-path discovery
+                return SSHCommandResult(exitCode: 127, stdout: "", stderr: "command not found\n")
+            }
+            if command == HerdrExecutableDiscovery.loginPathCommand {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout:
+                        "\(HerdrExecutableDiscovery.beginSentinel)\n\(discoveredBinary)\n\(HerdrExecutableDiscovery.endSentinel)\n"
+                )
+            }
+            if command == "'\(discoveredBinary)' --version" {
+                return SSHCommandResult(exitCode: 0, stdout: "herdr 0.9.6\n")
+            }
+            if command == "'\(discoveredBinary)' workspace list" {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: #"{"workspaces":[{"workspace_id":"ws-1","label":"main","pane_count":1}]}"#
+                )
+            }
+            if command == "'\(discoveredBinary)' pane list" {
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: #"{"panes":[{"pane_id":"p-1","workspace_id":"ws-1","label":"agent","agent_status":"idle"}]}"#
+                )
+            }
+            if command == "'\(discoveredBinary)' pane split 'p-1' --direction 'right'" {
+                return SSHCommandResult(exitCode: 0, stdout: "")
+            }
+            return SSHCommandResult(exitCode: 0, stdout: "")
+        }
+
+        await gate.delayNext()
+        let firstRefresh = Task { @MainActor in
+            await container.refreshHerdrState()
+        }
+        await gate.waitForEntry()
+
+        // Newer refresh resolves discoveredBinary and caches it
+        await container.refreshHerdrState()
+        XCTAssertEqual(runtime.herdr.executable, discoveredBinary)
+        XCTAssertEqual(container.herdrAvailability.version, "herdr 0.9.6")
+
+        // Older refresh finishes and must NOT overwrite runtime.herdr.executable back to "herdr"
+        await gate.release()
+        await firstRefresh.value
+
+        XCTAssertEqual(runtime.herdr.executable, discoveredBinary)
+        XCTAssertEqual(container.herdrAvailability.version, "herdr 0.9.6")
+
+        let split = await container.splitHerdrPane(paneID: "p-1")
+        XCTAssertTrue(split.success)
+        let usedDiscoveredBinary = await recorder.contains(
+            "'\(discoveredBinary)' pane split 'p-1' --direction 'right'")
+        XCTAssertTrue(usedDiscoveredBinary)
     }
 }

@@ -305,6 +305,9 @@ public actor DemoSSHConnection: SSHConnection, SSHCommandExecuting {
             }
         } else if trimmed == HerdrCommand.probe || trimmed == "herdr --version" || trimmed == "herdr -v" || trimmed == "herdr version" {
             result = SSHCommandResult(exitCode: 0, stdout: "herdr 0.1.0\n", stderr: "")
+        } else if trimmed.contains("herdr session list") {
+            let payload = #"{"id":"cli:session:list","result":{"sessions":[{"name":"default","default":true,"running":true}]}}"#
+            result = SSHCommandResult(exitCode: 0, stdout: payload + "\n", stderr: "")
         } else if trimmed.contains("herdr workspace list") || trimmed.contains("herdr status") {
             let data = (try? JSONEncoder().encode(herdrWorkspaces)) ?? Data()
             result = SSHCommandResult(exitCode: 0, stdout: String(data: data, encoding: .utf8)! + "\n", stderr: "")
@@ -910,10 +913,12 @@ private struct ShellLexResult {
 /// model; those cases are sent to review instead of being treated as safe.
 private enum ShellTokenizer {
     static func tokenize(_ source: String) -> ShellLexResult {
-        let characters = Array(source)
+        // Tokenize at the Unicode scalar level so a backslash before CRLF escapes only CR,
+        // leaving LF as a shell command separator (matching POSIX byte semantics).
+        let scalars = Array(source.unicodeScalars)
         var tokens: [ShellToken] = []
         var word = ""
-        var quote: Character?
+        var quote: Unicode.Scalar?
         var unsupported = false
         var index = 0
         let commandSubstitutions = commandSubstitutions(in: source)
@@ -924,74 +929,74 @@ private enum ShellTokenizer {
             word = ""
         }
 
-        while index < characters.count {
-            let character = characters[index]
+        while index < scalars.count {
+            let scalar = scalars[index]
             if let activeQuote = quote {
-                if character == activeQuote {
+                if scalar == activeQuote {
                     quote = nil
                 } else if activeQuote == "'" {
-                    word.append(character)
-                } else if character == "\\" {
-                    guard index + 1 < characters.count else {
+                    word.unicodeScalars.append(scalar)
+                } else if scalar == "\\" {
+                    guard index + 1 < scalars.count else {
                         unsupported = true
                         break
                     }
                     index += 1
-                    word.append(characters[index])
+                    word.unicodeScalars.append(scalars[index])
                 } else {
-                    if character == "$" || (activeQuote == "\"" && character == "`") { unsupported = true }
-                    word.append(character)
+                    if scalar == "$" || (activeQuote == "\"" && scalar == "`") { unsupported = true }
+                    word.unicodeScalars.append(scalar)
                 }
                 index += 1
                 continue
             }
 
-            if character == "'" || character == "\"" {
-                quote = character
+            if scalar == "'" || scalar == "\"" {
+                quote = scalar
                 index += 1
                 continue
             }
-            if character == "\\" {
-                guard index + 1 < characters.count else {
+            if scalar == "\\" {
+                guard index + 1 < scalars.count else {
                     unsupported = true
                     break
                 }
                 index += 1
-                word.append(characters[index])
+                word.unicodeScalars.append(scalars[index])
                 index += 1
                 continue
             }
-            if character.isWhitespace {
+            if scalar.properties.isWhitespace {
                 flushWord()
                 // A newline is a command separator, unlike spaces and tabs.
-                if character == "\n" || character == "\r" {
+                if scalar == "\n" || scalar == "\r" {
                     tokens.append(ShellToken(value: ";", isOperator: true))
                 }
                 index += 1
                 continue
             }
-            if character == "$" {
+            if scalar == "$" {
                 unsupported = true
-                word.append(character)
+                word.unicodeScalars.append(scalar)
                 index += 1
                 continue
             }
-            if character == "`" {
+            if scalar == "`" {
                 flushWord()
                 tokens.append(ShellToken(value: "`", isOperator: true))
                 unsupported = true
                 index += 1
                 continue
             }
-            if "|;&><(){}".contains(character) {
+            if "|;&><(){}".unicodeScalars.contains(scalar) {
                 flushWord()
-                var operation = String(character)
-                if index + 1 < characters.count {
-                    let next = characters[index + 1]
-                    if (character == "|" && next == "|") || (character == "&" && next == "&") ||
-                        (character == ">" && next == ">") || (character == "<" && next == "<") ||
-                        (character == "&" && next == ">") {
-                        operation.append(next)
+                var operation = String(scalar)
+                if index + 1 < scalars.count {
+                    let next = scalars[index + 1]
+                    if (scalar == "|" && next == "|") || (scalar == "&" && next == "&") ||
+                        (scalar == ">" && next == ">") || (scalar == "<" && next == "<") ||
+                        (scalar == "&" && next == ">") {
+                        operation.unicodeScalars.append(next)
                         index += 1
                     }
                 }
@@ -999,10 +1004,10 @@ private enum ShellTokenizer {
                 index += 1
                 continue
             }
-            if character == "#" && word.isEmpty {
+            if scalar == "#" && word.isEmpty {
                 unsupported = true
             }
-            word.append(character)
+            word.unicodeScalars.append(scalar)
             index += 1
         }
 
@@ -1016,32 +1021,32 @@ private enum ShellTokenizer {
     }
 
     static func commandSubstitutions(in source: String) -> [String] {
-        let characters = Array(source)
+        let scalars = Array(source.unicodeScalars)
         var substitutions: [String] = []
-        var quote: Character?
+        var quote: Unicode.Scalar?
         var index = 0
 
-        while index < characters.count {
-            let character = characters[index]
+        while index < scalars.count {
+            let scalar = scalars[index]
             if let activeQuote = quote {
-                if character == "\\" && activeQuote == "\"" {
+                if scalar == "\\" && activeQuote == "\"" {
                     index += 2
                     continue
                 }
-                if character == activeQuote {
+                if scalar == activeQuote {
                     quote = nil
                     index += 1
                     continue
                 }
                 if activeQuote == "\"" {
-                    if character == "$", index + 1 < characters.count, characters[index + 1] == "(" {
-                        if let (body, endIndex) = parenthesizedBody(in: characters, openingIndex: index + 1) {
+                    if scalar == "$", index + 1 < scalars.count, scalars[index + 1] == "(" {
+                        if let (body, endIndex) = parenthesizedBody(in: scalars, openingIndex: index + 1) {
                             substitutions.append(body)
                             index = endIndex + 1
                             continue
                         }
                     }
-                    if character == "`", let (body, endIndex) = backtickBody(in: characters, openingIndex: index) {
+                    if scalar == "`", let (body, endIndex) = backtickBody(in: scalars, openingIndex: index) {
                         substitutions.append(body)
                         index = endIndex + 1
                         continue
@@ -1051,23 +1056,23 @@ private enum ShellTokenizer {
                 continue
             }
 
-            if character == "'" || character == "\"" {
-                quote = character
+            if scalar == "'" || scalar == "\"" {
+                quote = scalar
                 index += 1
                 continue
             }
-            if character == "\\" {
+            if scalar == "\\" {
                 index += 2
                 continue
             }
-            if character == "$", index + 1 < characters.count, characters[index + 1] == "(" {
-                if let (body, endIndex) = parenthesizedBody(in: characters, openingIndex: index + 1) {
+            if scalar == "$", index + 1 < scalars.count, scalars[index + 1] == "(" {
+                if let (body, endIndex) = parenthesizedBody(in: scalars, openingIndex: index + 1) {
                     substitutions.append(body)
                     index = endIndex + 1
                     continue
                 }
             }
-            if character == "`", let (body, endIndex) = backtickBody(in: characters, openingIndex: index) {
+            if scalar == "`", let (body, endIndex) = backtickBody(in: scalars, openingIndex: index) {
                 substitutions.append(body)
                 index = endIndex + 1
                 continue
@@ -1078,15 +1083,15 @@ private enum ShellTokenizer {
     }
 
     static func tmuxFormatCommands(in source: String) -> [String] {
-        let characters = Array(source)
+        let scalars = Array(source.unicodeScalars)
         var commands: [String] = []
         var index = 0
-        while index + 1 < characters.count {
-            guard characters[index] == "#", characters[index + 1] == "(" else {
+        while index + 1 < scalars.count {
+            guard scalars[index] == "#", scalars[index + 1] == "(" else {
                 index += 1
                 continue
             }
-            if let (body, endIndex) = parenthesizedBody(in: characters, openingIndex: index + 1) {
+            if let (body, endIndex) = parenthesizedBody(in: scalars, openingIndex: index + 1) {
                 commands.append(body)
                 index = endIndex + 1
             } else {
@@ -1096,32 +1101,32 @@ private enum ShellTokenizer {
         return commands
     }
 
-    private static func parenthesizedBody(in characters: [Character], openingIndex: Int) -> (String, Int)? {
+    private static func parenthesizedBody(in scalars: [Unicode.Scalar], openingIndex: Int) -> (String, Int)? {
         var depth = 1
-        var quote: Character?
+        var quote: Unicode.Scalar?
         var index = openingIndex + 1
-        while index < characters.count {
-            let character = characters[index]
+        while index < scalars.count {
+            let scalar = scalars[index]
             if let activeQuote = quote {
-                if character == "\\" {
+                if scalar == "\\" {
                     index += 2
                     continue
                 }
-                if character == activeQuote { quote = nil }
+                if scalar == activeQuote { quote = nil }
                 index += 1
                 continue
             }
-            if character == "'" || character == "\"" {
-                quote = character
-            } else if character == "\\" {
+            if scalar == "'" || scalar == "\"" {
+                quote = scalar
+            } else if scalar == "\\" {
                 index += 2
                 continue
-            } else if character == "(" {
+            } else if scalar == "(" {
                 depth += 1
-            } else if character == ")" {
+            } else if scalar == ")" {
                 depth -= 1
                 if depth == 0 {
-                    return (String(characters[(openingIndex + 1)..<index]), index)
+                    return (String(String.UnicodeScalarView(scalars[(openingIndex + 1)..<index])), index)
                 }
             }
             index += 1
@@ -1129,15 +1134,15 @@ private enum ShellTokenizer {
         return nil
     }
 
-    private static func backtickBody(in characters: [Character], openingIndex: Int) -> (String, Int)? {
+    private static func backtickBody(in scalars: [Unicode.Scalar], openingIndex: Int) -> (String, Int)? {
         var index = openingIndex + 1
-        while index < characters.count {
-            if characters[index] == "\\" {
+        while index < scalars.count {
+            if scalars[index] == "\\" {
                 index += 2
                 continue
             }
-            if characters[index] == "`" {
-                return (String(characters[(openingIndex + 1)..<index]), index)
+            if scalars[index] == "`" {
+                return (String(String.UnicodeScalarView(scalars[(openingIndex + 1)..<index])), index)
             }
             index += 1
         }
@@ -1217,12 +1222,11 @@ public struct CommandPolicy: Sendable {
     }
 
     private func commandWithoutTrailingLineEndings(_ command: String) -> String {
-        var normalized = command
-        while let last = normalized.last {
-            if last != "\n" && last != "\r" { break }
-            normalized.removeLast()
+        var scalars = command.unicodeScalars
+        while let last = scalars.last, last == "\n" || last == "\r" {
+            scalars.removeLast()
         }
-        return normalized
+        return String(scalars)
     }
 
     private func splitIntoSegments(_ tokens: [ShellToken]) -> [[ShellToken]] {
@@ -1272,6 +1276,9 @@ public struct CommandPolicy: Sendable {
             default: risk = moshServerRisk(arguments)
             }
             if risk == .blocked { return .blocked }
+            if segment.contains(where: { $0.isOperator && [">", ">>", "<", "<<", "&>"].contains($0.value) }) {
+                return .reviewRequired
+            }
             if words.prefix(executableIndex).contains(where: { commandName($0) == "sudo" }) {
                 return .reviewRequired
             }
@@ -1499,6 +1506,9 @@ public struct CommandPolicy: Sendable {
             }
             return .reviewRequired
 
+        case "session":
+            return isExactHerdrSessionList(arguments) ? .safe : .reviewRequired
+
         case "pane":
             let action = subcommands.count > 1 ? subcommands[1] : ""
             if ["list", "ls", "read"].contains(action) {
@@ -1525,6 +1535,10 @@ public struct CommandPolicy: Sendable {
         default:
             return .reviewRequired
         }
+    }
+
+    private func isExactHerdrSessionList(_ arguments: [String]) -> Bool {
+        arguments == ["session", "list"] || arguments == ["session", "list", "--json"]
     }
 
     private func moshServerRisk(_ arguments: [String]) -> CommandRisk {
@@ -1599,7 +1613,7 @@ public struct CommandPolicy: Sendable {
             }
 
             if !optionsEnded && arg.hasPrefix("-") {
-                if ["--remote", "-r", "--cwd", "-C", "--config", "--format", "-f", "--source", "--status", "--direction", "-d"].contains(arg) {
+                if ["--remote", "-r", "--session", "-s", "--workspace", "--label", "--cwd", "-C", "--config", "--format", "-f", "--source", "--status", "--direction", "-d"].contains(arg) {
                     index += 2
                     continue
                 }
@@ -1607,7 +1621,7 @@ public struct CommandPolicy: Sendable {
                 continue
             }
 
-            if subcommands.isEmpty && ["workspace", "tab", "pane", "wait", "agent", "status", "version", "help"].contains(arg) {
+            if subcommands.isEmpty && ["workspace", "tab", "session", "pane", "wait", "agent", "status", "version", "help"].contains(arg) {
                 subcommands.append(arg)
             } else if subcommands.count == 1 && ["create", "list", "ls", "split", "run", "read", "agent-status", "status", "delete", "kill"].contains(arg) {
                 subcommands.append(arg)
