@@ -356,14 +356,17 @@ struct PortForwardingRuleEditorSheet: View {
 // MARK: - Port Forwarding Rule Row
 
 struct PortForwardingRuleRow: View {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     let rule: PortForwardingRule
     let liveState: ForwardingSessionState?
     let isConnected: Bool
     let onStart: () -> Void
     let onStop: () -> Void
 
+    private var isCompact: Bool { AppControlSizing.isCompact(horizontalSizeClass) }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: isCompact ? 4 : 6) {
             // Header: Name, Type Badge, Status Pill
             ViewThatFits(in: .horizontal) {
                 HStack(alignment: .center) {
@@ -440,7 +443,7 @@ struct PortForwardingRuleRow: View {
                 .padding(.top, 2)
             }
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, isCompact ? 2 : 4)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("forwarding-rule-row-\(rule.id)")
     }

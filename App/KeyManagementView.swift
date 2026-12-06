@@ -43,6 +43,7 @@ struct IdentityKindBadge: View {
 
 struct KeyManagementView: View {
     @EnvironmentObject private var container: AppContainer
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var identities: [IdentityDescriptor] = []
     @State private var showingEditor = false
     @State private var search = ""
@@ -80,6 +81,10 @@ struct KeyManagementView: View {
                             showingEditor = true
                         } label: {
                             Label("Add Identity", systemImage: "plus")
+                                .appCompactHitTarget(
+                                    isCompact: AppControlSizing.isCompact(horizontalSizeClass),
+                                    bordered: true
+                                )
                         }
                         .buttonStyle(.borderedProminent)
                         .padding(.top, 4)
@@ -308,18 +313,21 @@ struct IdentityDetailView: View {
 }
 
 private struct PublicKeyCopySection: View {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     let publicKey: String
     let textIdentifier: String
     let buttonIdentifier: String
 
     @State private var didCopy = false
 
+    private var isCompact: Bool { AppControlSizing.isCompact(horizontalSizeClass) }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: isCompact ? 6 : 8) {
             Text(publicKey)
                 .font(.caption.monospaced())
                 .textSelection(.enabled)
-                .padding(8)
+                .padding(isCompact ? 6 : 8)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color(.secondarySystemBackground))
                 .clipShape(RoundedRectangle(cornerRadius: 6))
@@ -333,6 +341,7 @@ private struct PublicKeyCopySection: View {
                     Text(didCopy ? "Copied Public Key!" : "Copy Public Key")
                 }
                 .frame(maxWidth: .infinity)
+                .appCompactHitTarget(isCompact: isCompact, bordered: true)
             }
             .buttonStyle(.borderedProminent)
             .accessibilityIdentifier(buttonIdentifier)
@@ -386,8 +395,11 @@ enum IdentityEditorMode: String, CaseIterable, Identifiable {
 struct IdentityEditorView: View {
     @EnvironmentObject private var container: AppContainer
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     var onCreated: ((IdentityDescriptor) -> Void)? = nil
+
+    private var isCompact: Bool { AppControlSizing.isCompact(horizontalSizeClass) }
 
     private enum Field: Hashable {
         case name
@@ -523,6 +535,7 @@ struct IdentityEditorView: View {
                 .disabled(
                     name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isProcessing
                 )
+                .appCompactControlSize()
                 .accessibilityIdentifier("generate-key-button")
             }
         }
@@ -536,7 +549,7 @@ struct IdentityEditorView: View {
                 TextEditor(text: $privateKeyText)
                     .focused($focusedField, equals: .privateKey)
                     .font(.caption.monospaced())
-                    .frame(height: 180)
+                    .frame(height: isCompact ? 130 : 180)
                     .autocorrectionDisabled()
                     .textInputAutocapitalization(.never)
                     .accessibilityIdentifier("identity-private-key-field")
@@ -565,6 +578,7 @@ struct IdentityEditorView: View {
                         || privateKeyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         || isProcessing
                 )
+                .appCompactControlSize()
                 .accessibilityIdentifier("import-key-button")
             }
         }
@@ -602,6 +616,7 @@ struct IdentityEditorView: View {
                     name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || password.isEmpty
                         || isProcessing
                 )
+                .appCompactControlSize()
                 .accessibilityIdentifier("save-password-button")
             }
         }
@@ -611,7 +626,7 @@ struct IdentityEditorView: View {
 
     private var generatedResultSection: some View {
         Section("Public Key") {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: isCompact ? 8 : 10) {
                 Text("Your new Ed25519 key was generated and stored securely.")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
@@ -628,14 +643,17 @@ struct IdentityEditorView: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
 
-                Button("Done") {
+                Button {
                     dismiss()
+                } label: {
+                    Text("Done")
+                        .frame(maxWidth: .infinity)
+                        .appCompactHitTarget(isCompact: isCompact)
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.top, 4)
+                .padding(.top, isCompact ? 2 : 4)
                 .accessibilityIdentifier("generated-done-button")
             }
-            .padding(.vertical, 4)
+            .padding(.vertical, isCompact ? 2 : 4)
         }
     }
 

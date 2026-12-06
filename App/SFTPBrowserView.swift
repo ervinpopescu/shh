@@ -26,6 +26,7 @@ public struct SFTPBrowserView: View {
 }
 
 struct FilesView: View {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @EnvironmentObject private var container: AppContainer
 
     @State private var showingCreateFolder = false
@@ -123,11 +124,17 @@ struct FilesView: View {
                         systemImage: "exclamationmark.triangle",
                         description: Text(error)
                     )
-                    Button("Retry") {
+                    Button {
                         Task { await container.refreshCurrentDirectory() }
+                    } label: {
+                        Text("Retry")
+                            .appCompactHitTarget(
+                                isCompact: AppControlSizing.isCompact(horizontalSizeClass),
+                                bordered: true
+                            )
                     }
                     .buttonStyle(.borderedProminent)
-                    .padding()
+                    .padding(AppControlSizing.isCompact(horizontalSizeClass) ? 8 : 16)
                 } else if container.sortedAndFilteredFiles.isEmpty {
                     if !container.fileSearchQuery.isEmpty {
                         ContentUnavailableView.search(text: container.fileSearchQuery)
@@ -544,18 +551,27 @@ private struct FileModalsModifier: ViewModifier {
 // MARK: - Breadcrumbs Bar View
 
 struct BreadcrumbsBarView: View {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @EnvironmentObject private var container: AppContainer
+
+    private var isCompact: Bool { AppControlSizing.isCompact(horizontalSizeClass) }
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 4) {
+            HStack(spacing: isCompact ? 3 : 4) {
                 Button {
                     Task { await container.navigateUp() }
                 } label: {
                     Image(systemName: "arrow.up")
                         .font(.footnote.weight(.semibold))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 4)
+                        .padding(.horizontal, isCompact ? 5 : 6)
+                        .padding(.vertical, isCompact ? 2 : 4)
+                        .appCompactHitTarget(
+                            isCompact: isCompact,
+                            minWidth: 36,
+                            minHeight: 36,
+                            bordered: true
+                        )
                 }
                 .disabled(container.currentPath.isRoot)
                 .buttonStyle(.bordered)
@@ -588,15 +604,15 @@ struct BreadcrumbsBarView: View {
                         accessibilityLabel: "Navigate to \(component)"
                     ) {
                         Text(component)
-                            .font(.subheadline)
+                            .font(isCompact ? .footnote : .subheadline)
                             .lineLimit(1)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 4)
+                            .padding(.horizontal, isCompact ? 5 : 6)
+                            .padding(.vertical, isCompact ? 2 : 4)
                     }
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
+            .padding(.horizontal, isCompact ? 8 : 12)
+            .padding(.vertical, isCompact ? 4 : 6)
         }
         .background(Color(uiColor: .secondarySystemBackground))
     }
@@ -612,6 +628,7 @@ struct BreadcrumbsBarView: View {
             Task { await container.navigateTo(path) }
         } label: {
             label()
+                .appCompactHitTarget(isCompact: isCompact, minHeight: 36, bordered: isActive)
         }
         .accessibilityLabel(accessibilityLabel)
 
@@ -627,17 +644,20 @@ struct BreadcrumbsBarView: View {
             Image(systemName: "server.rack")
                 .font(.caption2)
             Text("/")
-                .font(.subheadline.monospaced())
+                .font((isCompact ? Font.footnote : Font.subheadline).monospaced())
         }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 4)
+        .padding(.horizontal, isCompact ? 5 : 6)
+        .padding(.vertical, isCompact ? 2 : 4)
     }
 }
 
 // MARK: - Remote File Row View
 
 struct RemoteFileRowView: View {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     let file: RemoteFile
+
+    private var isCompact: Bool { AppControlSizing.isCompact(horizontalSizeClass) }
 
     var body: some View {
         HStack(spacing: 12) {
@@ -689,7 +709,7 @@ struct RemoteFileRowView: View {
                     .foregroundColor(.secondary.opacity(0.6))
             }
         }
-        .padding(.vertical, 3)
+        .padding(.vertical, isCompact ? 2 : 3)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(accessibilityDescription)
         .accessibilityAddTraits(.isButton)
@@ -1250,6 +1270,7 @@ private struct RetryableTransferRow: View {
     let task: TransferTask
     let isCancelled: Bool
     @EnvironmentObject private var container: AppContainer
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
 
     var body: some View {
         HStack {
@@ -1269,11 +1290,17 @@ private struct RetryableTransferRow: View {
 
             Spacer()
 
-            Button("Retry") {
+            Button {
                 Task { await container.retryTransfer(id: task.id) }
+            } label: {
+                Text("Retry")
+                    .font(.caption)
+                    .appCompactHitTarget(
+                        isCompact: AppControlSizing.isCompact(horizontalSizeClass),
+                        bordered: true
+                    )
             }
             .buttonStyle(.bordered)
-            .font(.caption)
             .accessibilityLabel("Retry transfer \(task.remotePath.lastComponent)")
         }
         .padding(.vertical, 2)
@@ -1380,13 +1407,16 @@ struct FileMovePickerSheet: View {
 // MARK: - SFTP Failure Card
 
 struct SFTPFailureCard: View {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     let failure: ConnectionFailure
     let onRetry: () -> Void
     let onEdit: () -> Void
     @State private var copied = false
 
+    private var isCompact: Bool { AppControlSizing.isCompact(horizontalSizeClass) }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: isCompact ? 8 : 12) {
             HStack(spacing: 8) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .foregroundStyle(.red)
@@ -1431,7 +1461,7 @@ struct SFTPFailureCard: View {
 
             Divider()
 
-            HStack(spacing: 12) {
+            HStack(spacing: isCompact ? 8 : 12) {
                 Button(action: onRetry) {
                     Label("Retry SFTP", systemImage: "arrow.clockwise")
                         .font(.caption.bold())
@@ -1464,7 +1494,7 @@ struct SFTPFailureCard: View {
                 #endif
             }
         }
-        .padding(16)
+        .padding(isCompact ? 12 : 16)
         #if canImport(UIKit)
         .background(Color(UIColor.secondarySystemBackground))
         #else
@@ -1475,7 +1505,7 @@ struct SFTPFailureCard: View {
             RoundedRectangle(cornerRadius: 12)
                 .stroke(Color.red.opacity(0.2), lineWidth: 1)
         )
-        .padding(.horizontal, 20)
+        .padding(.horizontal, isCompact ? 12 : 20)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("sftp-failure-card")
     }
