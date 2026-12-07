@@ -671,5 +671,53 @@ extension TerminalScrollIntentTests {
             hostView.gestureRecognizer(
                 hostView.scrollGesture, shouldRecognizeSimultaneouslyWith: pan))
     }
+
+    @MainActor
+    func testHostViewDoesNotShadowSwiftTermTapRecognizersAndForwardsMouseTap() async {
+        let mounted = makeMountedHostView()
+        defer { _ = mounted }
+        let hostView = mounted.hostView
+        let controller = mounted.controller
+
+        let singleTapRecognizers = (hostView.gestureRecognizers ?? []).compactMap {
+            $0 as? UITapGestureRecognizer
+        }.filter { $0.numberOfTapsRequired == 1 }
+        XCTAssertEqual(
+            singleTapRecognizers.count,
+            1,
+            "Host view must not add a competing single-tap recognizer that cancels SwiftTerm taps")
+
+        let output = TerminalOutputSink()
+        let clickReceived = expectation(description: "SGR mouse press and release forwarded")
+        var fulfilled = false
+        controller.onOutput = { data in
+            output.receive(data)
+            let text = String(decoding: output.data, as: UTF8.self)
+            if !fulfilled && text.contains("\u{1b}[<0;") && text.contains("M")
+                && text.contains("m")
+            {
+                fulfilled = true
+                clickReceived.fulfill()
+            }
+        }
+
+        // Enable VT200 + SGR mouse reporting (used by Herdr, tmux, and interactive TUIs).
+        hostView.feed(text: "\u{1b}[?1000h\u{1b}[?1006h")
+
+        XCTAssertTrue(hostView.forwardTap(at: CGPoint(x: 24, y: 40)))
+        await fulfillment(of: [clickReceived], timeout: 1)
+
+        let received = String(decoding: output.data, as: UTF8.self)
+        XCTAssertTrue(
+            received.contains("\u{1b}[<0;") && received.contains("M"),
+            "Expected SGR press: \(received)")
+        XCTAssertTrue(received.contains("m"), "Expected SGR release: \(received)")
+
+        // Disabling mouse reporting stops tap forwarding.
+        output.data.removeAll()
+        hostView.feed(text: "\u{1b}[?1000l")
+        XCTAssertFalse(hostView.forwardTap(at: CGPoint(x: 24, y: 40)))
+        XCTAssertTrue(output.data.isEmpty)
+    }
 }
 #endif
