@@ -180,7 +180,7 @@ public final class ShhInternalTerminalHostView: TerminalView, TerminalEngineBrid
         self.controller = controller
         super.init(frame: frame, font: nil, options: options)
         self.inputAccessoryView = nil
-        setupTapGesture()
+        setupPinchGesture()
         setupContextAwareScrollGesture()
     }
 
@@ -217,21 +217,12 @@ public final class ShhInternalTerminalHostView: TerminalView, TerminalEngineBrid
         panGestureRecognizer.require(toFail: gesture)
     }
 
-    private func setupTapGesture() {
-        let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap))
-        tap.cancelsTouchesInView = false
-        addGestureRecognizer(tap)
-
+    private func setupPinchGesture() {
+        // SwiftTerm owns single/double/triple tap gestures for TUI mouse clicks, links, and focus.
         let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
         pinch.cancelsTouchesInView = false
         pinch.delegate = self
         addGestureRecognizer(pinch)
-    }
-
-    @objc private func handleTap() {
-        if !isFirstResponder {
-            _ = becomeFirstResponder()
-        }
     }
 
     public override func gestureRecognizerShouldBegin(
