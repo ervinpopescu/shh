@@ -105,6 +105,8 @@ public struct CommandDialPullSession: Equatable, Sendable {
     public private(set) var previousLocation: CGPoint?
     public private(set) var pointerLocation: CGPoint?
     public private(set) var isBackArmed = false
+    private var backedGroupID: String?
+    private var backedHubCenter: CGPoint?
 
     public init() {}
 
@@ -114,9 +116,13 @@ public struct CommandDialPullSession: Equatable, Sendable {
         previousLocation = nil
         pointerLocation = nil
         isBackArmed = false
+        backedGroupID = nil
+        backedHubCenter = nil
     }
 
     public mutating func syncHighlight(to nodeID: String?) {
+        backedGroupID = nil
+        backedHubCenter = nil
         highlightedNodeID = nodeID
         lastHighlightedNodeID = nodeID
         isBackArmed = false
@@ -124,9 +130,13 @@ public struct CommandDialPullSession: Equatable, Sendable {
 
     public mutating func process(
         point: CGPoint, ended: Bool, layout: DialRadialLayout,
-        nodes: [DialNode], navigation: inout CommandDialNavigation
+        nodes: [DialNode], navigation: inout CommandDialNavigation, startPoint: CGPoint? = nil
     ) -> CommandDialPullOutcome {
-        let previous = previousLocation ?? point
+        let previous = previousLocation ?? startPoint ?? point
+        let previousDistance = hypot(previous.x - layout.center.x, previous.y - layout.center.y)
+        if previousLocation == nil, startPoint != nil, previousDistance > layout.itemRadius * 1.5 {
+            isBackArmed = true
+        }
         previousLocation = point
         pointerLocation = ended ? nil : point
 
@@ -141,29 +151,55 @@ public struct CommandDialPullSession: Equatable, Sendable {
             selectedGroup = nodes[priorIndex]
         }
 
+        let distance = hypot(point.x - layout.center.x, point.y - layout.center.y)
+        let inBackedHubZone: Bool
+        if let backedHubCenter {
+            let stillNearBackedHub =
+                hypot(point.x - backedHubCenter.x, point.y - backedHubCenter.y)
+                <= layout.itemRadius * 1.15
+            if !stillNearBackedHub {
+                self.backedHubCenter = nil
+            }
+            inBackedHubZone = stillNearBackedHub
+        } else {
+            inBackedHubZone = false
+        }
+
         let transition = layout.levelTransition(
             from: previous, to: point,
-            selectedGroup: selectedGroup?.isEnabled == true
+            selectedGroup: !inBackedHubZone
+                && selectedGroup?.isEnabled == true
+                && selectedGroup?.id != backedGroupID
                 && !(selectedGroup?.children.isEmpty ?? true),
             hasParent: !navigation.path.isEmpty,
             isBackArmed: isBackArmed)
+        // Ray projection previews a choice. Reaching the visible group card
+        // (within the new child hub's deadzone so releasing there cannot fire
+        // a child leaf) opens it without requiring overshoot.
+        if transition != .back, !inBackedHubZone,
+            distance > previousDistance + 1,
+            let index = layout.spokeIndex(for: point), nodes.indices.contains(index),
+            nodes[index].isEnabled, !nodes[index].children.isEmpty,
+            nodes[index].id != backedGroupID,
+            layout.targetRect(at: index)?.contains(point) == true,
+            let cardCenter = layout.point(at: index),
+            hypot(point.x - cardCenter.x, point.y - cardCenter.y) <= layout.itemRadius * 1.15
+        {
+            defer { if ended { reset() } }
+            return enterGroup(nodes[index], navigation: &navigation)
+        }
         switch transition {
         case .enter:
-            guard let selectedGroup,
-                nodes.contains(where: { $0.id == selectedGroup.id }),
-                case .navigated(let nodeID) = navigation.activate(selectedGroup)
-            else {
-                if ended { reset() }
-                return .none
-            }
-            highlightedNodeID = nil
-            lastHighlightedNodeID = nil
-            isBackArmed = false
-            if ended { reset() }
-            return .navigated(nodeID: nodeID)
+            defer { if ended { reset() } }
+            guard let selectedGroup else { return .none }
+            return enterGroup(selectedGroup, navigation: &navigation)
         case .back:
             let restoredID = navigation.path.last
             navigation.back()
+            // The old hub is now the parent card. Do not reopen it (or a nearby
+            // sibling) as the inward stroke finishes.
+            backedGroupID = restoredID
+            backedHubCenter = layout.center
             highlightedNodeID = restoredID
             lastHighlightedNodeID = restoredID
             isBackArmed = false
@@ -173,13 +209,14 @@ public struct CommandDialPullSession: Equatable, Sendable {
             break
         }
 
-        let distance = hypot(point.x - layout.center.x, point.y - layout.center.y)
         if distance > layout.itemRadius * 1.5 {
             isBackArmed = true
         }
 
+        if !inBackedHubZone, distance <= layout.itemRadius * 1.15 { backedGroupID = nil }
         if let index = layout.spokeIndex(for: point), nodes.indices.contains(index) {
             let node = nodes[index]
+            if !inBackedHubZone, node.id != backedGroupID { backedGroupID = nil }
             if node.isEnabled {
                 let changed = lastHighlightedNodeID != node.id
                 highlightedNodeID = node.id
@@ -203,6 +240,14 @@ public struct CommandDialPullSession: Equatable, Sendable {
             nodes[index].children.isEmpty
         else { return .none }
         return .dispatched(nodes[index])
+    }
+
+    private mutating func enterGroup(
+        _ node: DialNode, navigation: inout CommandDialNavigation
+    ) -> CommandDialPullOutcome {
+        guard case .navigated(let nodeID) = navigation.activate(node) else { return .none }
+        syncHighlight(to: nil)
+        return .navigated(nodeID: nodeID)
     }
 }
 

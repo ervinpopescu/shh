@@ -700,6 +700,54 @@ final class CommandDialTests: XCTestCase {
         XCTAssertEqual(navigation.activate(keyboard), .dispatch(.keyboard))
     }
 
+    func testPullThroughSessionAndNestedGroupsWithoutReleasing() throws {
+        let leaf = DialNode(
+            id: "test.window", title: "Window 1", systemImage: "rectangle", action: .keyboard)
+        let model = CommandDialModel(connected: true, multiplexerChildren: [leaf])
+        var navigation = CommandDialNavigation(isOpen: true)
+        var pull = CommandDialPullSession()
+        var center = CGPoint(x: 350, y: 600)
+        var nodes = model.roots
+
+        for groupID in ["root.session", "session.current", "session.current.windows"] {
+            let layout = DialRadialLayout.inwardFan(
+                center: center, preferredRadius: 110, itemRadius: 24,
+                itemSize: CGSize(width: 56, height: 48), count: nodes.count,
+                placement: .trailing, bounds: CGSize(width: 402, height: 700),
+                safeAreaInsets: DialLayoutInsets(), requireSeparatedTargets: true)
+            let index = try XCTUnwrap(nodes.firstIndex { $0.id == groupID })
+            if navigation.path.isEmpty {
+                _ = pull.process(
+                    point: center, ended: false, layout: layout, nodes: nodes,
+                    navigation: &navigation)
+            }
+            center = try XCTUnwrap(layout.point(at: index))
+            XCTAssertEqual(
+                pull.process(
+                    point: center, ended: false, layout: layout, nodes: nodes,
+                    navigation: &navigation),
+                .navigated(nodeID: groupID))
+            nodes = nodes[index].children
+        }
+
+        let layout = DialRadialLayout.inwardFan(
+            center: center, preferredRadius: 85, itemRadius: 24,
+            itemSize: CGSize(width: 56, height: 48), count: nodes.count,
+            placement: .trailing, bounds: CGSize(width: 402, height: 700),
+            safeAreaInsets: DialLayoutInsets(), requireSeparatedTargets: true)
+        let point = try XCTUnwrap(layout.point(at: 0))
+        XCTAssertEqual(
+            navigation.path, ["root.session", "session.current", "session.current.windows"])
+        XCTAssertEqual(
+            pull.process(
+                point: point, ended: false, layout: layout, nodes: nodes, navigation: &navigation),
+            .highlighted(nodeID: leaf.id))
+        XCTAssertEqual(
+            pull.process(
+                point: point, ended: true, layout: layout, nodes: nodes, navigation: &navigation),
+            .dispatched(leaf))
+    }
+
     func testPullSessionArmedBackAndDisabledBoundary() throws {
         let model = CommandDialModel(connected: false)
         let bounds = CGSize(width: 393, height: 653)
@@ -751,6 +799,12 @@ final class CommandDialTests: XCTestCase {
             .backed(restoredNodeID: input.id))
         XCTAssertTrue(navigation.path.isEmpty)
 
+        let jitter = CGPoint(x: inputPoint.x - 2, y: inputPoint.y)
+        _ = pull.process(
+            point: jitter, ended: false, layout: rootLayout, nodes: model.roots,
+            navigation: &navigation)
+        XCTAssertTrue(navigation.path.isEmpty, "Moving within the restored card must not re-enter it")
+
         // Releasing at the restored group's hub after backing up must not re-enter it.
         XCTAssertEqual(
             pull.process(
@@ -759,6 +813,112 @@ final class CommandDialTests: XCTestCase {
             .none)
         XCTAssertTrue(navigation.path.isEmpty)
         XCTAssertTrue(navigation.isOpen)
+
+        // A fast inward drag may first report movement after reaching the hub.
+        navigation.enter(input)
+        XCTAssertEqual(
+            pull.process(
+                point: inputPoint, ended: true, layout: inputLayout, nodes: input.children,
+                navigation: &navigation, startPoint: keyboardPoint),
+            .backed(restoredNodeID: input.id))
+        XCTAssertTrue(navigation.path.isEmpty)
+    }
+
+    func testOffCenterCornerGroupHitDoesNotDispatchChildOnImmediateRelease() throws {
+        let model = CommandDialModel(connected: true)
+        let bounds = CGSize(width: 393, height: 653)
+        let insets = DialLayoutInsets(top: 50)
+        let rootCenter = CGPoint(x: 346, y: 602)
+        let rootLayout = DialRadialLayout.cornerFitting(
+            center: rootCenter, preferredRadius: 176, minimumRadius: 0, itemRadius: 35,
+            itemSize: CGSize(width: 76, height: 64), count: model.roots.count,
+            placement: .trailing, bounds: bounds, safeAreaInsets: insets,
+            requireSeparatedTargets: true)
+        let input = try XCTUnwrap(model.roots.first { $0.id == "root.input" })
+        let inputPoint = try XCTUnwrap(rootLayout.point(at: 0))
+
+        var navigation = CommandDialNavigation(isOpen: true)
+        var pull = CommandDialPullSession()
+        _ = pull.process(
+            point: rootCenter, ended: false, layout: rootLayout, nodes: model.roots,
+            navigation: &navigation)
+
+        // Corner of input's 76x64 card is > 40.25pt from inputPoint; must not enter
+        // and immediately dispatch a child leaf on release.
+        let corner = CGPoint(x: inputPoint.x + 36, y: inputPoint.y - 19)
+        let outcome = pull.process(
+            point: corner, ended: false, layout: rootLayout, nodes: model.roots,
+            navigation: &navigation)
+        XCTAssertEqual(outcome, .highlighted(nodeID: input.id))
+        XCTAssertTrue(navigation.path.isEmpty)
+
+        // Entering inside the deadzone and releasing stays open in Input without dispatching.
+        let insideDeadzone = CGPoint(x: inputPoint.x + 20, y: inputPoint.y - 10)
+        XCTAssertEqual(
+            pull.process(
+                point: insideDeadzone, ended: false, layout: rootLayout, nodes: model.roots,
+                navigation: &navigation),
+            .navigated(nodeID: input.id))
+        let inputLayout = DialRadialLayout.inwardFan(
+            center: inputPoint, preferredRadius: 130, itemRadius: 35,
+            itemSize: CGSize(width: 76, height: 64), count: input.children.count,
+            placement: .trailing, bounds: bounds, safeAreaInsets: insets,
+            requireSeparatedTargets: true)
+        XCTAssertEqual(
+            pull.process(
+                point: insideDeadzone, ended: true, layout: inputLayout, nodes: input.children,
+                navigation: &navigation),
+            .none)
+        XCTAssertEqual(navigation.path, [input.id])
+    }
+
+    func testCompactBackStrokeCrossingSiblingSpokeDoesNotEnterSiblingOrReenter() throws {
+        let model = CommandDialModel(connected: true)
+        let bounds = CGSize(width: 393, height: 350)
+        let insets = DialLayoutInsets(top: 10)
+        let rootCenter = CGPoint(x: 346, y: 299)
+        let rootLayout = DialRadialLayout.cornerFitting(
+            center: rootCenter, preferredRadius: 112, minimumRadius: 0, itemRadius: 35,
+            itemSize: CGSize(width: 51, height: 44), count: model.roots.count,
+            placement: .trailing, bounds: bounds, safeAreaInsets: insets,
+            requireSeparatedTargets: true)
+        let input = try XCTUnwrap(model.roots.first { $0.id == "root.input" })
+        let inputPoint = try XCTUnwrap(rootLayout.point(at: 0))
+
+        var navigation = CommandDialNavigation(isOpen: true)
+        navigation.enter(input)
+        let inputLayout = DialRadialLayout.inwardFan(
+            center: inputPoint, preferredRadius: 95, itemRadius: 35,
+            itemSize: CGSize(width: 51, height: 44), count: input.children.count,
+            placement: .trailing, bounds: bounds, safeAreaInsets: insets,
+            requireSeparatedTargets: true)
+        let childPoint = try XCTUnwrap(inputLayout.point(at: 0))
+
+        var pull = CommandDialPullSession()
+        _ = pull.process(
+            point: childPoint, ended: false, layout: inputLayout, nodes: input.children,
+            navigation: &navigation)
+        XCTAssertTrue(pull.isBackArmed)
+
+        // Trigger .back at the edge of inputPoint's hub deadzone, then continue toward inputPoint
+        // through a point that is still inside the restored hub's deadzone (<= 40.25pt)
+        // while overlapping the adjacent session sibling card.
+        let backEdge = CGPoint(x: inputPoint.x + 19, y: inputPoint.y - 34)
+        XCTAssertEqual(
+            pull.process(
+                point: backEdge, ended: false, layout: inputLayout, nodes: input.children,
+                navigation: &navigation),
+            .backed(restoredNodeID: input.id))
+        let continuingInward = CGPoint(x: inputPoint.x + 17, y: inputPoint.y - 30)
+        XCTAssertEqual(
+            rootLayout.spokeIndex(for: continuingInward), 1,
+            "Test point should hit the adjacent session spoke while continuing back to inputPoint")
+        _ = pull.process(
+            point: continuingInward, ended: false, layout: rootLayout, nodes: model.roots,
+            navigation: &navigation)
+        XCTAssertTrue(
+            navigation.path.isEmpty,
+            "Continuing a back stroke near the restored hub must not enter a sibling group")
     }
 
     func testTriggerGateSuppressesButtonActionDuringDragUntilAsyncClear() {
@@ -827,13 +987,15 @@ final class CommandDialTests: XCTestCase {
 
         let input = try XCTUnwrap(model.roots.first { $0.id == "root.input" })
         let inputPoint = try XCTUnwrap(rootLayout.point(at: 0))
+        let previewPoint = CGPoint(
+            x: (rootCenter.x + inputPoint.x) / 2, y: (rootCenter.y + inputPoint.y) / 2)
 
         var navigation = CommandDialNavigation(isOpen: true)
         var pull = CommandDialPullSession()
 
         XCTAssertEqual(
             pull.process(
-                point: inputPoint, ended: false, layout: rootLayout, nodes: model.roots,
+                point: previewPoint, ended: false, layout: rootLayout, nodes: model.roots,
                 navigation: &navigation),
             .highlighted(nodeID: input.id))
         XCTAssertEqual(pull.highlightedNodeID, input.id)
