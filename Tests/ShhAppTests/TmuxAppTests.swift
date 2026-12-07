@@ -222,7 +222,8 @@ final class TmuxAppTests: XCTestCase {
             case TmuxExecutableDiscovery.loginPathCommand:
                 return SSHCommandResult(
                     exitCode: 0,
-                    stdout: "\(TmuxExecutableDiscovery.beginSentinel)\n\(discovered)\n\(TmuxExecutableDiscovery.endSentinel)\n"
+                    stdout:
+                        "\(TmuxExecutableDiscovery.beginSentinel)\n\(discovered)\n\(TmuxExecutableDiscovery.endSentinel)\n"
                 )
             case TmuxCommand.probe(executable: discovered):
                 return SSHCommandResult(exitCode: 0, stdout: "tmux 3.4\n")
@@ -246,7 +247,8 @@ final class TmuxAppTests: XCTestCase {
         let attached = await container.attachTmuxSession(id: "$0")
         XCTAssertTrue(attached)
         let terminalOutput = mock.sentData.compactMap { String(data: $0, encoding: .utf8) }.joined()
-        XCTAssertTrue(terminalOutput.contains("env -u TMUX '\(discovered)' attach-session -d -t '$0'"))
+        XCTAssertTrue(
+            terminalOutput.contains("env -u TMUX '\(discovered)' attach-session -d -t '$0'"))
     }
 
     func testRestorationResolvesExecutableBeforeSessionValidation() async throws {
@@ -281,7 +283,8 @@ final class TmuxAppTests: XCTestCase {
             case TmuxExecutableDiscovery.loginPathCommand:
                 return SSHCommandResult(
                     exitCode: 0,
-                    stdout: "\(TmuxExecutableDiscovery.beginSentinel)\n\(discovered)\n\(TmuxExecutableDiscovery.endSentinel)\n"
+                    stdout:
+                        "\(TmuxExecutableDiscovery.beginSentinel)\n\(discovered)\n\(TmuxExecutableDiscovery.endSentinel)\n"
                 )
             case TmuxCommand.probe(executable: discovered),
                 TmuxCommand.hasSession(id: "$0", executable: discovered):
@@ -293,19 +296,26 @@ final class TmuxAppTests: XCTestCase {
 
         await container.connect(to: host)
         let executedCommands = commands.value.components(separatedBy: "\n")
-        let loginPathCommands = executedCommands.filter { $0 == TmuxExecutableDiscovery.loginPathCommand }
-        let resolvedProbeCommands = executedCommands.filter { $0 == TmuxCommand.probe(executable: discovered) }
+        let loginPathCommands = executedCommands.filter {
+            $0 == TmuxExecutableDiscovery.loginPathCommand
+        }
+        let resolvedProbeCommands = executedCommands.filter {
+            $0 == TmuxCommand.probe(executable: discovered)
+        }
         XCTAssertFalse(loginPathCommands.isEmpty)
         XCTAssertEqual(loginPathCommands.count, resolvedProbeCommands.count)
         let pathIndices = executedCommands.indices.filter {
             executedCommands[$0] == TmuxExecutableDiscovery.loginPathCommand
         }
-        XCTAssertTrue(pathIndices.allSatisfy { pathIndex in
-            executedCommands.indices.contains {
-                $0 > pathIndex && executedCommands[$0] == TmuxCommand.probe(executable: discovered)
-            }
-        })
-        XCTAssertTrue(commands.value.contains(TmuxCommand.hasSession(id: "$0", executable: discovered)))
+        XCTAssertTrue(
+            pathIndices.allSatisfy { pathIndex in
+                executedCommands.indices.contains {
+                    $0 > pathIndex
+                        && executedCommands[$0] == TmuxCommand.probe(executable: discovered)
+                }
+            })
+        XCTAssertTrue(
+            commands.value.contains(TmuxCommand.hasSession(id: "$0", executable: discovered)))
         XCTAssertFalse(commands.value.contains(TmuxCommand.hasSession(id: "$0")))
     }
 
@@ -321,7 +331,8 @@ final class TmuxAppTests: XCTestCase {
             reconnectCoordinator: ReconnectCoordinator(
                 clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
         )
-        let host = try Host(name: "Reconnecting PATH Host", hostname: "reconnect-path.test", username: "user")
+        let host = try Host(
+            name: "Reconnecting PATH Host", hostname: "reconnect-path.test", username: "user")
         let phase = LockedString("first")
         let commands = LockedString("")
         let discovered = "/opt/tmux/bin/tmux"
@@ -335,7 +346,8 @@ final class TmuxAppTests: XCTestCase {
                 case TmuxExecutableDiscovery.loginPathCommand:
                     return SSHCommandResult(
                         exitCode: 0,
-                        stdout: "\(TmuxExecutableDiscovery.beginSentinel)\n\(discovered)\n\(TmuxExecutableDiscovery.endSentinel)\n"
+                        stdout:
+                            "\(TmuxExecutableDiscovery.beginSentinel)\n\(discovered)\n\(TmuxExecutableDiscovery.endSentinel)\n"
                     )
                 case TmuxCommand.probe(executable: discovered):
                     return SSHCommandResult(exitCode: 0, stdout: "tmux 3.4\n")
@@ -351,7 +363,8 @@ final class TmuxAppTests: XCTestCase {
             case TmuxExecutableDiscovery.loginPathCommand:
                 return SSHCommandResult(
                     exitCode: 0,
-                    stdout: "\(TmuxExecutableDiscovery.beginSentinel)\n\(replacement)\n\(TmuxExecutableDiscovery.endSentinel)\n"
+                    stdout:
+                        "\(TmuxExecutableDiscovery.beginSentinel)\n\(replacement)\n\(TmuxExecutableDiscovery.endSentinel)\n"
                 )
             case TmuxCommand.probe(executable: replacement):
                 return SSHCommandResult(exitCode: 0, stdout: "tmux 3.5\n")
@@ -397,7 +410,8 @@ final class TmuxAppTests: XCTestCase {
             case TmuxExecutableDiscovery.loginPathCommand:
                 return SSHCommandResult(
                     exitCode: 0,
-                    stdout: "\(TmuxExecutableDiscovery.beginSentinel)\n\(discoveredPath)\n\(TmuxExecutableDiscovery.endSentinel)\n"
+                    stdout:
+                        "\(TmuxExecutableDiscovery.beginSentinel)\n\(discoveredPath)\n\(TmuxExecutableDiscovery.endSentinel)\n"
                 )
             case TmuxCommand.probe(executable: discoveredPath):
                 return SSHCommandResult(exitCode: 0, stdout: "tmux 3.4\n")
@@ -440,7 +454,8 @@ final class TmuxAppTests: XCTestCase {
             reconnectCoordinator: ReconnectCoordinator(
                 clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
         )
-        let host = try Host(name: "Empty Probe Host", hostname: "empty-probe.test", username: "user")
+        let host = try Host(
+            name: "Empty Probe Host", hostname: "empty-probe.test", username: "user")
         let phase = LockedString("initial")
         let commands = LockedString("")
         let discovered = "/opt/tmux/bin/tmux"
@@ -455,7 +470,8 @@ final class TmuxAppTests: XCTestCase {
             case TmuxExecutableDiscovery.loginPathCommand:
                 return SSHCommandResult(
                     exitCode: 0,
-                    stdout: "\(TmuxExecutableDiscovery.beginSentinel)\n\(discovered)\n\(TmuxExecutableDiscovery.endSentinel)\n"
+                    stdout:
+                        "\(TmuxExecutableDiscovery.beginSentinel)\n\(discovered)\n\(TmuxExecutableDiscovery.endSentinel)\n"
                 )
             case TmuxCommand.probe(executable: discovered):
                 return SSHCommandResult(exitCode: 0, stdout: "tmux 3.4\n")
@@ -880,6 +896,86 @@ final class TmuxAppTests: XCTestCase {
             "target rectangles must clear header and surface bounds for \(named): \(layout)")
     }
 
+    func testCompactCursorFanAvoidsSubpixelCardOverlapInKeyboardViewport() throws {
+        let model = CommandDialModel(connected: true)
+        let input = try XCTUnwrap(model.roots.first { $0.id == "root.input" })
+        let navigate = try XCTUnwrap(input.children.first { $0.id == "input.navigate" })
+        let cursor = try XCTUnwrap(navigate.children.first { $0.id == "input.navigate.cursor" })
+        let cases: [(CGSize, EdgeInsets)] = [
+            (
+                CGSize(width: 402, height: 379.3),
+                EdgeInsets(top: 0, leading: 6, bottom: 7, trailing: 9)
+            ),
+            (CGSize(width: 402, height: 323.0), EdgeInsets()),
+        ]
+
+        func snapTo3x(_ rect: CGRect) -> CGRect {
+            func snap(_ value: CGFloat) -> CGFloat { (value * 3).rounded() / 3 }
+            return CGRect(
+                x: snap(rect.minX), y: snap(rect.minY),
+                width: snap(rect.width), height: snap(rect.height))
+        }
+
+        for (viewport, safeAreaInsets) in cases {
+            let layoutInsets = DialLayoutInsets(
+                top: CommandDialSurface.headerBottomForLayout(safeAreaTop: safeAreaInsets.top),
+                leading: safeAreaInsets.leading,
+                bottom: safeAreaInsets.bottom,
+                trailing: safeAreaInsets.trailing)
+            let root = CommandDialSurface.computeRadialLayout(
+                size: .compact, placement: .trailing, nodeCount: model.roots.count,
+                containerSize: viewport, safeAreaInsets: safeAreaInsets)
+            let inputIndex = try XCTUnwrap(model.roots.firstIndex(of: input))
+            let inputCenter = try XCTUnwrap(root.point(at: inputIndex))
+            let inputFan = CommandDialSurface.computeChildRadialLayout(
+                size: .compact, placement: .trailing, nodeCount: input.children.count,
+                center: inputCenter, containerSize: viewport, safeAreaInsets: safeAreaInsets)
+            let navigateIndex = try XCTUnwrap(input.children.firstIndex(of: navigate))
+            let navigateCenter = try XCTUnwrap(inputFan.point(at: navigateIndex))
+            let navigateFan = CommandDialSurface.computeChildRadialLayout(
+                size: .compact, placement: .trailing, nodeCount: navigate.children.count,
+                center: navigateCenter, containerSize: viewport, safeAreaInsets: safeAreaInsets)
+            let cursorIndex = try XCTUnwrap(navigate.children.firstIndex(of: cursor))
+            let cursorCenter = try XCTUnwrap(navigateFan.point(at: cursorIndex))
+            let cursorFan = CommandDialSurface.computeChildRadialLayout(
+                size: .compact, placement: .trailing, nodeCount: cursor.children.count,
+                center: cursorCenter, containerSize: viewport, safeAreaInsets: safeAreaInsets,
+                targetsBecomeHubs: false)
+
+            XCTAssertGreaterThanOrEqual(cursorFan.itemSize.width, 44)
+            XCTAssertGreaterThanOrEqual(cursorFan.itemSize.height, 44)
+            XCTAssertLessThanOrEqual(cursorFan.itemSize.width, 76)
+            XCTAssertLessThanOrEqual(cursorFan.itemSize.height, 64)
+            XCTAssertTrue(
+                cursorFan.fits(
+                    in: viewport, safeAreaInsets: layoutInsets, hubRadius: 35,
+                    requireSeparatedTargets: true, targetsBecomeHubs: false),
+                "compact Cursor cards must fit without overlapping: \(cursorFan)")
+            let rects = try cursorFan.positions.indices.map {
+                try XCTUnwrap(cursorFan.targetRect(at: $0))
+            }
+            let hubRect = CGRect(
+                x: cursorFan.center.x - 35, y: cursorFan.center.y - 35, width: 70, height: 70)
+            let snappedHub = snapTo3x(hubRect)
+            for first in rects.indices {
+                XCTAssertFalse(
+                    snapTo3x(rects[first]).intersects(snappedHub),
+                    "compact Cursor card overlaps hub after 3x rounding in \(viewport): "
+                        + "\(rects[first])")
+                for second in rects.indices where second > first {
+                    let a = rects[first]
+                    let b = rects[second]
+                    XCTAssertFalse(
+                        a.intersects(b),
+                        "compact Cursor cards overlap in keyboard viewport \(viewport): \(a) \(b)")
+                    XCTAssertFalse(
+                        snapTo3x(a).intersects(snapTo3x(b)),
+                        "compact Cursor cards overlap after 3x rounding in \(viewport): \(a) \(b)")
+                }
+            }
+        }
+    }
+
     func testCommandDialCompactKeyboardViewportKeepsCardsBelowHeader() throws {
         let compactViewport = CGSize(width: 568, height: 212)
         XCTAssertFalse(
@@ -1190,26 +1286,28 @@ final class TmuxAppTests: XCTestCase {
                 (navigate, Optional(cursor), "Navigate"),
                 (cursor, Optional<DialNode>.none, "Cursor"),
             ] {
+                let hubRadius: CGFloat = size == .compact ? 35 : 40
                 let baseSize =
                     size == .compact
-                    ? CGSize(width: 108, height: 70) : CGSize(width: 124, height: 80)
-                let candidates =
-                    size == .compact
-                    ? stride(from: 1.0, through: 0.36, by: -0.02).map {
-                        CGSize(width: baseSize.width * $0, height: baseSize.height * $0)
-                    } : [baseSize]
+                    ? CGSize(width: 76, height: 64) : CGSize(width: 88, height: 72)
+                let candidates = stride(from: 1.0, through: 0.44, by: -0.02).map {
+                    CGSize(
+                        width: max(DialRadialLayout.minimumTargetDimension, baseSize.width * $0),
+                        height: max(
+                            DialRadialLayout.minimumTargetDimension, baseSize.height * $0))
+                }
                 var firstFittingLegacy: DialRadialLayout?
                 let legacyAngular = candidates.lazy.compactMap { itemSize -> DialRadialLayout? in
                     let candidate = DialRadialLayout.inwardFan(
                         center: legacyCenter,
                         preferredRadius: min(142, max(78, viewport.height * 0.2)),
-                        itemRadius: size == .compact ? 35 : 40, itemSize: itemSize,
+                        itemRadius: hubRadius, itemSize: itemSize,
                         count: parent.children.count, placement: placement, bounds: viewport,
                         safeAreaInsets: layoutInsets, requireSeparatedTargets: true)
                     guard
                         candidate.fits(
                             in: viewport, safeAreaInsets: layoutInsets,
-                            hubRadius: size == .compact ? 35 : 40)
+                            hubRadius: hubRadius)
                     else { return nil }
                     firstFittingLegacy = firstFittingLegacy ?? candidate
                     return candidate
@@ -1229,6 +1327,10 @@ final class TmuxAppTests: XCTestCase {
                 let actual = CommandDialSurface.computeChildRadialLayout(
                     size: size, placement: placement, nodeCount: parent.children.count,
                     center: currentCenter, containerSize: viewport, safeAreaInsets: insets)
+                assertAngularOrbit(actual, named: "\(viewport) / \(path)")
+                assertSeparatedAndContained(
+                    actual, viewport: viewport, insets: layoutInsets, hubRadius: hubRadius,
+                    named: "\(viewport) / \(path)")
                 if let legacyAngular, currentCenter == legacyCenter {
                     XCTAssertEqual(
                         actual, legacyAngular,
@@ -1359,9 +1461,11 @@ final class TmuxAppTests: XCTestCase {
             tolerance: pointTolerance)
         XCTAssertEqual(
             leadingIPad.orbitRadius, trailingIPad.orbitRadius, accuracy: pointTolerance)
-        XCTAssertGreaterThan(
-            leadingIPad.orbitRadius, 330,
-            "non-uniform regular fans report their actual outermost point distance")
+        XCTAssertEqual(
+            leadingIPad.orbitRadius, 330, accuracy: 1,
+            "uniform regular iPad fan honors the 330pt preferred orbit radius")
+        assertAngularOrbit(leadingIPad, named: "leading iPad regular root")
+        assertAngularOrbit(trailingIPad, named: "trailing iPad regular root")
 
         let asymmetricTrailing = CommandDialSurface.computeRadialLayout(
             size: .regular,
@@ -1370,9 +1474,8 @@ final class TmuxAppTests: XCTestCase {
             containerSize: ipadSize,
             safeAreaInsets: ipadInsets
         )
-        XCTAssertGreaterThan(
-            abs(asymmetricTrailing.orbitRadius - trailingIPad.orbitRadius), 1,
-            "a material count/radius perturbation must not be hidden by the point tolerance")
+        XCTAssertEqual(asymmetricTrailing.positions.count, 3)
+        XCTAssertNotEqual(asymmetricTrailing.positions, trailingIPad.positions)
     }
 
     private func assertMirrored(

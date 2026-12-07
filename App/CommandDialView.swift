@@ -139,8 +139,15 @@ struct SystemDialHaptics: DialHaptics {
 }
 
 struct DialPointerEvent: Equatable {
+    let id: UUID
     let location: CGPoint
     let ended: Bool
+
+    init(id: UUID = UUID(), location: CGPoint, ended: Bool) {
+        self.id = id
+        self.location = location
+        self.ended = ended
+    }
 }
 
 struct CommandDialTrigger: View {
@@ -151,6 +158,9 @@ struct CommandDialTrigger: View {
     let onOpen: () -> Void
     let onClose: () -> Void
     let onDrag: (DialPointerEvent) -> Void
+
+    @State private var triggerGate = CommandDialTriggerGate()
+    @GestureState private var isDragActive = false
 
     init(
         isOpen: Binding<Bool>,
@@ -175,6 +185,7 @@ struct CommandDialTrigger: View {
 
     var body: some View {
         Button {
+            guard triggerGate.shouldHandleButtonTap() else { return }
             if isOpen {
                 onClose()
             } else {
@@ -198,11 +209,17 @@ struct CommandDialTrigger: View {
             }
             .frame(width: dimension, height: dimension)
             .contentShape(Circle())
+            .accessibilityHidden(true)
         }
         .buttonStyle(.plain)
-        .highPriorityGesture(
+        .contentShape(Circle())
+        .simultaneousGesture(
             DragGesture(minimumDistance: 10, coordinateSpace: .global)
+                .updating($isDragActive) { _, state, _ in
+                    state = true
+                }
                 .onChanged { value in
+                    triggerGate.beginDrag()
                     if !isOpen {
                         isOpen = true
                         onOpen()
@@ -211,14 +228,27 @@ struct CommandDialTrigger: View {
                 }
                 .onEnded { value in
                     onDrag(DialPointerEvent(location: value.location, ended: true))
+                    scheduleTriggerGateClear()
                 }
         )
+        .onChange(of: isDragActive) { _, active in
+            // Reset didDrag even when the drag is cancelled without onEnded.
+            guard !active else { return }
+            scheduleTriggerGateClear()
+        }
         .keyboardShortcut("k", modifiers: [.command, .shift])
         .accessibilityLabel(isOpen ? "Close command dial" : "Open command dial")
         .accessibilityHint(
             "Shows Input, Session, Saved, and Share actions from the \(placement.title.lowercased()) side"
         )
         .accessibilityIdentifier("command-dial-trigger")
+    }
+
+    private func scheduleTriggerGateClear() {
+        let token = triggerGate.endDragToken()
+        DispatchQueue.main.async {
+            triggerGate.clearDrag(token: token)
+        }
     }
 }
 
@@ -240,10 +270,7 @@ struct CommandDialSurface: View {
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @State private var highlightedNodeID: String?
-    @State private var lastHighlightedNodeID: String?
-    @State private var gesturePreviousLocation: CGPoint?
-    @State private var gestureChangedLevel = false
+    @State private var pullSession = CommandDialPullSession()
 
     private var palette: ShhDialPalette { ShhDialPalette(theme: terminalTheme) }
 
@@ -339,7 +366,12 @@ struct CommandDialSurface: View {
                     accessibilityLayout(safeAreaInsets: surfaceSafeAreaInsets)
                         .zIndex(4)
                 } else {
-                    wheel(layout: layout).zIndex(2)
+                    wheel(
+                        layout: layout,
+                        containerSize: proxy.size,
+                        safeAreaInsets: surfaceSafeAreaInsets
+                    )
+                    .zIndex(2)
                 }
             }
             .animation(
@@ -350,12 +382,23 @@ struct CommandDialSurface: View {
                 reduceMotion ? nil : .spring(response: 0.3, dampingFraction: 0.84),
                 value: navigation.path
             )
+            .onAppear {
+                guard let event = triggerDrag, !event.ended, !isListLayout else { return }
+                let frame = proxy.frame(in: .global)
+                let point = CGPoint(
+                    x: event.location.x - frame.minX, y: event.location.y - frame.minY)
+                handlePointer(
+                    at: point, ended: false, containerSize: proxy.size,
+                    safeAreaInsets: surfaceSafeAreaInsets)
+            }
             .onChange(of: triggerDrag) { _, event in
                 guard let event, !isListLayout else { return }
                 let frame = proxy.frame(in: .global)
                 let point = CGPoint(
                     x: event.location.x - frame.minX, y: event.location.y - frame.minY)
-                handlePointer(at: point, ended: event.ended, layout: layout)
+                handlePointer(
+                    at: point, ended: event.ended, containerSize: proxy.size,
+                    safeAreaInsets: surfaceSafeAreaInsets)
             }
         }
         .accessibilityElement(children: .contain)
@@ -420,8 +463,8 @@ extension CommandDialSurface {
 
     private static func standardItemSize(for size: CommandDialSize) -> CGSize {
         CGSize(
-            width: size == .compact ? 108 : 124,
-            height: size == .compact ? 70 : 80)
+            width: size == .compact ? 76 : 88,
+            height: size == .compact ? 64 : 72)
     }
 
     private static func hubRadius(for size: CommandDialSize) -> CGFloat {
@@ -429,8 +472,10 @@ extension CommandDialSurface {
     }
 
     private static func compactItemSizes(base: CGSize) -> [CGSize] {
-        stride(from: 1.0, through: 0.36, by: -0.02).map {
-            CGSize(width: base.width * $0, height: base.height * $0)
+        stride(from: 1.0, through: 0.44, by: -0.02).map {
+            CGSize(
+                width: max(DialRadialLayout.minimumTargetDimension, base.width * $0),
+                height: max(DialRadialLayout.minimumTargetDimension, base.height * $0))
         }
     }
 
@@ -444,7 +489,7 @@ extension CommandDialSurface {
         let itemRadius = hubRadius(for: size)
         let baseSize = standardItemSize(for: size)
         let insets = layoutInsets(for: safeAreaInsets)
-        let candidates = size == .compact ? compactItemSizes(base: baseSize) : [baseSize]
+        let candidates = compactItemSizes(base: baseSize)
         var firstFittingCandidate: DialRadialLayout?
         for itemSize in candidates {
             let candidate = DialRadialLayout.cornerFitting(
@@ -497,34 +542,41 @@ extension CommandDialSurface {
             guard !nodes.isEmpty else { return center }
             layout = computeChildRadialLayout(
                 size: size, placement: placement, nodeCount: nodes.count,
-                center: center, containerSize: containerSize, safeAreaInsets: safeAreaInsets)
+                center: center, containerSize: containerSize, safeAreaInsets: safeAreaInsets,
+                targetsBecomeHubs: nodes.contains { !$0.children.isEmpty })
         }
         return center
     }
 
     static func computeChildRadialLayout(
         size: CommandDialSize, placement: CommandDialPlacement, nodeCount: Int,
-        center: CGPoint, containerSize: CGSize, safeAreaInsets: EdgeInsets
+        center: CGPoint, containerSize: CGSize, safeAreaInsets: EdgeInsets,
+        targetsBecomeHubs: Bool = true
     ) -> DialRadialLayout {
         let itemRadius = hubRadius(for: size)
         let baseSize = standardItemSize(for: size)
         let insets = layoutInsets(for: safeAreaInsets)
-        let candidates = size == .compact ? compactItemSizes(base: baseSize) : [baseSize]
+        let candidates = compactItemSizes(base: baseSize)
         var firstFittingCandidate: DialRadialLayout?
         for itemSize in candidates {
             let candidate = DialRadialLayout.inwardFan(
                 center: center, preferredRadius: min(142, max(78, containerSize.height * 0.2)),
                 itemRadius: itemRadius, itemSize: itemSize, count: nodeCount,
                 placement: placement, bounds: containerSize, safeAreaInsets: insets,
-                requireSeparatedTargets: true)
-            guard candidate.fits(in: containerSize, safeAreaInsets: insets, hubRadius: itemRadius)
+                requireSeparatedTargets: true,
+                targetsBecomeHubs: targetsBecomeHubs)
+            guard
+                candidate.fits(
+                    in: containerSize, safeAreaInsets: insets, hubRadius: itemRadius,
+                    targetsBecomeHubs: targetsBecomeHubs)
             else { continue }
             firstFittingCandidate = firstFittingCandidate ?? candidate
             if isAngularLayout(candidate) { return candidate }
         }
         if let angularFallback = inwardAngularFallback(
             center: center, itemSizes: candidates, itemRadius: itemRadius, count: nodeCount,
-            placement: placement, containerSize: containerSize, safeAreaInsets: insets)
+            placement: placement, containerSize: containerSize, safeAreaInsets: insets,
+            targetsBecomeHubs: targetsBecomeHubs)
         {
             return angularFallback
         }
@@ -533,7 +585,8 @@ extension CommandDialSurface {
             center: center, preferredRadius: min(142, max(78, containerSize.height * 0.2)),
             itemRadius: itemRadius, itemSize: candidates.last ?? baseSize, count: nodeCount,
             placement: placement, bounds: containerSize, safeAreaInsets: insets,
-            requireSeparatedTargets: true)
+            requireSeparatedTargets: true,
+            targetsBecomeHubs: targetsBecomeHubs)
     }
 
     /// Finds a bounded uniform-polar fan when Core's fitting fallback is nonangular.
@@ -542,7 +595,8 @@ extension CommandDialSurface {
     private static func inwardAngularFallback(
         center: CGPoint, itemSizes: [CGSize], itemRadius: CGFloat, count: Int,
         placement: CommandDialPlacement, containerSize: CGSize,
-        safeAreaInsets: DialLayoutInsets
+        safeAreaInsets: DialLayoutInsets,
+        targetsBecomeHubs: Bool = true
     ) -> DialRadialLayout? {
         guard count > 0, containerSize.width.isFinite, containerSize.height.isFinite,
             containerSize.width > 0, containerSize.height > 0,
@@ -601,7 +655,8 @@ extension CommandDialSurface {
                         let maximumRadius = maximumInwardOrbitRadius(
                             center: center, itemSize: itemSize, itemRadius: itemRadius,
                             startAngle: start, endAngle: end, count: count,
-                            bounds: containerSize, safeAreaInsets: safeAreaInsets),
+                            bounds: containerSize, safeAreaInsets: safeAreaInsets,
+                            targetsBecomeHubs: targetsBecomeHubs),
                         minimumRadius <= maximumRadius
                     else { continue }
                     // Use the interior of a real feasible interval to avoid relying on
@@ -616,7 +671,7 @@ extension CommandDialSurface {
                     guard
                         candidate.fits(
                             in: containerSize, safeAreaInsets: safeAreaInsets,
-                            hubRadius: itemRadius),
+                            hubRadius: itemRadius, targetsBecomeHubs: targetsBecomeHubs),
                         candidate.itemSize.width >= DialRadialLayout.minimumTargetDimension,
                         candidate.itemSize.height >= DialRadialLayout.minimumTargetDimension
                     else { continue }
@@ -632,7 +687,7 @@ extension CommandDialSurface {
         startAngle: CGFloat, endAngle: CGFloat, count: Int
     ) -> CGFloat? {
         guard count > 0, startAngle.isFinite, endAngle.isFinite else { return nil }
-        var required = itemRadius + hypot(itemSize.width / 2, itemSize.height / 2)
+        var required = itemRadius + 1 + hypot(itemSize.width / 2, itemSize.height / 2)
         let angles = (0..<count).map { index in
             count > 1
                 ? startAngle + CGFloat(index) * (endAngle - startAngle) / CGFloat(count - 1)
@@ -642,8 +697,8 @@ extension CommandDialSurface {
             for second in angles.indices where second > first {
                 let dx = cos(angles[second]) - cos(angles[first])
                 let dy = sin(angles[second]) - sin(angles[first])
-                let xRadius = abs(dx) > 0.000001 ? itemSize.width / abs(dx) : .infinity
-                let yRadius = abs(dy) > 0.000001 ? itemSize.height / abs(dy) : .infinity
+                let xRadius = abs(dx) > 0.000001 ? (itemSize.width + 1) / abs(dx) : .infinity
+                let yRadius = abs(dy) > 0.000001 ? (itemSize.height + 1) / abs(dy) : .infinity
                 required = max(required, min(xRadius, yRadius))
             }
         }
@@ -653,20 +708,17 @@ extension CommandDialSurface {
     private static func maximumInwardOrbitRadius(
         center: CGPoint, itemSize: CGSize, itemRadius: CGFloat,
         startAngle: CGFloat, endAngle: CGFloat, count: Int, bounds: CGSize,
-        safeAreaInsets: DialLayoutInsets
+        safeAreaInsets: DialLayoutInsets,
+        targetsBecomeHubs: Bool = true
     ) -> CGFloat? {
-        let minimumX = max(
-            safeAreaInsets.leading + itemSize.width / 2,
-            safeAreaInsets.leading + itemRadius)
-        let maximumX = min(
-            bounds.width - safeAreaInsets.trailing - itemSize.width / 2,
-            bounds.width - safeAreaInsets.trailing - itemRadius)
-        let minimumY = max(
-            safeAreaInsets.top + itemSize.height / 2,
-            safeAreaInsets.top + itemRadius)
-        let maximumY = min(
-            bounds.height - safeAreaInsets.bottom - itemSize.height / 2,
-            bounds.height - safeAreaInsets.bottom - itemRadius)
+        let centerEdgeX =
+            targetsBecomeHubs ? max(itemSize.width / 2, itemRadius) : itemSize.width / 2
+        let centerEdgeY =
+            targetsBecomeHubs ? max(itemSize.height / 2, itemRadius) : itemSize.height / 2
+        let minimumX = safeAreaInsets.leading + centerEdgeX
+        let maximumX = bounds.width - safeAreaInsets.trailing - centerEdgeX
+        let minimumY = safeAreaInsets.top + centerEdgeY
+        let maximumY = bounds.height - safeAreaInsets.bottom - centerEdgeY
         guard center.x >= safeAreaInsets.leading + itemRadius,
             center.x <= bounds.width - safeAreaInsets.trailing - itemRadius,
             center.y >= safeAreaInsets.top + itemRadius,
@@ -726,7 +778,8 @@ extension CommandDialSurface {
             containerSize: containerSize, safeAreaInsets: safeAreaInsets)
         return Self.computeChildRadialLayout(
             size: size, placement: placement, nodeCount: currentNodes.count,
-            center: activeCenter, containerSize: containerSize, safeAreaInsets: safeAreaInsets)
+            center: activeCenter, containerSize: containerSize, safeAreaInsets: safeAreaInsets,
+            targetsBecomeHubs: currentNodes.contains { !$0.children.isEmpty })
     }
 
     private func dialHeader(proxy: GeometryProxy) -> some View {
@@ -763,14 +816,56 @@ extension CommandDialSurface {
 
     private func connectorLines(layout: DialRadialLayout) -> some View {
         Canvas { context, _ in
-            for point in layout.positions {
+            for (index, point) in layout.positions.enumerated() {
+                let dx = point.x - layout.center.x
+                let dy = point.y - layout.center.y
+                let distance = hypot(dx, dy)
+                guard distance > layout.itemRadius else { continue }
+                let ux = dx / distance
+                let uy = dy / distance
+                let start = CGPoint(
+                    x: layout.center.x + ux * layout.itemRadius,
+                    y: layout.center.y + uy * layout.itemRadius)
+                let halfWidth = layout.itemSize.width / 2
+                let halfHeight = layout.itemSize.height / 2
+                let tx = abs(ux) > 0.0001 ? halfWidth / abs(ux) : .greatestFiniteMagnitude
+                let ty = abs(uy) > 0.0001 ? halfHeight / abs(uy) : .greatestFiniteMagnitude
+                let cardEdgeDistance = min(tx, ty)
+                let spokeEndDistance = max(layout.itemRadius, distance - cardEdgeDistance)
+                let end = CGPoint(
+                    x: layout.center.x + ux * spokeEndDistance,
+                    y: layout.center.y + uy * spokeEndDistance)
+                let isHighlighted =
+                    currentNodes.indices.contains(index)
+                    && pullSession.highlightedNodeID == currentNodes[index].id
                 var path = Path()
-                path.move(to: layout.center)
-                path.addLine(to: point)
+                path.move(to: start)
+                path.addLine(to: end)
                 context.stroke(
                     path,
-                    with: .color(accent.opacity(0.22)),
-                    style: StrokeStyle(lineWidth: 1, dash: [3, 5]))
+                    with: .color(accent.opacity(isHighlighted ? 0.9 : 0.3)),
+                    style: isHighlighted
+                        ? StrokeStyle(lineWidth: 2.5, lineCap: .round)
+                        : StrokeStyle(lineWidth: 1.25, lineCap: .round, dash: [3, 5]))
+            }
+            if let pointer = pullSession.pointerLocation {
+                let dx = pointer.x - layout.center.x
+                let dy = pointer.y - layout.center.y
+                let distance = hypot(dx, dy)
+                if distance > layout.itemRadius {
+                    let ux = dx / distance
+                    let uy = dy / distance
+                    var pullPath = Path()
+                    pullPath.move(
+                        to: CGPoint(
+                            x: layout.center.x + ux * layout.itemRadius,
+                            y: layout.center.y + uy * layout.itemRadius))
+                    pullPath.addLine(to: pointer)
+                    context.stroke(
+                        pullPath,
+                        with: .color(accent.opacity(0.45)),
+                        style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                }
             }
         }
     }
@@ -846,7 +941,9 @@ extension CommandDialSurface {
         .accessibilityIdentifier("command-dial-home")
     }
 
-    private func wheel(layout: DialRadialLayout) -> some View {
+    private func wheel(
+        layout: DialRadialLayout, containerSize: CGSize, safeAreaInsets: EdgeInsets
+    ) -> some View {
         ZStack {
             ForEach(Array(currentNodes.enumerated()), id: \.element.id) { index, node in
                 if let point = layout.point(at: index) {
@@ -856,7 +953,9 @@ extension CommandDialSurface {
             centralPuck(at: layout.center)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .highPriorityGesture(radialGesture(layout: layout))
+        .highPriorityGesture(
+            radialGesture(containerSize: containerSize, safeAreaInsets: safeAreaInsets)
+        )
         .accessibilityAddTraits(.isModal)
         .accessibilityHint(
             "Swipe over an action and lift to choose it. Move outward through a group to open it."
@@ -900,38 +999,43 @@ extension CommandDialSurface {
     private func radialNodeButton(
         _ node: DialNode, point: CGPoint, layout: DialRadialLayout
     ) -> some View {
-        let highlighted = highlightedNodeID == node.id || navigation.selectedNodeID == node.id
+        let highlighted =
+            pullSession.highlightedNodeID == node.id || navigation.selectedNodeID == node.id
         let width = layout.itemSize.width
         let height = layout.itemSize.height
         return Button {
             activate(node)
         } label: {
-            VStack(spacing: 5) {
+            VStack(spacing: height < 54 ? 2 : 4) {
                 Image(systemName: node.systemImage ?? "circle")
-                    .font(.title3.weight(.semibold))
-                    .frame(height: 23)
+                    .font(
+                        width < 56 ? .callout.weight(.semibold) : .title3.weight(.semibold)
+                    )
+                    .frame(height: height < 54 ? 18 : 22)
                 Text(node.title)
-                    .font(.subheadline.weight(.semibold))
+                    .font(
+                        width < 56 ? .caption.weight(.semibold) : .subheadline.weight(.semibold)
+                    )
                     .multilineTextAlignment(.center)
                     .lineLimit(2)
-                    .minimumScaleFactor(0.72)
+                    .minimumScaleFactor(0.62)
             }
             .foregroundStyle(
                 highlighted ? palette.highlightedForeground(on: accentColor) : palette.text
             )
-            .padding(.horizontal, 7)
+            .padding(.horizontal, width < 56 ? 4 : 6)
             .frame(width: width, height: height)
             .background(
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                RoundedRectangle(cornerRadius: width < 56 ? 14 : 18, style: .continuous)
                     .fill(highlighted ? accent : palette.surface)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                RoundedRectangle(cornerRadius: width < 56 ? 14 : 18, style: .continuous)
                     .strokeBorder(
                         highlighted ? accent : accent.opacity(0.42), lineWidth: highlighted ? 2 : 1)
             )
             .shadow(color: .black.opacity(palette.isLight ? 0.16 : 0.32), radius: 8, y: 4)
-            .contentShape(RoundedRectangle(cornerRadius: 20))
+            .contentShape(RoundedRectangle(cornerRadius: width < 56 ? 14 : 18))
         }
         .buttonStyle(.plain)
         .position(point)
@@ -943,66 +1047,43 @@ extension CommandDialSurface {
             "command-dial-node-\(node.id.replacingOccurrences(of: ".", with: "-"))")
     }
 
-    private func radialGesture(layout: DialRadialLayout) -> some Gesture {
+    private func radialGesture(
+        containerSize: CGSize, safeAreaInsets: EdgeInsets
+    ) -> some Gesture {
         DragGesture(minimumDistance: 8)
             .onChanged { value in
-                handlePointer(at: value.location, ended: false, layout: layout)
+                handlePointer(
+                    at: value.location, ended: false, containerSize: containerSize,
+                    safeAreaInsets: safeAreaInsets)
             }
             .onEnded { value in
-                handlePointer(at: value.location, ended: true, layout: layout)
+                handlePointer(
+                    at: value.location, ended: true, containerSize: containerSize,
+                    safeAreaInsets: safeAreaInsets)
             }
     }
 
-    private func handlePointer(at point: CGPoint, ended: Bool, layout: DialRadialLayout) {
-        let previous = gesturePreviousLocation ?? point
-        gesturePreviousLocation = point
-        let selectedGroup = currentNodes.first { $0.id == highlightedNodeID }
-        let transition = layout.levelTransition(
-            from: previous, to: point,
-            selectedGroup: selectedGroup?.isEnabled == true
-                && !(selectedGroup?.children.isEmpty ?? true),
-            hasParent: !navigation.path.isEmpty)
-        switch transition {
-        case .enter:
-            guard let selectedGroup,
-                currentNodes.contains(where: { $0.id == selectedGroup.id })
-            else { return }
-            activate(selectedGroup)
-            gestureChangedLevel = true
-            highlightedNodeID = nil
-            if ended { resetGesture() }
-            return
-        case .back:
-            goBack()
-            gestureChangedLevel = true
-            if ended { resetGesture() }
-            return
-        case nil:
+    private func handlePointer(
+        at point: CGPoint, ended: Bool, containerSize: CGSize, safeAreaInsets: EdgeInsets
+    ) {
+        let layout = radialLayout(containerSize: containerSize, safeAreaInsets: safeAreaInsets)
+        let outcome = pullSession.process(
+            point: point, ended: ended, layout: layout, nodes: currentNodes,
+            navigation: &navigation)
+        switch outcome {
+        case .none:
             break
+        case .highlighted:
+            haptics.emit(.selection)
+        case .boundary:
+            haptics.emit(.boundary)
+        case .navigated:
+            haptics.emit(.commit)
+        case .backed:
+            haptics.emit(.selection)
+        case .dispatched(let node):
+            activate(node)
         }
-
-        if let index = layout.index(at: point), currentNodes.indices.contains(index) {
-            let node = currentNodes[index]
-            if node.isEnabled {
-                highlightedNodeID = node.id
-                if lastHighlightedNodeID != node.id {
-                    haptics.emit(.selection)
-                    lastHighlightedNodeID = node.id
-                }
-            } else {
-                highlightedNodeID = nil
-                haptics.emit(.boundary)
-            }
-        } else {
-            highlightedNodeID = nil
-        }
-        guard ended else { return }
-        defer { resetGesture() }
-        guard !gestureChangedLevel,
-            let index = layout.index(at: point), currentNodes.indices.contains(index),
-            highlightedNodeID == currentNodes[index].id
-        else { return }
-        activate(currentNodes[index])
     }
 
     private func activate(_ node: DialNode) {
@@ -1010,7 +1091,7 @@ extension CommandDialSurface {
         case .ignored:
             haptics.emit(.boundary)
         case .navigated:
-            highlightedNodeID = nil
+            pullSession.syncHighlight(to: nil)
             haptics.emit(.commit)
         case .dispatch:
             haptics.emit(.commit)
@@ -1025,15 +1106,7 @@ extension CommandDialSurface {
         }
         let restoredID = navigation.path.last
         navigation.back()
-        highlightedNodeID = restoredID
-        lastHighlightedNodeID = restoredID
+        pullSession.syncHighlight(to: restoredID)
         haptics.emit(.selection)
-    }
-
-    private func resetGesture() {
-        highlightedNodeID = nil
-        lastHighlightedNodeID = nil
-        gesturePreviousLocation = nil
-        gestureChangedLevel = false
     }
 }

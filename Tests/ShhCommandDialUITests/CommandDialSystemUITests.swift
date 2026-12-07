@@ -137,22 +137,23 @@ final class CommandDialSystemUITests: XCTestCase {
         let collection = app.collectionViews.firstMatch
         XCTAssertTrue(collection.waitForExistence(timeout: timeout), app.debugDescription)
         let edit = app.buttons["Edit"]
-        XCTAssertTrue(edit.waitForExistence(timeout: timeout), app.debugDescription)
-        XCTAssertFalse(edit.frame.isEmpty, "No accessibility frame: Edit")
-        capture(app, named: "host-detail-open-session-before-tap")
-
         var actionRowRevealed = false
         for _ in 0..<8 {
-            let editFrame = edit.frame
-            let footerFrame = footer.frame
-            if edit.isEnabled && edit.isHittable && !editFrame.isEmpty
-                && editFrame.maxY <= footerFrame.minY
-            {
-                actionRowRevealed = true
-                break
+            if edit.exists {
+                let editFrame = edit.frame
+                let footerFrame = footer.frame
+                if edit.isEnabled && edit.isHittable && !editFrame.isEmpty
+                    && editFrame.maxY <= footerFrame.minY
+                {
+                    actionRowRevealed = true
+                    break
+                }
             }
             collection.swipeUp()
         }
+        XCTAssertTrue(edit.waitForExistence(timeout: timeout), app.debugDescription)
+        XCTAssertFalse(edit.frame.isEmpty, "No accessibility frame: Edit")
+        capture(app, named: "host-detail-open-session-before-tap")
         XCTAssertTrue(
             actionRowRevealed,
             "Edit action row was not fully revealed above the fixed footer: "

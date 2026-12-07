@@ -606,6 +606,255 @@ final class CommandDialTests: XCTestCase {
             })
     }
 
+    func testPullSessionMagneticRayEnterChildWithoutBackBounceAndDispatchOnRelease() throws {
+        let model = CommandDialModel(connected: true)
+        let bounds = CGSize(width: 393, height: 653)
+        let insets = DialLayoutInsets(top: 50)
+        let rootCenter = CGPoint(x: 346, y: 602)
+        let rootLayout = DialRadialLayout.cornerFitting(
+            center: rootCenter, preferredRadius: 176, minimumRadius: 0, itemRadius: 35,
+            itemSize: CGSize(width: 76, height: 64), count: model.roots.count,
+            placement: .trailing, bounds: bounds, safeAreaInsets: insets,
+            requireSeparatedTargets: true)
+
+        let inputIndex = try XCTUnwrap(model.roots.firstIndex { $0.id == "root.input" })
+        let input = model.roots[inputIndex]
+        let inputPoint = try XCTUnwrap(rootLayout.point(at: inputIndex))
+
+        var navigation = CommandDialNavigation(isOpen: true)
+        var pull = CommandDialPullSession()
+
+        // 1. Inside hub deadzone: no spoke highlight.
+        let insideHub = CGPoint(x: rootCenter.x - 18, y: rootCenter.y)
+        XCTAssertNil(rootLayout.spokeIndex(for: insideHub))
+        XCTAssertEqual(
+            pull.process(
+                point: insideHub, ended: false, layout: rootLayout, nodes: model.roots,
+                navigation: &navigation),
+            .none)
+        XCTAssertNil(pull.highlightedNodeID)
+
+        // 2. Pull past deadzone along spoke direction (before reaching card radius):
+        // ray projection magnetically highlights Input.
+        let spokeUnit = CGPoint(
+            x: (inputPoint.x - rootCenter.x) / rootLayout.orbitRadius,
+            y: (inputPoint.y - rootCenter.y) / rootLayout.orbitRadius)
+        let midSpoke = CGPoint(
+            x: rootCenter.x + spokeUnit.x * 72,
+            y: rootCenter.y + spokeUnit.y * 72)
+        XCTAssertEqual(rootLayout.spokeIndex(for: midSpoke), inputIndex)
+        XCTAssertEqual(
+            pull.process(
+                point: midSpoke, ended: false, layout: rootLayout, nodes: model.roots,
+                navigation: &navigation),
+            .highlighted(nodeID: input.id))
+        XCTAssertEqual(pull.highlightedNodeID, input.id)
+
+        // 3. Pull past outer boundary of Input -> enters Input submenu.
+        let beyondInput = CGPoint(
+            x: rootCenter.x + spokeUnit.x * (rootLayout.orbitRadius + 40),
+            y: rootCenter.y + spokeUnit.y * (rootLayout.orbitRadius + 40))
+        XCTAssertEqual(
+            pull.process(
+                point: beyondInput, ended: false, layout: rootLayout, nodes: model.roots,
+                navigation: &navigation),
+            .navigated(nodeID: input.id))
+        XCTAssertEqual(navigation.path, [input.id])
+        XCTAssertFalse(pull.isBackArmed)
+
+        // 4. Immediately after center jumps to Input, small movement near the new hub
+        // must NOT trigger .back bounce.
+        let inputLayout = DialRadialLayout.inwardFan(
+            center: inputPoint, preferredRadius: 130, itemRadius: 35,
+            itemSize: CGSize(width: 76, height: 64), count: input.children.count,
+            placement: .trailing, bounds: bounds, safeAreaInsets: insets,
+            requireSeparatedTargets: true)
+        let jitterNearNewHub = CGPoint(x: inputPoint.x - 20, y: inputPoint.y)
+        XCTAssertEqual(
+            pull.process(
+                point: jitterNearNewHub, ended: false, layout: inputLayout,
+                nodes: input.children, navigation: &navigation),
+            .none)
+        XCTAssertEqual(navigation.path, [input.id], "must not bounce back on enter")
+
+        // 5. Pull outward toward Keyboard child and release -> commits child action!
+        let keyboardIndex = try XCTUnwrap(
+            input.children.firstIndex { $0.id == "input.keyboard" })
+        let keyboard = input.children[keyboardIndex]
+        let keyboardPoint = try XCTUnwrap(inputLayout.point(at: keyboardIndex))
+        let childMidSpoke = CGPoint(
+            x: inputPoint.x + (keyboardPoint.x - inputPoint.x) * 0.55,
+            y: inputPoint.y + (keyboardPoint.y - inputPoint.y) * 0.55)
+        XCTAssertEqual(
+            pull.process(
+                point: childMidSpoke, ended: false, layout: inputLayout,
+                nodes: input.children, navigation: &navigation),
+            .highlighted(nodeID: keyboard.id))
+        XCTAssertTrue(pull.isBackArmed)
+
+        XCTAssertEqual(
+            pull.process(
+                point: keyboardPoint, ended: true, layout: inputLayout,
+                nodes: input.children, navigation: &navigation),
+            .dispatched(keyboard))
+        XCTAssertEqual(navigation.activate(keyboard), .dispatch(.keyboard))
+    }
+
+    func testPullSessionArmedBackAndDisabledBoundary() throws {
+        let model = CommandDialModel(connected: false)
+        let bounds = CGSize(width: 393, height: 653)
+        let insets = DialLayoutInsets(top: 50)
+        let rootCenter = CGPoint(x: 346, y: 602)
+        let rootLayout = DialRadialLayout.cornerFitting(
+            center: rootCenter, preferredRadius: 176, minimumRadius: 0, itemRadius: 35,
+            itemSize: CGSize(width: 76, height: 64), count: model.roots.count,
+            placement: .trailing, bounds: bounds, safeAreaInsets: insets,
+            requireSeparatedTargets: true)
+
+        let sessionIndex = try XCTUnwrap(model.roots.firstIndex { $0.id == "root.session" })
+        let sessionPoint = try XCTUnwrap(rootLayout.point(at: sessionIndex))
+        let input = try XCTUnwrap(model.roots.first { $0.id == "root.input" })
+        let inputPoint = try XCTUnwrap(rootLayout.point(at: 0))
+
+        var navigation = CommandDialNavigation(isOpen: true)
+        var pull = CommandDialPullSession()
+
+        // Disabled root node emits .boundary and does not dispatch on release.
+        XCTAssertEqual(
+            pull.process(
+                point: sessionPoint, ended: false, layout: rootLayout, nodes: model.roots,
+                navigation: &navigation),
+            .boundary)
+        XCTAssertEqual(
+            pull.process(
+                point: sessionPoint, ended: true, layout: rootLayout, nodes: model.roots,
+                navigation: &navigation),
+            .none)
+
+        // Enter Input, pull out far enough to arm Back, then drag back into Input hub.
+        navigation.enter(input)
+        let inputLayout = DialRadialLayout.inwardFan(
+            center: inputPoint, preferredRadius: 130, itemRadius: 35,
+            itemSize: CGSize(width: 76, height: 64), count: input.children.count,
+            placement: .trailing, bounds: bounds, safeAreaInsets: insets,
+            requireSeparatedTargets: true)
+        let keyboardPoint = try XCTUnwrap(inputLayout.point(at: 1))
+        _ = pull.process(
+            point: keyboardPoint, ended: false, layout: inputLayout, nodes: input.children,
+            navigation: &navigation)
+        XCTAssertTrue(pull.isBackArmed)
+
+        XCTAssertEqual(
+            pull.process(
+                point: inputPoint, ended: false, layout: inputLayout, nodes: input.children,
+                navigation: &navigation),
+            .backed(restoredNodeID: input.id))
+        XCTAssertTrue(navigation.path.isEmpty)
+
+        // Releasing at the restored group's hub after backing up must not re-enter it.
+        XCTAssertEqual(
+            pull.process(
+                point: inputPoint, ended: true, layout: rootLayout, nodes: model.roots,
+                navigation: &navigation),
+            .none)
+        XCTAssertTrue(navigation.path.isEmpty)
+        XCTAssertTrue(navigation.isOpen)
+    }
+
+    func testTriggerGateSuppressesButtonActionDuringDragUntilAsyncClear() {
+        var gate = CommandDialTriggerGate()
+        XCTAssertTrue(gate.shouldHandleButtonTap(), "pure tap or Cmd+Shift+K is allowed")
+
+        gate.beginDrag()
+        XCTAssertFalse(gate.shouldHandleButtonTap(), "button firing before onEnded is suppressed")
+
+        let firstToken = gate.endDragToken()
+        XCTAssertFalse(
+            gate.shouldHandleButtonTap(),
+            "button firing after onEnded in the same turn stays suppressed")
+
+        // A new drag started before the prior async clear runs must not be cleared by the stale token.
+        gate.beginDrag()
+        gate.clearDrag(token: firstToken)
+        XCTAssertFalse(gate.shouldHandleButtonTap())
+
+        let secondToken = gate.endDragToken()
+        gate.clearDrag(token: secondToken)
+        XCTAssertTrue(gate.shouldHandleButtonTap())
+    }
+
+    func testTriggerGateClearsAfterCancelledDragAndRepeatedUpdates() {
+        var gate = CommandDialTriggerGate()
+
+        // Multiple onChanged ticks advance the token; only the final token on cancel clears it.
+        gate.beginDrag()
+        let midDragToken = gate.endDragToken()
+        gate.beginDrag()
+        XCTAssertFalse(gate.shouldHandleButtonTap())
+
+        let cancelToken = gate.endDragToken()
+        gate.clearDrag(token: midDragToken)
+        XCTAssertFalse(gate.shouldHandleButtonTap(), "stale mid-drag token must not clear")
+
+        // Cancellation clears didDrag asynchronously without requiring onEnded.
+        gate.clearDrag(token: cancelToken)
+        XCTAssertTrue(
+            gate.shouldHandleButtonTap(),
+            "tap and Cmd+Shift+K must recover after cancelled drag")
+
+        // If a new drag begins before the prior cancellation clear executes, the stale token loses.
+        gate.beginDrag()
+        let firstCancelToken = gate.endDragToken()
+        gate.beginDrag()
+        gate.clearDrag(token: firstCancelToken)
+        XCTAssertFalse(gate.shouldHandleButtonTap())
+
+        let finalToken = gate.endDragToken()
+        gate.clearDrag(token: finalToken)
+        XCTAssertTrue(gate.shouldHandleButtonTap())
+    }
+
+    func testPullSessionCancelAtRootClearsHighlightWithoutDismissOrNavigate() throws {
+        let model = CommandDialModel(connected: true)
+        let bounds = CGSize(width: 393, height: 653)
+        let insets = DialLayoutInsets(top: 50)
+        let rootCenter = CGPoint(x: 346, y: 602)
+        let rootLayout = DialRadialLayout.cornerFitting(
+            center: rootCenter, preferredRadius: 176, minimumRadius: 0, itemRadius: 35,
+            itemSize: CGSize(width: 76, height: 64), count: model.roots.count,
+            placement: .trailing, bounds: bounds, safeAreaInsets: insets,
+            requireSeparatedTargets: true)
+
+        let input = try XCTUnwrap(model.roots.first { $0.id == "root.input" })
+        let inputPoint = try XCTUnwrap(rootLayout.point(at: 0))
+
+        var navigation = CommandDialNavigation(isOpen: true)
+        var pull = CommandDialPullSession()
+
+        XCTAssertEqual(
+            pull.process(
+                point: inputPoint, ended: false, layout: rootLayout, nodes: model.roots,
+                navigation: &navigation),
+            .highlighted(nodeID: input.id))
+        XCTAssertEqual(pull.highlightedNodeID, input.id)
+
+        // Dragging back onto the root hub clears the highlight; release returns .none without navigating.
+        XCTAssertEqual(
+            pull.process(
+                point: rootCenter, ended: false, layout: rootLayout, nodes: model.roots,
+                navigation: &navigation),
+            .none)
+        XCTAssertNil(pull.highlightedNodeID)
+
+        XCTAssertEqual(
+            pull.process(
+                point: rootCenter, ended: true, layout: rootLayout, nodes: model.roots,
+                navigation: &navigation),
+            .none)
+        XCTAssertTrue(navigation.path.isEmpty)
+        XCTAssertTrue(navigation.isOpen)
+    }
+
     private func node(id: String, in model: CommandDialModel) -> DialNode? {
         descendants(of: model.roots).first { $0.id == id }
     }

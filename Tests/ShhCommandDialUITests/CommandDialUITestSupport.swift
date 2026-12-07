@@ -1,5 +1,8 @@
 import XCTest
 
+// Dial cards clamp to exactly 44pt; XCUI frames carry sub-pixel float noise (43.99999999999997).
+let minimumDialTargetSide: CGFloat = 44 - 0.001
+
 extension CGRect {
     var center: CGPoint { CGPoint(x: midX, y: midY) }
 }
@@ -125,14 +128,14 @@ extension XCTestCase {
         }
         XCTAssertGreaterThanOrEqual(
             target.frame.width,
-            44,
+            minimumDialTargetSide,
             "Target is narrower than 44 points: \(name)",
             file: file,
             line: line
         )
         XCTAssertGreaterThanOrEqual(
             target.frame.height,
-            44,
+            minimumDialTargetSide,
             "Target is shorter than 44 points: \(name)",
             file: file,
             line: line

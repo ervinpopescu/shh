@@ -299,9 +299,9 @@ final class CommandDialKeyboardUITests: XCTestCase {
                         file: file, line: line)
                 }
                 XCTAssertGreaterThanOrEqual(
-                    target.frame.width, 44, identifier, file: file, line: line)
+                    target.frame.width, minimumDialTargetSide, identifier, file: file, line: line)
                 XCTAssertGreaterThanOrEqual(
-                    target.frame.height, 44, identifier, file: file, line: line)
+                    target.frame.height, minimumDialTargetSide, identifier, file: file, line: line)
             } else {
                 target = requireDialTarget(
                     element, in: app, named: "\(viewportName)-\(identifier)",
@@ -543,7 +543,7 @@ extension CommandDialKeyboardUITests {
         XCTAssertEqual(orderedFrames.map(\.0), expected)
         let centers = orderedFrames.map { $0.1.center }
         XCTAssertEqual(Set(centers.map { "\($0.x),\($0.y)" }).count, expected.count)
-        XCTAssertTrue(orderedFrames.allSatisfy { $0.1.width >= 44 && $0.1.height >= 44 })
+        XCTAssertTrue(orderedFrames.allSatisfy { $0.1.width >= minimumDialTargetSide && $0.1.height >= minimumDialTargetSide })
         XCTAssertTrue(orderedFrames.allSatisfy { !$0.1.intersects(hubFrame) })
 
         let vectors = centers.map {
@@ -872,8 +872,8 @@ extension CommandDialKeyboardUITests {
             surface: surface, header: header, cards: frames.values, hub: hub, keyboardFrame: nil,
             named: named)
         for (identifier, frame) in frames {
-            XCTAssertGreaterThanOrEqual(frame.width, 44, identifier)
-            XCTAssertGreaterThanOrEqual(frame.height, 44, identifier)
+            XCTAssertGreaterThanOrEqual(frame.width, minimumDialTargetSide, identifier)
+            XCTAssertGreaterThanOrEqual(frame.height, minimumDialTargetSide, identifier)
             requireFrameInside(frame, viewport: window, named: "rotation-\(named)-\(identifier)")
         }
     }
