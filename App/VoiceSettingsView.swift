@@ -3,9 +3,12 @@ import ShhCore
 import ShhVoice
 
 public struct VoiceSettingsView: View {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @EnvironmentObject private var container: AppContainer
     @State private var deletingTier: WhisperModelTier?
     @State private var showingDeleteConfirmation = false
+
+    private var isCompact: Bool { AppControlSizing.isCompact(horizontalSizeClass) }
 
     public init() {}
 
@@ -95,7 +98,7 @@ public struct VoiceSettingsView: View {
         let modelState = descriptor?.state ?? .notInstalled
         let hasLowRAM = ProcessInfo.processInfo.physicalMemory < tier.minimumRAMBytes
 
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: isCompact ? 4 : 6) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(tier.displayName)
@@ -129,7 +132,7 @@ public struct VoiceSettingsView: View {
                 case .downloading(let fraction):
                     HStack(spacing: 8) {
                         ProgressView(value: fraction, total: 1.0)
-                            .frame(width: 80)
+                            .frame(width: isCompact ? 64 : 80)
                         Button("Cancel") {
                             Task { await container.cancelVoiceModelDownload(tier) }
                         }
@@ -173,7 +176,7 @@ public struct VoiceSettingsView: View {
                 .accessibilityIdentifier("device-ram-warning-\(tier.rawValue)")
             }
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, isCompact ? 2 : 4)
     }
 
     // MARK: - Default Input Mode Section

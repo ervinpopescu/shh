@@ -6,6 +6,10 @@ import ShhVoice
 public struct VoiceComposer: View {
     @EnvironmentObject private var container: AppContainer
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    private var isCompact: Bool { AppControlSizing.isCompact(horizontalSizeClass) }
 
     @State private var selectedMode: VoiceInputMode = .shellCommand
     @State private var previewText: String = ""
@@ -120,7 +124,7 @@ public struct VoiceComposer: View {
 
     @ViewBuilder
     private func hostVoiceDisabledView(host: Host) -> some View {
-        VStack(spacing: 16) {
+        VStack(spacing: isCompact ? 12 : 16) {
             Spacer()
             Image(systemName: "mic.slash.circle.fill")
                 .font(.largeTitle)
@@ -133,18 +137,21 @@ public struct VoiceComposer: View {
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-                .padding(.horizontal, 24)
+                .padding(.horizontal, isCompact ? 16 : 24)
 
             Spacer()
 
-            Button("Done") {
+            Button {
                 dismiss()
+            } label: {
+                Text("Done")
+                    .appCompactHitTarget(isCompact: isCompact, bordered: true)
             }
             .buttonStyle(.borderedProminent)
             .accessibilityIdentifier("voice-disabled-done-button")
-            .padding(.bottom, 24)
+            .padding(.bottom, isCompact ? 12 : 24)
         }
-        .padding()
+        .padding(isCompact ? 12 : 16)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Voice input is disabled for this host")
     }
@@ -153,7 +160,7 @@ public struct VoiceComposer: View {
 
     @ViewBuilder
     private var downloadRequiredView: some View {
-        VStack(spacing: 20) {
+        VStack(spacing: isCompact ? 12 : 20) {
             Spacer()
             Image(systemName: "arrow.down.circle.fill")
                 .font(.largeTitle)
@@ -167,36 +174,40 @@ public struct VoiceComposer: View {
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-                .padding(.horizontal, 20)
+                .padding(.horizontal, isCompact ? 14 : 20)
 
             if isDownloadingModel {
                 VStack(spacing: 8) {
                     ProgressView(value: downloadProgress, total: 1.0)
-                        .padding(.horizontal, 40)
+                        .padding(.horizontal, isCompact ? 24 : 40)
                     Text("Downloading Whisper Tiny: \(Int(downloadProgress * 100))%")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
 
-                    Button("Cancel Download") {
+                    Button {
                         Task {
                             await container.cancelVoiceModelDownload(.tiny)
                             isDownloadingModel = false
                             downloadProgress = 0.0
                         }
+                    } label: {
+                        Text("Cancel Download")
+                            .font(.caption.bold())
+                            .appCompactHitTarget(isCompact: isCompact, bordered: true)
                     }
-                    .font(.caption.bold())
                     .buttonStyle(.bordered)
                     .accessibilityIdentifier("cancel-tiny-download-button")
                 }
                 .padding(.vertical, 8)
             } else {
-                VStack(spacing: 12) {
+                VStack(spacing: isCompact ? 8 : 12) {
                     Button {
                         startModelDownload()
                     } label: {
                         Label("Download Whisper Tiny (~75 MB)", systemImage: "arrow.down.circle")
-                            .font(.body.weight(.medium))
+                            .font(isCompact ? .subheadline.weight(.medium) : .body.weight(.medium))
                             .frame(maxWidth: .infinity)
+                            .appCompactHitTarget(isCompact: isCompact, bordered: true)
                     }
                     .buttonStyle(.borderedProminent)
                     .accessibilityIdentifier("download-tiny-model-button")
@@ -205,19 +216,20 @@ public struct VoiceComposer: View {
                         container.selectVoiceProvider(id: VoiceProviderRegistry.appleSpeechProviderID)
                     } label: {
                         Text("Use Apple Speech (On-Device)")
-                            .font(.body)
+                            .font(isCompact ? .subheadline : .body)
+                            .appCompactHitTarget(isCompact: isCompact, bordered: true)
                     }
                     .buttonStyle(.bordered)
                     .accessibilityIdentifier("switch-to-apple-speech-button")
                 }
-                .padding(.horizontal, 30)
+                .padding(.horizontal, isCompact ? 16 : 30)
             }
 
             errorRecoveryView
 
             Spacer()
         }
-        .padding()
+        .padding(isCompact ? 12 : 16)
         .accessibilityIdentifier("download-required-view")
     }
 
@@ -239,7 +251,7 @@ public struct VoiceComposer: View {
 
     @ViewBuilder
     private var transcribingProgressView: some View {
-        VStack(spacing: 24) {
+        VStack(spacing: isCompact ? 16 : 24) {
             Spacer()
 
             ProgressView()
@@ -265,17 +277,20 @@ public struct VoiceComposer: View {
 
             Spacer()
 
-            Button("Cancel Transcription", role: .cancel) {
+            Button(role: .cancel) {
                 Task {
                     await container.cancelVoiceRecording()
                     resetRecordingUI()
                 }
+            } label: {
+                Text("Cancel Transcription")
+                    .appCompactHitTarget(isCompact: isCompact, bordered: true)
             }
             .buttonStyle(.bordered)
             .accessibilityIdentifier("cancel-transcription-button")
-            .padding(.bottom, 24)
+            .padding(.bottom, isCompact ? 12 : 24)
         }
-        .padding()
+        .padding(isCompact ? 12 : 16)
         .accessibilityIdentifier("transcribing-progress-view")
     }
 
@@ -283,7 +298,9 @@ public struct VoiceComposer: View {
 
     @ViewBuilder
     private var pushToTalkView: some View {
-        VStack(spacing: 24) {
+        let pttDiameter: CGFloat = isCompact ? 92 : 110
+        let ringDiameter: CGFloat = isCompact ? 116 : 140
+        VStack(spacing: isCompact ? 12 : 24) {
             // Mode selector
             Picker("Mode", selection: $selectedMode) {
                 ForEach(availableModes, id: \.self) { mode in
@@ -291,7 +308,7 @@ public struct VoiceComposer: View {
                 }
             }
             .pickerStyle(.segmented)
-            .padding(.horizontal)
+            .padding(.horizontal, isCompact ? 12 : 16)
             .disabled(container.isRecordingVoice)
             .accessibilityIdentifier("voice-mode-picker")
 
@@ -320,7 +337,7 @@ public struct VoiceComposer: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
-                        .padding(.horizontal, 32)
+                        .padding(.horizontal, isCompact ? 16 : 32)
                 }
             }
 
@@ -332,7 +349,7 @@ public struct VoiceComposer: View {
                 if container.isRecordingVoice {
                     Circle()
                         .stroke(isSlideToCancel ? Color.orange.opacity(0.4) : Color.red.opacity(0.3), lineWidth: 12)
-                        .frame(width: 140, height: 140)
+                        .frame(width: ringDiameter, height: ringDiameter)
                         .scaleEffect(isSlideToCancel ? 1.05 : 1.15)
                         .animation(
                             Animation.easeInOut(duration: 0.6).repeatForever(autoreverses: true),
@@ -343,7 +360,7 @@ public struct VoiceComposer: View {
                 // Main Circle Button
                 Circle()
                     .fill(buttonBackgroundColor)
-                    .frame(width: 110, height: 110)
+                    .frame(width: pttDiameter, height: pttDiameter)
                     .shadow(color: buttonBackgroundColor.opacity(0.4), radius: 12, x: 0, y: 4)
 
                 Image(systemName: isSlideToCancel ? "xmark" : (container.isRecordingVoice ? "waveform" : "mic.fill"))
@@ -398,10 +415,10 @@ public struct VoiceComposer: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-                .padding(.horizontal)
-                .padding(.bottom, 8)
+                .padding(.horizontal, isCompact ? 12 : 16)
+                .padding(.bottom, isCompact ? 4 : 8)
         }
-        .padding()
+        .padding(isCompact ? 10 : 16)
         .accessibilityIdentifier("push-to-talk-view")
     }
 
@@ -419,29 +436,63 @@ public struct VoiceComposer: View {
                         .foregroundStyle(.red)
                         .multilineTextAlignment(.leading)
                 }
-                .padding(.horizontal)
+                .padding(.horizontal, isCompact ? 12 : 16)
                 .accessibilityIdentifier("voice-error-banner")
 
-                HStack(spacing: 12) {
+                // Enforce 44pt height on accessibility passes too, before NavigationStack completes async text layout.
+                let enforceRecoveryMinHeight = isCompact || dynamicTypeSize.isAccessibilitySize
+                VoiceRecoveryActionsLayout(
+                    isCompact: isCompact,
+                    isAccessibilitySize: dynamicTypeSize.isAccessibilitySize,
+                    spacing: isCompact ? 8 : 12
+                ) {
                     Button {
-                        container.selectVoiceProvider(id: VoiceProviderRegistry.appleSpeechProviderID)
+                        container.selectVoiceProvider(
+                            id: VoiceProviderRegistry.appleSpeechProviderID
+                        )
                     } label: {
                         Label("Switch to Apple Speech", systemImage: "waveform.and.mic")
                             .font(.caption.weight(.medium))
+                            .appCompactHitTarget(
+                                isCompact: enforceRecoveryMinHeight,
+                                bordered: true
+                            )
                     }
                     .buttonStyle(.borderedProminent)
                     .accessibilityIdentifier("switch-to-apple-speech-error-button")
+                    .background {
+                        GeometryReader { proxy in
+                            Color.clear.preference(
+                                key: VoiceRecoveryActionFramesKey.self,
+                                value: [
+                                    "switch-to-apple-speech-error-button": proxy.frame(in: .global)
+                                ]
+                            )
+                        }
+                    }
 
                     Button {
                         showingVoiceSettings = true
                     } label: {
                         Label("Open Voice Settings", systemImage: "gearshape")
                             .font(.caption.weight(.medium))
+                            .appCompactHitTarget(
+                                isCompact: enforceRecoveryMinHeight,
+                                bordered: true
+                            )
                     }
                     .buttonStyle(.bordered)
                     .accessibilityIdentifier("open-voice-settings-button")
+                    .background {
+                        GeometryReader { proxy in
+                            Color.clear.preference(
+                                key: VoiceRecoveryActionFramesKey.self,
+                                value: ["open-voice-settings-button": proxy.frame(in: .global)]
+                            )
+                        }
+                    }
                 }
-                .padding(.horizontal)
+                .padding(.horizontal, isCompact ? 12 : 16)
             }
         }
     }
@@ -582,7 +633,7 @@ public struct VoiceComposer: View {
     @ViewBuilder
     private func editablePreviewView(preview: VoicePreviewState) -> some View {
         ScrollView {
-            VStack(spacing: 16) {
+            VStack(spacing: isCompact ? 10 : 16) {
                 // Mode Selector
                 Picker("Mode", selection: Binding(
                     get: { preview.mode },
@@ -600,7 +651,7 @@ public struct VoiceComposer: View {
                     }
                 }
                 .pickerStyle(.segmented)
-                .padding(.horizontal)
+                .padding(.horizontal, isCompact ? 12 : 16)
                 .accessibilityIdentifier("preview-mode-picker")
 
                 // Status / Decision Badge Card
@@ -632,7 +683,7 @@ public struct VoiceComposer: View {
                         }
                     ))
                     .font(preview.mode == .shellCommand ? .system(.body, design: .monospaced) : .body)
-                    .frame(minHeight: 120)
+                    .frame(minHeight: isCompact ? 96 : 120)
                     .padding(8)
                     .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
                     .overlay(
@@ -642,16 +693,16 @@ public struct VoiceComposer: View {
                     .accessibilityIdentifier("preview-transcript-editor")
                     .accessibilityLabel("Editable transcribed text")
                 }
-                .padding(.horizontal)
+                .padding(.horizontal, isCompact ? 12 : 16)
 
                 Spacer()
 
                 // Primary Action Button based on mode & routing decision
                 actionButtons(preview: preview)
-                    .padding(.horizontal)
-                    .padding(.bottom, 12)
+                    .padding(.horizontal, isCompact ? 12 : 16)
+                    .padding(.bottom, isCompact ? 8 : 12)
             }
-            .padding(.top, 8)
+            .padding(.top, isCompact ? 4 : 8)
         }
         .accessibilityIdentifier("editable-preview-view")
     }
@@ -722,10 +773,10 @@ public struct VoiceComposer: View {
                     .foregroundStyle(.secondary)
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
+        .padding(.horizontal, isCompact ? 10 : 14)
+        .padding(.vertical, isCompact ? 6 : 8)
         .background(Color(.secondarySystemBackground), in: RoundedRectangle(cornerRadius: 8))
-        .padding(.horizontal)
+        .padding(.horizontal, isCompact ? 12 : 16)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(badgeAccessibilityText(for: preview))
         .accessibilityIdentifier("routing-decision-badge")
@@ -752,7 +803,8 @@ public struct VoiceComposer: View {
 
     @ViewBuilder
     private func actionButtons(preview: VoicePreviewState) -> some View {
-        VStack(spacing: 8) {
+        let ctaFont = isCompact ? Font.subheadline.weight(.medium) : Font.body.weight(.medium)
+        VStack(spacing: isCompact ? 6 : 8) {
             switch preview.mode {
             case .shellCommand:
                 switch preview.decision {
@@ -764,8 +816,9 @@ public struct VoiceComposer: View {
                         }
                     } label: {
                         Label("Send Command", systemImage: "paperplane.fill")
-                            .font(.body.weight(.medium))
+                            .font(ctaFont)
                             .frame(maxWidth: .infinity)
+                            .appCompactHitTarget(isCompact: isCompact, bordered: true)
                     }
                     .buttonStyle(.borderedProminent)
                     .accessibilityIdentifier("send-safe-command-button")
@@ -775,8 +828,9 @@ public struct VoiceComposer: View {
                         showingApproval = true
                     } label: {
                         Label("Review & Approve", systemImage: "checkmark.shield")
-                            .font(.body.weight(.medium))
+                            .font(ctaFont)
                             .frame(maxWidth: .infinity)
+                            .appCompactHitTarget(isCompact: isCompact, bordered: true)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.orange)
@@ -785,8 +839,9 @@ public struct VoiceComposer: View {
                 case .blocked:
                     Button {} label: {
                         Label("Blocked by Safety Policy", systemImage: "slash.circle")
-                            .font(.body.weight(.medium))
+                            .font(ctaFont)
                             .frame(maxWidth: .infinity)
+                            .appCompactHitTarget(isCompact: isCompact, bordered: true)
                     }
                     .buttonStyle(.bordered)
                     .disabled(true)
@@ -811,8 +866,9 @@ public struct VoiceComposer: View {
                         container.activeHost?.isProduction == true ? "Send to Production Host" : "Send Agent Prompt",
                         systemImage: "paperplane.fill"
                     )
-                    .font(.body.weight(.medium))
+                    .font(ctaFont)
                     .frame(maxWidth: .infinity)
+                    .appCompactHitTarget(isCompact: isCompact, bordered: true)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(container.activeHost?.isProduction == true ? .orange : .blue)
@@ -826,8 +882,9 @@ public struct VoiceComposer: View {
                     }
                 } label: {
                     Label("Insert at Cursor", systemImage: "text.insert")
-                        .font(.body.weight(.medium))
+                        .font(ctaFont)
                         .frame(maxWidth: .infinity)
+                        .appCompactHitTarget(isCompact: isCompact, bordered: true)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.purple)
@@ -841,10 +898,11 @@ public struct VoiceComposer: View {
             } label: {
                 Label("Re-record", systemImage: "arrow.counterclockwise")
                     .font(.caption)
+                    .appCompactHitTarget(isCompact: isCompact)
             }
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
-            .padding(.top, 4)
+            .padding(.top, isCompact ? 2 : 4)
             .accessibilityIdentifier("rerecord-voice-button")
         }
     }
@@ -865,5 +923,28 @@ public struct VoiceComposer: View {
         stopDurationTimer()
         container.resetVoiceState()
         resetRecordingUI()
+    }
+}
+
+struct VoiceRecoveryActionFramesKey: PreferenceKey {
+    static var defaultValue: [String: CGRect] = [:]
+
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, latest in latest })
+    }
+}
+
+struct VoiceRecoveryActionsLayout<Content: View>: View {
+    let isCompact: Bool
+    let isAccessibilitySize: Bool
+    let spacing: CGFloat
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        if isCompact && isAccessibilitySize {
+            VStack(spacing: spacing) { content }
+        } else {
+            HStack(spacing: spacing) { content }
+        }
     }
 }

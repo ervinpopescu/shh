@@ -4,8 +4,11 @@ import SwiftUI
 
 /// Horizontal multi-session switcher bar presenting active sessions as tabs.
 struct SessionSwitcherBar: View {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @EnvironmentObject private var container: AppContainer
     @State private var showingHostPicker = false
+
+    private var isCompact: Bool { AppControlSizing.isCompact(horizontalSizeClass) }
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -155,9 +158,12 @@ struct SessionTabItem: View {
 
 /// Sheet presenting catalog hosts to open a new direct SSH terminal session.
 struct NewSessionHostPickerSheet: View {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @EnvironmentObject private var container: AppContainer
     @Environment(\.dismiss) private var dismiss
     @State private var availableHosts: [Host] = []
+
+    private var isCompact: Bool { AppControlSizing.isCompact(horizontalSizeClass) }
 
     var body: some View {
         NavigationStack {
@@ -173,7 +179,11 @@ struct NewSessionHostPickerSheet: View {
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(host.name)
-                                        .font(.body.weight(.medium))
+                                        .font(
+                                            isCompact
+                                                ? .subheadline.weight(.medium)
+                                                : .body.weight(.medium)
+                                        )
                                         .foregroundStyle(.primary)
                                     Text("\(host.username)@\(host.hostname):\(host.port)")
                                         .font(.caption)

@@ -67,6 +67,14 @@ final class CommandDialKeyboardUITests: XCTestCase {
 
         continueKeyboardIntroductionIfPresent(app)
         let keyboardFrame = requireNormalKeyboard(app)
+        for identifier in [
+            "terminal-accessory-escape-button",
+            "terminal-accessory-tab-button",
+        ] {
+            let button = app.buttons[identifier]
+            XCTAssertTrue(button.waitForExistence(timeout: timeout), app.debugDescription)
+            XCTAssertGreaterThanOrEqual(button.frame.width, 44, "\(identifier): \(button.frame)")
+        }
         let windowFrame = app.windows.firstMatch.frame
         XCTAssertTrue(
             windowFrame.contains(keyboardFrame),
@@ -242,15 +250,15 @@ final class CommandDialKeyboardUITests: XCTestCase {
         let collection = app.collectionViews.firstMatch
         XCTAssertTrue(collection.waitForExistence(timeout: timeout), app.debugDescription)
         let edit = app.buttons["Edit"]
-        XCTAssertTrue(edit.waitForExistence(timeout: timeout), app.debugDescription)
         for _ in 0..<8 {
-            if edit.isEnabled && edit.isHittable && !edit.frame.isEmpty
+            if edit.exists && edit.isEnabled && edit.isHittable && !edit.frame.isEmpty
                 && edit.frame.maxY <= openSession.frame.minY
             {
                 break
             }
             collection.swipeUp()
         }
+        XCTAssertTrue(edit.waitForExistence(timeout: timeout), app.debugDescription)
         XCTAssertTrue(edit.isEnabled && edit.isHittable, app.debugDescription)
         XCTAssertLessThanOrEqual(edit.frame.maxY, openSession.frame.minY + roundingTolerance)
 

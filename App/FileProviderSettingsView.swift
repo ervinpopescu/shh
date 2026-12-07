@@ -7,12 +7,15 @@ import FileProvider
 
 /// Settings view for managing File Provider domains for configured SSH hosts.
 struct FileProviderSettingsView: View {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @EnvironmentObject private var container: AppContainer
     @State private var hosts: [Host] = []
     @State private var errorMessage: String? = nil
     @State private var hostErrors: [UUID: String] = [:]
     @State private var isPerformingOperation = false
     @State private var hostPendingRemoval: Host? = nil
+
+    private var isCompact: Bool { AppControlSizing.isCompact(horizontalSizeClass) }
 
     var body: some View {
         Form {
@@ -104,7 +107,7 @@ struct FileProviderSettingsView: View {
         #endif
         let hostError = hostErrors[host.id]
 
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: isCompact ? 6 : 8) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(host.name)
@@ -131,7 +134,7 @@ struct FileProviderSettingsView: View {
                     .accessibilityIdentifier("fileprovider-error-text-\(host.id)")
             }
 
-            HStack {
+            HStack(spacing: isCompact ? 8 : nil) {
                 if isMosh {
                     Text("Mosh-only hosts do not support File Provider.")
                         .font(.caption2)
@@ -145,7 +148,8 @@ struct FileProviderSettingsView: View {
                         hostPendingRemoval = host
                     } label: {
                         Label("Remove Domain", systemImage: "trash")
-                            .font(.subheadline)
+                            .font(isCompact ? .caption : .subheadline)
+                            .appCompactHitTarget(isCompact: isCompact)
                     }
                     .disabled(isPerformingOperation)
                     .accessibilityLabel("Remove domain for \(host.name)")
@@ -159,7 +163,8 @@ struct FileProviderSettingsView: View {
                         }
                     } label: {
                         Label("Register Domain", systemImage: "folder.badge.plus")
-                            .font(.subheadline)
+                            .font(isCompact ? .caption : .subheadline)
+                            .appCompactHitTarget(isCompact: isCompact)
                     }
                     .disabled(isPerformingOperation)
                     .accessibilityLabel("Register domain for \(host.name)")
@@ -167,7 +172,7 @@ struct FileProviderSettingsView: View {
                 }
             }
         }
-        .padding(.vertical, 4)
+        .padding(.vertical, isCompact ? 2 : 4)
     }
 
     @ViewBuilder
@@ -196,8 +201,8 @@ struct FileProviderSettingsView: View {
     private func statusPill(_ title: String, color: Color, id: String) -> some View {
         Text(title)
             .font(.caption2.bold())
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
+            .padding(.horizontal, isCompact ? 6 : 8)
+            .padding(.vertical, isCompact ? 2 : 4)
             .background(color.opacity(0.15))
             .foregroundStyle(color)
             .clipShape(Capsule())
@@ -211,7 +216,8 @@ struct FileProviderSettingsView: View {
             }
         } label: {
             Label("Re-register Domain", systemImage: "arrow.clockwise")
-                .font(.subheadline)
+                .font(isCompact ? .caption : .subheadline)
+                .appCompactHitTarget(isCompact: isCompact)
         }
         .disabled(isPerformingOperation)
         .accessibilityLabel("Re-register domain for \(host.name)")

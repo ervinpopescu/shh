@@ -339,6 +339,7 @@ struct HostRow: View {
 
 struct HostDetailView: View {
     @EnvironmentObject private var container: AppContainer
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     let host: Host
     @State private var showEditor = false
     @State private var showPortForwarding = false
@@ -651,13 +652,16 @@ struct HostDetailView: View {
 }
 
 struct ConnectionFailureCard: View {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     let failure: ConnectionFailure
     let onRetry: () -> Void
     let onEdit: () -> Void
     @State private var copied = false
 
+    private var isCompact: Bool { AppControlSizing.isCompact(horizontalSizeClass) }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: isCompact ? 8 : 12) {
             HStack(spacing: 8) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .foregroundStyle(.red)
@@ -702,7 +706,7 @@ struct ConnectionFailureCard: View {
 
             Divider()
 
-            HStack(spacing: 12) {
+            HStack(spacing: isCompact ? 8 : 12) {
                 Button(action: onRetry) {
                     Label("Retry", systemImage: "arrow.clockwise")
                         .font(.caption.bold())
@@ -737,7 +741,7 @@ struct ConnectionFailureCard: View {
                 .controlSize(.small)
             }
         }
-        .padding(14)
+        .padding(isCompact ? 10 : 14)
         .background(Color(uiColor: .secondarySystemGroupedBackground))
         .clipShape(RoundedRectangle(cornerRadius: 12))
         .overlay(
@@ -769,6 +773,7 @@ struct BastionHopItem: Identifiable, Equatable {
 struct HostEditorView: View {
     @EnvironmentObject private var container: AppContainer
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     let existing: Host?
     let prefillService: DiscoveredSSHService?
     @State private var name: String
@@ -1032,8 +1037,12 @@ struct HostEditorView: View {
                         }
                         .accessibilityIdentifier("host-editor-identity-picker")
 
-                        Button("New Key", systemImage: "plus") {
+                        Button {
                             showingNewKeySheet = true
+                        } label: {
+                            Label("New Key", systemImage: "plus")
+                                .appCompactHitTarget(
+                                    isCompact: AppControlSizing.isCompact(horizontalSizeClass))
                         }
                         .buttonStyle(.borderless)
                         .accessibilityIdentifier("host-editor-new-key-button")
@@ -1711,7 +1720,7 @@ struct SessionView: View {
                     },
                     onEdit: {}
                 )
-                .padding()
+                .padding(AppControlSizing.isCompact(horizontalSizeClass) ? 10 : 16)
             }
 
             // Terminal Surface (Production SwiftTerm, or iPadOS Side-by-Side Split View)
@@ -2246,6 +2255,7 @@ struct SessionView: View {
     @ViewBuilder
     private var roamingRecoveryBanner: some View {
         if let moshState = container.moshState, moshState.isRoaming {
+            let isCompact = AppControlSizing.isCompact(horizontalSizeClass)
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 8) {
                     ProgressView()
@@ -2275,8 +2285,8 @@ struct SessionView: View {
                     }
                 }
             }
-            .padding(.horizontal)
-            .padding(.vertical, 6)
+            .padding(.horizontal, isCompact ? 12 : 16)
+            .padding(.vertical, isCompact ? 4 : 6)
             .background(Color.orange.opacity(0.15))
             .accessibilityElement(children: .combine)
             .accessibilityLabel(
@@ -2289,6 +2299,7 @@ struct SessionView: View {
 
     @ViewBuilder
     private var reconnectBanner: some View {
+        let isCompact = AppControlSizing.isCompact(horizontalSizeClass)
         if container.isForegroundRecoveryInProgress {
             HStack(spacing: 8) {
                 ProgressView()
@@ -2298,8 +2309,8 @@ struct SessionView: View {
                     .foregroundStyle(.secondary)
                 Spacer()
             }
-            .padding(.horizontal)
-            .padding(.vertical, 6)
+            .padding(.horizontal, isCompact ? 12 : 16)
+            .padding(.vertical, isCompact ? 4 : 6)
             .background(Color.yellow.opacity(0.15))
             .accessibilityElement(children: .combine)
             .accessibilityLabel("Checking connection after returning to the foreground")
@@ -2317,15 +2328,21 @@ struct SessionView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         Spacer()
-                        Button("Retry Now") {
+                        Button {
                             Task { await container.retryReconnect() }
+                        } label: {
+                            Text("Retry Now")
+                                .appCompactHitTarget(isCompact: isCompact)
                         }
                         .font(.caption.bold())
                         .accessibilityIdentifier("reconnect-retry-button")
                         .accessibilityLabel("Retry connection immediately")
 
-                        Button("Cancel") {
+                        Button {
                             Task { await container.cancelReconnect() }
+                        } label: {
+                            Text("Cancel")
+                                .appCompactHitTarget(isCompact: isCompact)
                         }
                         .font(.caption.bold())
                         .foregroundStyle(.secondary)
@@ -2343,15 +2360,21 @@ struct SessionView: View {
                             .foregroundStyle(.secondary)
                         }
                         HStack(spacing: 12) {
-                            Button("Retry Now") {
+                            Button {
                                 Task { await container.retryReconnect() }
+                            } label: {
+                                Text("Retry Now")
+                                    .appCompactHitTarget(isCompact: isCompact)
                             }
                             .font(.caption.bold())
                             .accessibilityIdentifier("reconnect-retry-button")
                             .accessibilityLabel("Retry connection immediately")
 
-                            Button("Cancel") {
+                            Button {
                                 Task { await container.cancelReconnect() }
+                            } label: {
+                                Text("Cancel")
+                                    .appCompactHitTarget(isCompact: isCompact)
                             }
                             .font(.caption.bold())
                             .foregroundStyle(.secondary)
@@ -2360,8 +2383,8 @@ struct SessionView: View {
                         }
                     }
                 }
-                .padding(.horizontal)
-                .padding(.vertical, 6)
+                .padding(.horizontal, isCompact ? 12 : 16)
+                .padding(.vertical, isCompact ? 4 : 6)
                 .background(Color.yellow.opacity(0.15))
                 Divider()
             case .connecting(let attempt):
@@ -2375,8 +2398,11 @@ struct SessionView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         Spacer()
-                        Button("Cancel") {
+                        Button {
                             Task { await container.cancelReconnect() }
+                        } label: {
+                            Text("Cancel")
+                                .appCompactHitTarget(isCompact: isCompact)
                         }
                         .font(.caption.bold())
                         .accessibilityIdentifier("reconnect-cancel-button")
@@ -2392,16 +2418,19 @@ struct SessionView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         }
-                        Button("Cancel") {
+                        Button {
                             Task { await container.cancelReconnect() }
+                        } label: {
+                            Text("Cancel")
+                                .appCompactHitTarget(isCompact: isCompact)
                         }
                         .font(.caption.bold())
                         .accessibilityIdentifier("reconnect-cancel-button")
                         .accessibilityLabel("Cancel reconnection")
                     }
                 }
-                .padding(.horizontal)
-                .padding(.vertical, 6)
+                .padding(.horizontal, isCompact ? 12 : 16)
+                .padding(.vertical, isCompact ? 4 : 6)
                 .background(Color.blue.opacity(0.15))
                 Divider()
             case .exhausted(let attempts):
@@ -2413,15 +2442,21 @@ struct SessionView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Button("Retry") {
+                        Button {
                             Task { await container.retryReconnect() }
+                        } label: {
+                            Text("Retry")
+                                .appCompactHitTarget(isCompact: isCompact)
                         }
                         .font(.caption.bold())
                         .accessibilityIdentifier("reconnect-retry-button")
                         .accessibilityLabel("Retry connection")
 
-                        Button("Cancel") {
+                        Button {
                             Task { await container.cancelReconnect() }
+                        } label: {
+                            Text("Cancel")
+                                .appCompactHitTarget(isCompact: isCompact)
                         }
                         .font(.caption.bold())
                         .foregroundStyle(.secondary)
@@ -2437,15 +2472,21 @@ struct SessionView: View {
                                 .foregroundStyle(.secondary)
                         }
                         HStack(spacing: 12) {
-                            Button("Retry") {
+                            Button {
                                 Task { await container.retryReconnect() }
+                            } label: {
+                                Text("Retry")
+                                    .appCompactHitTarget(isCompact: isCompact)
                             }
                             .font(.caption.bold())
                             .accessibilityIdentifier("reconnect-retry-button")
                             .accessibilityLabel("Retry connection")
 
-                            Button("Cancel") {
+                            Button {
                                 Task { await container.cancelReconnect() }
+                            } label: {
+                                Text("Cancel")
+                                    .appCompactHitTarget(isCompact: isCompact)
                             }
                             .font(.caption.bold())
                             .foregroundStyle(.secondary)
@@ -2454,8 +2495,8 @@ struct SessionView: View {
                         }
                     }
                 }
-                .padding(.horizontal)
-                .padding(.vertical, 6)
+                .padding(.horizontal, isCompact ? 12 : 16)
+                .padding(.vertical, isCompact ? 4 : 6)
                 .background(Color.orange.opacity(0.15))
                 Divider()
             case .failed(let reason):
@@ -2466,15 +2507,18 @@ struct SessionView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Button("Retry") {
+                    Button {
                         Task { await container.retryReconnect() }
+                    } label: {
+                        Text("Retry")
+                            .appCompactHitTarget(isCompact: isCompact)
                     }
                     .font(.caption.bold())
                     .accessibilityIdentifier("reconnect-retry-button")
                     .accessibilityLabel("Retry connection")
                 }
-                .padding(.horizontal)
-                .padding(.vertical, 6)
+                .padding(.horizontal, isCompact ? 12 : 16)
+                .padding(.vertical, isCompact ? 4 : 6)
                 .background(Color.red.opacity(0.15))
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("reconnect-failure-banner")
@@ -2486,8 +2530,11 @@ struct SessionView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Button("Retry") {
+                        Button {
                             Task { await container.retryReconnect() }
+                        } label: {
+                            Text("Retry")
+                                .appCompactHitTarget(isCompact: isCompact)
                         }
                         .font(.caption.bold())
                         .accessibilityIdentifier("reconnect-retry-button")
@@ -2497,16 +2544,19 @@ struct SessionView: View {
                         Text("Reconnection cancelled.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        Button("Retry") {
+                        Button {
                             Task { await container.retryReconnect() }
+                        } label: {
+                            Text("Retry")
+                                .appCompactHitTarget(isCompact: isCompact)
                         }
                         .font(.caption.bold())
                         .accessibilityIdentifier("reconnect-retry-button")
                         .accessibilityLabel("Retry connection")
                     }
                 }
-                .padding(.horizontal)
-                .padding(.vertical, 6)
+                .padding(.horizontal, isCompact ? 12 : 16)
+                .padding(.vertical, isCompact ? 4 : 6)
                 .background(Color.gray.opacity(0.15))
                 Divider()
             default:
@@ -2637,7 +2687,8 @@ struct SessionView: View {
     }
 
     private var commandDrawer: some View {
-        VStack(spacing: 6) {
+        let isCompact = AppControlSizing.isCompact(horizontalSizeClass)
+        return VStack(spacing: isCompact ? 4 : 6) {
             // Drawer toggle handle
             Button(action: {
                 withAnimation(.easeInOut(duration: 0.2)) {
@@ -2654,7 +2705,7 @@ struct SessionView: View {
                         .font(.caption2)
                 }
                 .foregroundStyle(.secondary)
-                .padding(.horizontal)
+                .padding(.horizontal, isCompact ? 12 : 16)
                 .padding(.vertical, 6)
                 .background(Color(.secondarySystemBackground))
             }
@@ -2664,24 +2715,30 @@ struct SessionView: View {
 
             if isCommandDrawerExpanded {
                 VStack(spacing: 8) {
-                    HStack {
+                    HStack(spacing: isCompact ? 6 : nil) {
                         TextField("Command to validate and send", text: $command, axis: .vertical)
                             .lineLimit(1...3)
                             .textFieldStyle(.roundedBorder)
                             .autocorrectionDisabled()
                             .textInputAutocapitalization(.never)
-                        Button("Send") {
+                        Button {
                             submit(command)
                             command = ""
+                        } label: {
+                            Text("Send")
+                                .appCompactHitTarget(isCompact: isCompact, bordered: true)
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(
                             command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                                 || container.activeSession?.state != .connected)
 
-                        Button("Speak", systemImage: "mic") {
+                        Button {
                             container.resetVoiceState()
                             showVoice = true
+                        } label: {
+                            Label("Speak", systemImage: "mic")
+                                .appCompactHitTarget(isCompact: isCompact)
                         }
                         .disabled(container.activeSession?.state != .connected)
                         .accessibilityLabel("Push to talk")
@@ -2694,8 +2751,8 @@ struct SessionView: View {
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(.horizontal)
-                .padding(.bottom, 8)
+                .padding(.horizontal, isCompact ? 12 : 16)
+                .padding(.bottom, isCompact ? 6 : 8)
                 .transition(.opacity.combined(with: .move(edge: .bottom)))
             }
         }
@@ -2906,14 +2963,17 @@ struct TerminalZoomControls: View {
 }
 
 struct TerminalSearchBar: View {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @ObservedObject var controller: ShhTerminalController
     @Binding var query: String
     let onClose: () -> Void
 
     @State private var matchText = ""
 
+    private var isCompact: Bool { AppControlSizing.isCompact(horizontalSizeClass) }
+
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: isCompact ? 6 : 8) {
             Image(systemName: "magnifyingglass")
                 .foregroundStyle(.secondary)
             TextField("Search terminal", text: $query)
@@ -2932,23 +2992,45 @@ struct TerminalSearchBar: View {
                     .foregroundStyle(.secondary)
             }
             Button(action: previous) {
-                Image(systemName: "chevron.up")
-                    .padding(4)
+                if isCompact {
+                    Image(systemName: "chevron.up")
+                        .padding(3)
+                        .frame(minWidth: 36, minHeight: 36)
+                        .contentShape(Rectangle())
+                } else {
+                    Image(systemName: "chevron.up")
+                        .padding(4)
+                }
             }
             .disabled(query.isEmpty)
             Button(action: next) {
-                Image(systemName: "chevron.down")
-                    .padding(4)
+                if isCompact {
+                    Image(systemName: "chevron.down")
+                        .padding(3)
+                        .frame(minWidth: 36, minHeight: 36)
+                        .contentShape(Rectangle())
+                } else {
+                    Image(systemName: "chevron.down")
+                        .padding(4)
+                }
             }
             .disabled(query.isEmpty)
             Button(action: onClose) {
-                Image(systemName: "xmark.circle.fill")
-                    .foregroundStyle(.secondary)
-                    .padding(4)
+                if isCompact {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                        .padding(3)
+                        .frame(minWidth: 36, minHeight: 36)
+                        .contentShape(Rectangle())
+                } else {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundStyle(.secondary)
+                        .padding(4)
+                }
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
+        .padding(.horizontal, isCompact ? 8 : 10)
+        .padding(.vertical, isCompact ? 4 : 6)
         .background(Color(.secondarySystemBackground))
     }
 
@@ -2982,6 +3064,7 @@ struct TerminalSearchBar: View {
 /// `TerminalInputCoordinator` so that soft/hardware keyboard input and accessory buttons
 /// share active modifier state.
 struct TerminalAccessoryBar: View {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @ObservedObject var controller: ShhTerminalController
     @ObservedObject private var inputCoordinator: TerminalInputCoordinator
 
@@ -2994,18 +3077,27 @@ struct TerminalAccessoryBar: View {
         inputCoordinator.activeModifiers
     }
 
+    private var isCompact: Bool { AppControlSizing.isCompact(horizontalSizeClass) }
+
     var body: some View {
+        let keyMinHeight = AppControlSizing.accessoryKeyMinHeight(for: horizontalSizeClass)
+        let keyHorizontalPadding = AppControlSizing.accessoryKeyHorizontalPadding(
+            for: horizontalSizeClass)
+        let keyTextStyle: Font.TextStyle = isCompact ? .footnote : .subheadline
+
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
+            HStack(spacing: isCompact ? 4 : 6) {
                 // Esc
                 AccessoryKeyButton(title: "Esc") {
                     sendKey(.escape)
                 }
+                .accessibilityIdentifier("terminal-accessory-escape-button")
 
                 // Tab
                 AccessoryKeyButton(title: inputCoordinator.isShiftActive ? "⇧Tab" : "Tab") {
                     sendKey(.tab(shift: inputCoordinator.isShiftActive))
                 }
+                .accessibilityIdentifier("terminal-accessory-tab-button")
 
                 // Sticky Ctrl Toggle
                 AccessoryToggleKeyButton(title: "Ctrl", isActive: inputCoordinator.isControlActive)
@@ -3059,7 +3151,7 @@ struct TerminalAccessoryBar: View {
                 .accessibilityIdentifier("terminal-accessory-minus-button")
 
                 // Arrow keys
-                HStack(spacing: 3) {
+                HStack(spacing: isCompact ? 4 : 3) {
                     AccessoryIconButton(systemImage: "arrow.left") {
                         sendKey(.arrow(.left, modifiers: activeModifiers))
                     }
@@ -3083,12 +3175,15 @@ struct TerminalAccessoryBar: View {
                     }
                 } label: {
                     Text("Fn")
-                        .font(.system(.subheadline, design: .monospaced).bold())
-                        .padding(.horizontal, 10)
-                        .frame(minHeight: 36)
-                        .background(
-                            Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: 6)
-                        )
+                        .font(.system(keyTextStyle, design: .monospaced).bold())
+                        .padding(.horizontal, keyHorizontalPadding)
+                        .padding(.vertical, isCompact ? 4 : 0)
+                        .frame(minWidth: isCompact ? 36 : nil, minHeight: keyMinHeight)
+                        .background {
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(Color(.secondarySystemFill))
+                                .padding(.vertical, isCompact ? 3 : 0)
+                        }
                         .contentShape(Rectangle())
                 }
 
@@ -3105,12 +3200,15 @@ struct TerminalAccessoryBar: View {
                     Button("Ctrl-\\ (Quit)") { sendControl("\\") }
                 } label: {
                     Text("Ctrl+")
-                        .font(.system(.subheadline, design: .monospaced))
-                        .padding(.horizontal, 8)
-                        .frame(minHeight: 36)
-                        .background(
-                            Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: 6)
-                        )
+                        .font(.system(keyTextStyle, design: .monospaced))
+                        .padding(.horizontal, isCompact ? 6 : 8)
+                        .padding(.vertical, isCompact ? 4 : 0)
+                        .frame(minHeight: keyMinHeight)
+                        .background {
+                            RoundedRectangle(cornerRadius: 6)
+                                .fill(Color(.secondarySystemFill))
+                                .padding(.vertical, isCompact ? 3 : 0)
+                        }
                         .contentShape(Rectangle())
                 }
 
@@ -3121,8 +3219,8 @@ struct TerminalAccessoryBar: View {
                 .accessibilityLabel("Dismiss keyboard")
                 .accessibilityIdentifier("terminal-accessory-dismiss-keyboard-button")
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
+            .padding(.horizontal, isCompact ? 6 : 8)
+            .padding(.vertical, isCompact ? 3 : 4)
         }
         .background(Color(.systemGray6))
     }
@@ -3141,20 +3239,38 @@ struct TerminalAccessoryBar: View {
 }
 
 struct AccessoryKeyButton: View {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     let title: String
     var role: ButtonRole? = nil
     let action: () -> Void
 
     var body: some View {
+        let isCompact = AppControlSizing.isCompact(horizontalSizeClass)
         Button(role: role, action: action) {
             Text(title)
-                .font(.system(.subheadline, design: .monospaced).weight(.medium))
-                .padding(.horizontal, 10)
-                .frame(minHeight: 36)
-                .background(
-                    role == .destructive ? Color.red.opacity(0.15) : Color(.secondarySystemFill),
-                    in: RoundedRectangle(cornerRadius: 6)
+                .font(
+                    .system(isCompact ? .footnote : .subheadline, design: .monospaced)
+                        .weight(.medium)
                 )
+                .padding(
+                    .horizontal,
+                    AppControlSizing.accessoryKeyHorizontalPadding(for: horizontalSizeClass)
+                )
+                .padding(.vertical, isCompact ? 4 : 0)
+                .frame(
+                    minWidth: isCompact
+                        ? (title == "Esc" || title == "Tab" || title == "⇧Tab" ? 44 : 36)
+                        : nil,
+                    minHeight: AppControlSizing.accessoryKeyMinHeight(for: horizontalSizeClass)
+                )
+                .background {
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(
+                            role == .destructive
+                                ? Color.red.opacity(0.15) : Color(.secondarySystemFill)
+                        )
+                        .padding(.vertical, isCompact ? 3 : 0)
+                }
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -3162,21 +3278,34 @@ struct AccessoryKeyButton: View {
 }
 
 struct AccessoryToggleKeyButton: View {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     let title: String
     let isActive: Bool
     let action: () -> Void
 
     var body: some View {
+        let isCompact = AppControlSizing.isCompact(horizontalSizeClass)
         Button(action: action) {
             Text(title)
-                .font(.system(.subheadline, design: .monospaced).weight(.bold))
-                .padding(.horizontal, 10)
-                .frame(minHeight: 36)
-                .foregroundStyle(isActive ? Color.white : Color.primary)
-                .background(
-                    isActive ? Color.accentColor : Color(.secondarySystemFill),
-                    in: RoundedRectangle(cornerRadius: 6)
+                .font(
+                    .system(isCompact ? .footnote : .subheadline, design: .monospaced)
+                        .weight(.bold)
                 )
+                .padding(
+                    .horizontal,
+                    AppControlSizing.accessoryKeyHorizontalPadding(for: horizontalSizeClass)
+                )
+                .padding(.vertical, isCompact ? 4 : 0)
+                .frame(
+                    minWidth: isCompact ? 36 : nil,
+                    minHeight: AppControlSizing.accessoryKeyMinHeight(for: horizontalSizeClass)
+                )
+                .foregroundStyle(isActive ? Color.white : Color.primary)
+                .background {
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(isActive ? Color.accentColor : Color(.secondarySystemFill))
+                        .padding(.vertical, isCompact ? 3 : 0)
+                }
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -3184,15 +3313,23 @@ struct AccessoryToggleKeyButton: View {
 }
 
 struct AccessoryIconButton: View {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     let systemImage: String
     let action: () -> Void
 
     var body: some View {
+        let isCompact = AppControlSizing.isCompact(horizontalSizeClass)
+        let side = AppControlSizing.accessoryKeyMinHeight(for: horizontalSizeClass)
         Button(action: action) {
             Image(systemName: systemImage)
-                .font(.subheadline)
-                .frame(minWidth: 36, minHeight: 36)
-                .background(Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: 6))
+                .font(isCompact ? .footnote : .subheadline)
+                .padding(.vertical, isCompact ? 4 : 0)
+                .frame(minWidth: side, minHeight: side)
+                .background {
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(Color(.secondarySystemFill))
+                        .padding(.vertical, isCompact ? 3 : 0)
+                }
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -3244,6 +3381,7 @@ struct ApprovalSheet: View {
 struct MultiplexerPicker: View {
     @EnvironmentObject private var container: AppContainer
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var selected = RemoteMultiplexer.tmux
     @State private var newSessionName = ""
     @State private var autoAttach = false
@@ -3375,6 +3513,7 @@ struct MultiplexerPicker: View {
                         Task { await container.cancelReconnect() }
                     }
                     .font(.caption.bold())
+                    .appCompactControlSize()
                 }
             }
         }
@@ -3497,12 +3636,19 @@ struct MultiplexerPicker: View {
                                     .accessibilityLabel(
                                         "Session \(session.name) is currently attached")
                             } else {
-                                Button(session.isAttached ? "Takeover" : "Attach") {
+                                Button {
                                     Task {
                                         let success = await container.attachTmuxSession(
                                             id: session.sessionID)
                                         if success { dismiss() }
                                     }
+                                } label: {
+                                    Text(session.isAttached ? "Takeover" : "Attach")
+                                        .appCompactHitTarget(
+                                            isCompact: AppControlSizing.isCompact(
+                                                horizontalSizeClass),
+                                            bordered: true
+                                        )
                                 }
                                 .buttonStyle(.bordered)
                                 .accessibilityLabel(
@@ -3708,6 +3854,7 @@ struct HerdrAgentStateBadge: View {
 }
 
 struct HerdrAgentCardView: View {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     let pane: HerdrPane
     var isSplitting: Bool = false
     let onReadOutput: () -> Void
@@ -3715,8 +3862,10 @@ struct HerdrAgentCardView: View {
     let onSplitPane: () -> Void
     var isFocused: Bool = false
 
+    private var isCompact: Bool { AppControlSizing.isCompact(horizontalSizeClass) }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: isCompact ? 8 : 10) {
             VStack(alignment: .leading, spacing: 10) {
                 // Header: Pane Title + ID and State Badge
                 ViewThatFits(in: .horizontal) {
@@ -3811,15 +3960,15 @@ struct HerdrAgentCardView: View {
 
             // Card Actions: Read Output, Send Command, Split Pane
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
+                HStack(spacing: isCompact ? 6 : 8) {
                     actionButtons
                 }
-                VStack(spacing: 6) {
+                VStack(spacing: isCompact ? 5 : 6) {
                     actionButtons
                 }
             }
         }
-        .padding(12)
+        .padding(isCompact ? 10 : 12)
         .background(Color(uiColor: .secondarySystemGroupedBackground))
         .cornerRadius(12)
         .overlay(
@@ -3851,9 +4000,10 @@ struct HerdrAgentCardView: View {
 
     @ViewBuilder
     private var actionButtons: some View {
+        let labelFont = (isCompact ? Font.caption2 : Font.caption).weight(.medium)
         Button(action: onReadOutput) {
             Label("Output", systemImage: "text.alignleft")
-                .font(.caption.weight(.medium))
+                .font(labelFont)
                 .lineLimit(1)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
@@ -3873,7 +4023,7 @@ struct HerdrAgentCardView: View {
 
         Button(action: onSendCommand) {
             Label("Command", systemImage: "terminal")
-                .font(.caption.weight(.medium))
+                .font(labelFont)
                 .lineLimit(1)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 7)
@@ -3899,7 +4049,7 @@ struct HerdrAgentCardView: View {
                 }
                 Text(isSplitting ? "Splitting" : "Split")
             }
-            .font(.caption.weight(.medium))
+            .font(labelFont)
             .lineLimit(1)
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
@@ -3927,6 +4077,7 @@ struct HerdrAgentCardView: View {
 struct HerdrOutputSheet: View {
     @EnvironmentObject private var container: AppContainer
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     let pane: HerdrPane
     let context: HerdrOperationContext?
     init(pane: HerdrPane) {
@@ -3966,8 +4117,14 @@ struct HerdrOutputSheet: View {
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                             .padding(.horizontal)
-                        Button("Retry") {
+                        Button {
                             Task { await loadOutput() }
+                        } label: {
+                            Text("Retry")
+                                .appCompactHitTarget(
+                                    isCompact: AppControlSizing.isCompact(horizontalSizeClass),
+                                    bordered: true
+                                )
                         }
                         .buttonStyle(.bordered)
                     }
@@ -4447,6 +4604,7 @@ struct HerdrAgentCardsView: View {
                     }
                     .font(.caption.bold())
                     .buttonStyle(.borderless)
+                    .appCompactControlSize()
                 }
             }
         }
@@ -4592,7 +4750,9 @@ struct HerdrAgentCardsView: View {
                                 Color(uiColor: .tertiarySystemFill),
                                 in: RoundedRectangle(cornerRadius: 8)
                             )
-                            .contentShape(Rectangle())
+                            .appCompactHitTarget(
+                                isCompact: AppControlSizing.isCompact(horizontalSizeClass)
+                            )
                     }
                     .buttonStyle(.borderless)
                     .accessibilityLabel("Create new workspace")
@@ -4616,18 +4776,23 @@ struct HerdrAgentCardsView: View {
                                 .padding(.vertical, 8)
                                 .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 8))
                                 .foregroundStyle(.white)
-                                .contentShape(Rectangle())
+                                .appCompactHitTarget(
+                                    isCompact: AppControlSizing.isCompact(horizontalSizeClass)
+                                )
                         }
                         .buttonStyle(.borderless)
                     }
                     .frame(maxWidth: .infinity)
-                    .padding(.vertical, 12)
+                    .padding(.vertical, AppControlSizing.isCompact(horizontalSizeClass) ? 8 : 12)
                     .accessibilityIdentifier("herdr-empty-workspaces-label")
                 }
             } else {
                 ForEach(container.herdrWorkspaces) { workspace in
                     Section {
-                        VStack(alignment: .leading, spacing: 12) {
+                        VStack(
+                            alignment: .leading,
+                            spacing: AppControlSizing.isCompact(horizontalSizeClass) ? 8 : 12
+                        ) {
                             // Workspace Header
                             let isWorkspaceSelected = container.activeHerdrWorkspaceID == workspace.id
                             HStack {
@@ -4650,29 +4815,32 @@ struct HerdrAgentCardsView: View {
                                         _ = await container.selectHerdrWorkspace(id: workspace.id)
                                     }
                                 } label: {
-                                    if isWorkspaceSelected {
-                                        Label("Selected", systemImage: "checkmark.circle.fill")
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(.green)
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 6)
-                                            .background(
-                                                Color.green.opacity(0.12),
-                                                in: RoundedRectangle(cornerRadius: 8)
-                                            )
-                                            .contentShape(Rectangle())
-                                    } else {
-                                        Text("Select")
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(Color.accentColor)
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 6)
-                                            .background(
-                                                Color.accentColor.opacity(0.12),
-                                                in: RoundedRectangle(cornerRadius: 8)
-                                            )
-                                            .contentShape(Rectangle())
+                                    Group {
+                                        if isWorkspaceSelected {
+                                            Label("Selected", systemImage: "checkmark.circle.fill")
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(.green)
+                                                .padding(.horizontal, 10)
+                                                .padding(.vertical, 6)
+                                                .background(
+                                                    Color.green.opacity(0.12),
+                                                    in: RoundedRectangle(cornerRadius: 8)
+                                                )
+                                        } else {
+                                            Text("Select")
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(Color.accentColor)
+                                                .padding(.horizontal, 10)
+                                                .padding(.vertical, 6)
+                                                .background(
+                                                    Color.accentColor.opacity(0.12),
+                                                    in: RoundedRectangle(cornerRadius: 8)
+                                                )
+                                        }
                                     }
+                                    .appCompactHitTarget(
+                                        isCompact: AppControlSizing.isCompact(horizontalSizeClass)
+                                    )
                                 }
                                 .buttonStyle(.borderless)
                                 .disabled(isWorkspaceSelected)
@@ -4709,7 +4877,9 @@ struct HerdrAgentCardsView: View {
                                     ForEach(workspace.panes) { pane in paneCard(pane, in: workspace) }
                                 }
                             } else {
-                                VStack(spacing: 12) {
+                                VStack(
+                                    spacing: AppControlSizing.isCompact(horizontalSizeClass) ? 8 : 12
+                                ) {
                                     ForEach(workspace.panes) { pane in paneCard(pane, in: workspace) }
                                 }
                             }
@@ -4929,6 +5099,7 @@ struct TerminalThemePreview: View {
 
 struct SettingsView: View {
     @EnvironmentObject private var container: AppContainer
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var newDialLiteral = ""
 
     private func categoryBinding(_ category: DialCategory) -> Binding<Bool> {
@@ -5019,9 +5190,13 @@ struct SettingsView: View {
                     TextField("Pinned literal", text: $newDialLiteral)
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)
-                    Button("Add", action: addDialLiteral)
-                        .disabled(
-                            newDialLiteral.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    Button(action: addDialLiteral) {
+                        Text("Add")
+                            .appCompactHitTarget(
+                                isCompact: AppControlSizing.isCompact(horizontalSizeClass))
+                    }
+                    .disabled(
+                        newDialLiteral.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
                 if !container.commandDialPreferences.pinnedLiterals.isEmpty {
                     ForEach(container.commandDialPreferences.pinnedLiterals, id: \.self) {
@@ -5035,6 +5210,7 @@ struct SettingsView: View {
                                 container.setCommandDialPreferences(preferences)
                             }
                             .font(.caption)
+                            .appCompactControlSize()
                         }
                     }
                 }
@@ -5182,8 +5358,11 @@ struct SettingsView: View {
 // MARK: - Server Telemetry UI
 
 struct ServerTelemetryCard: View {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     let telemetry: ServerTelemetry
     var onRefresh: (() -> Void)? = nil
+
+    private var isCompact: Bool { AppControlSizing.isCompact(horizontalSizeClass) }
 
     private var cpuPercentage: Double {
         telemetry.cpuUsagePercentage ?? 0.0
@@ -5210,7 +5389,7 @@ struct ServerTelemetryCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: isCompact ? 8 : 10) {
             HStack {
                 Label("Server Resources", systemImage: "gauge.with.dots.needle.bottom.50percent")
                     .font(.caption.weight(.semibold))
@@ -5298,7 +5477,7 @@ struct ServerTelemetryCard: View {
                 .frame(height: 6)
             }
         }
-        .padding(12)
+        .padding(isCompact ? 10 : 12)
         .background(
             RoundedRectangle(cornerRadius: 12)
                 .fill(Color(uiColor: .secondarySystemBackground))
@@ -5317,11 +5496,14 @@ struct ServerTelemetryCard: View {
 
 struct ServerTelemetrySheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @EnvironmentObject private var container: AppContainer
+
+    private var isCompact: Bool { AppControlSizing.isCompact(horizontalSizeClass) }
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 16) {
+            VStack(spacing: isCompact ? 12 : 16) {
                 if let host = container.activeHost {
                     let telemetry = container.telemetry(for: host)
                     if let telemetry {
@@ -5345,7 +5527,7 @@ struct ServerTelemetrySheet: View {
                     Spacer()
                 }
             }
-            .padding()
+            .padding(isCompact ? 12 : 16)
             .navigationTitle("Server Telemetry")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

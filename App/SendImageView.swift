@@ -99,6 +99,7 @@ struct SendImageView: View {
                 }
                 .accessibilityIdentifier("send-image-preparing")
                 Button("Cancel", role: .cancel) { container.cancelSendImage() }
+                    .appCompactControlSize()
             }
         case .transferring(let progress):
             Section("Transfer") {
@@ -108,6 +109,7 @@ struct SendImageView: View {
                     Text("\(Int(progress.fractionCompleted * 100))%")
                 }
                 Button("Cancel", role: .cancel) { container.cancelSendImage() }
+                    .appCompactControlSize()
                     .accessibilityIdentifier("send-image-cancel-button")
             }
         case .completed:
@@ -135,6 +137,7 @@ struct SendImageView: View {
                     container.sendImageState = .idle
                     container.sendImageErrorMessage = nil
                 }
+                .appCompactControlSize()
             }
         }
     }

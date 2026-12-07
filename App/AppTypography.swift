@@ -49,6 +49,36 @@ enum AppTypography {
     }
 }
 
+/// Adaptive control sizing and spacing helpers so `.compact` screens (iPhone)
+/// fit more content comfortably while `.regular` (iPad) and unspecified size
+/// classes keep their existing dimensions unchanged.
+enum AppControlSizing {
+    static func isCompact(_ horizontalSizeClass: UserInterfaceSizeClass?) -> Bool {
+        horizontalSizeClass == .compact
+    }
+
+    static func accessoryKeyMinHeight(
+        for horizontalSizeClass: UserInterfaceSizeClass?
+    ) -> CGFloat {
+        36
+    }
+
+    static func accessoryKeyHorizontalPadding(
+        for horizontalSizeClass: UserInterfaceSizeClass?
+    ) -> CGFloat {
+        isCompact(horizontalSizeClass) ? 7 : 10
+    }
+}
+
+private struct AdaptiveControlSizeModifier: ViewModifier {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @Environment(\.controlSize) private var controlSize
+
+    func body(content: Content) -> some View {
+        content.controlSize(AppControlSizing.isCompact(horizontalSizeClass) ? .small : controlSize)
+    }
+}
+
 private struct AppTypographyModifier: ViewModifier {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     let style: AppTypography.Style
@@ -88,5 +118,30 @@ extension View {
     func appSectionHeader() -> some View {
         modifier(AppTypographyModifier(style: .sectionHeader))
             .textCase(nil)
+    }
+
+    func appCompactControlSize() -> some View {
+        modifier(AdaptiveControlSizeModifier())
+    }
+
+    @ViewBuilder
+    func appCompactHitTarget(
+        isCompact: Bool,
+        minWidth: CGFloat? = nil,
+        minHeight: CGFloat = 44,
+        bordered: Bool = false
+    ) -> some View {
+        if isCompact {
+            // shortcut: 13pt inset assumes .controlSize(.regular) bordered chrome (14pt vertical / ~24pt horizontal, 1pt buffer); testCompactHitTargetHeightsStayCompactWithoutBorderedBloat flags SDK drift.
+            let chromeInset: CGFloat = bordered ? 13 : 0
+            self
+                .frame(
+                    minWidth: minWidth.map { max(0, $0 - chromeInset) },
+                    minHeight: max(0, minHeight - chromeInset)
+                )
+                .contentShape(Rectangle())
+        } else {
+            self
+        }
     }
 }

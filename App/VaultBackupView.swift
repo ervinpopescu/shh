@@ -4,7 +4,10 @@ import UniformTypeIdentifiers
 
 /// Settings view providing zero-knowledge encrypted vault backup export, import, preview, and restore.
 struct VaultBackupView: View {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @EnvironmentObject private var container: AppContainer
+
+    private var isCompact: Bool { AppControlSizing.isCompact(horizontalSizeClass) }
 
     private enum ImportStep {
         case passphrase
@@ -35,9 +38,9 @@ struct VaultBackupView: View {
         Form {
             // Security notice
             Section {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: isCompact ? 4 : 6) {
                     Label("Zero-Knowledge Vault Backup", systemImage: "lock.shield.fill")
-                        .font(.headline)
+                        .font(isCompact ? .subheadline.weight(.semibold) : .headline)
                         .foregroundStyle(.tint)
                     Text(
                         "Backups are encrypted using AES-256-GCM and PBKDF2-HMAC-SHA256 (600,000 iterations). Private keys, passwords, and Keychain credential secrets are never included in backups. Only you hold the decryption key."
@@ -85,12 +88,14 @@ struct VaultBackupView: View {
                 } label: {
                     HStack {
                         Label("Export Encrypted Backup", systemImage: "square.and.arrow.up")
+                            .font(isCompact ? .subheadline : .body)
                         if isExporting {
                             Spacer()
                             ProgressView()
                         }
                     }
                 }
+                .appCompactControlSize()
                 .disabled(
                     exportPassphrase.isEmpty || exportConfirmPassphrase.isEmpty || isExporting
                 )
@@ -99,7 +104,9 @@ struct VaultBackupView: View {
                 if let exportedFileURL {
                     ShareLink(item: exportedFileURL) {
                         Label("Share Exported .shhbackup", systemImage: "square.and.arrow.up.fill")
+                            .font(isCompact ? .subheadline : .body)
                     }
+                    .appCompactControlSize()
                     .accessibilityIdentifier("vault-export-share-link")
                 }
             } header: {
@@ -114,7 +121,9 @@ struct VaultBackupView: View {
                     showFileImporter = true
                 } label: {
                     Label("Choose .shhbackup File...", systemImage: "folder")
+                        .font(isCompact ? .subheadline : .body)
                 }
+                .appCompactControlSize()
                 .accessibilityIdentifier("vault-import-choose-file-button")
             } header: {
                 Text("Restore Backup")
@@ -371,12 +380,14 @@ struct VaultBackupView: View {
                 } label: {
                     HStack {
                         Text("Decrypt & Preview")
+                            .font(isCompact ? .subheadline : .body)
                         if isDecrypting {
                             Spacer()
                             ProgressView()
                         }
                     }
                 }
+                .appCompactControlSize()
                 .disabled(importPassphrase.isEmpty || isDecrypting)
                 .accessibilityIdentifier("vault-import-decrypt-button")
             }
@@ -413,7 +424,9 @@ struct VaultBackupView: View {
                     performRestore(payload: payload, mode: .merge)
                 } label: {
                     Label("Merge into Existing Catalog", systemImage: "arrow.triangle.merge")
+                        .font(isCompact ? .subheadline : .body)
                 }
+                .appCompactControlSize()
                 .accessibilityIdentifier("vault-restore-merge-button")
 
                 Button(role: .destructive) {
@@ -421,8 +434,11 @@ struct VaultBackupView: View {
                 } label: {
                     Label(
                         "Replace Entire Catalog",
-                        systemImage: "exclamationmark.arrow.triangle.2.circlepath")
+                        systemImage: "exclamationmark.arrow.triangle.2.circlepath"
+                    )
+                    .font(isCompact ? .subheadline : .body)
                 }
+                .appCompactControlSize()
                 .accessibilityIdentifier("vault-restore-replace-button")
             } header: {
                 Text("Restore Options")
