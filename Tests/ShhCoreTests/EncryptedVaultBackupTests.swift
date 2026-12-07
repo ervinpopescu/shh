@@ -97,6 +97,8 @@ final class EncryptedVaultBackupTests: XCTestCase {
         XCTAssertEqual(restored.catalog.groups.count, snapshot.groups.count)
         XCTAssertEqual(restored.catalog.identities.count, snapshot.identities.count)
         XCTAssertEqual(restored.catalog.snippets.count, snapshot.snippets.count)
+        XCTAssertTrue(preferences.voiceAutoPunctuation)
+        XCTAssertEqual(restored.preferences.voiceAutoPunctuation, true)
         XCTAssertEqual(restored.preferences.defaultTerminalFont, "Menlo-Regular")
         XCTAssertEqual(restored.preferences.defaultTerminalFontSize, 14.0)
         XCTAssertEqual(restored.preferences.customSettings["theme"], "dark")
@@ -305,6 +307,17 @@ final class EncryptedVaultBackupTests: XCTestCase {
     }
 
     func testVaultMaximumDataSizeBound() async throws {
+        // Exact boundary (50 MB) passes the size check and proceeds to JSON decoding
+        let exactLimitData = Data(repeating: 0x20, count: EncryptedVaultService.maximumBackupSizeBytes)
+        XCTAssertThrowsError(
+            try service.restoreBackup(data: exactLimitData, passphrase: fixturePassphrase())
+        ) { error in
+            XCTAssertEqual(
+                error as? VaultBackupError,
+                .corruptedPayload("Failed to parse backup envelope JSON.")
+            )
+        }
+
         // Construct simulated oversized payload exceeding 50 MB
         let oversizedData = Data(count: 51 * 1024 * 1024)
         XCTAssertThrowsError(
@@ -430,5 +443,52 @@ final class EncryptedVaultBackupTests: XCTestCase {
         // Zero out passphrase bytes
         passphraseBytes.resetBytes(in: 0..<passphraseBytes.count)
         XCTAssertEqual(passphraseBytes, Data(repeating: 0, count: passphraseBytes.count))
+    }
+
+    func testVaultPreferencesLegacyDecodeDefaultsVoiceAutoPunctuation() throws {
+        let decoded = try JSONDecoder().decode(VaultPreferences.self, from: Data("{}".utf8))
+        XCTAssertTrue(decoded.voiceAutoPunctuation)
+    }
+
+    func testSyncRecordDefaultsIsDeletedToFalse() {
+        let record = SyncRecord(type: .host, encryptedData: Data([0x01, 0x02]))
+        XCTAssertFalse(record.isDeleted)
+    }
+
+    func testVaultBoundarySaltLengthAndMaximumIterations() async throws {
+        let clampedOptions = VaultExportOptions(
+            iterations: VaultExportOptions.maximumIterations + 1,
+            saltLength: 16
+        )
+        XCTAssertEqual(clampedOptions.iterations, VaultExportOptions.maximumIterations)
+        XCTAssertEqual(clampedOptions.saltLength, 16)
+
+        let snapshot = await InMemoryCatalog(seedDemoData: true).snapshot()
+        let passphrase = fixturePassphrase()
+
+        let minSaltOptions = VaultExportOptions(
+            iterations: testOptions.iterations,
+            saltLength: 16
+        )
+        let minSaltBackup = try service.exportBackup(
+            catalog: snapshot,
+            passphrase: passphrase,
+            options: minSaltOptions
+        )
+        XCTAssertEqual(minSaltBackup.kdf.salt.count, 16)
+        let minSaltRestored = try service.restoreBackup(
+            backup: minSaltBackup,
+            passphrase: passphrase
+        )
+        XCTAssertEqual(minSaltRestored.catalog.hosts.count, snapshot.hosts.count)
+
+        var maxIterationsProbe = minSaltBackup
+        maxIterationsProbe.kdf.iterations = VaultExportOptions.maximumIterations
+        maxIterationsProbe.checksum = "invalid-checksum"
+        assertRestoreFails(
+            backup: maxIterationsProbe,
+            passphrase: passphrase,
+            expectedError: .authenticationFailed
+        )
     }
 }
