@@ -2248,7 +2248,15 @@ final class AppContainer: ObservableObject {
                     _ = synchronizeSelectedSessionProjection(for: runtime)
                 }
             }
-            if runtime.herdr.sessionName != nil {
+            let hasRememberedHerdrWorkspace: Bool
+            if let metadata = preloadedMetadata, metadata.hostID == host.id,
+                case .herdr = lastUsedTarget(from: metadata)
+            {
+                hasRememberedHerdrWorkspace = true
+            } else {
+                hasRememberedHerdrWorkspace = false
+            }
+            if runtime.herdr.sessionName != nil || hasRememberedHerdrWorkspace {
                 await refreshHerdrState(for: runtime)
                 let metadata: SessionRestorationMetadata?
                 if hasLoadedMetadata {

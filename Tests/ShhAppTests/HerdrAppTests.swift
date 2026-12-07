@@ -111,6 +111,39 @@ final class HerdrAppTests: XCTestCase {
         XCTAssertEqual(container.herdrAvailability, .available(version: "herdr 0.1.0"))
     }
 
+    func testConnectRestoresRememberedHerdrWorkspaceInDefaultSession() async throws {
+        let host = try Host(name: "Herdr Host", hostname: "herdr.test", username: "user")
+        let store = InMemorySessionRestorationStore(
+            initial: SessionRestorationMetadata(
+                hostID: host.id, lastUsedMultiplexerTarget: .herdr(workspaceID: "remembered")))
+        let mock = MockSSHConnection()
+        let transport = ControllableTransport()
+        transport.onConnect = { _ in mock }
+        mock.onExecuteCommand = { command in
+            switch command {
+            case "herdr --version":
+                return SSHCommandResult(exitCode: 0, stdout: "herdr 0.9.5\n")
+            case "herdr workspace list":
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout:
+                        #"{"workspaces":[{"workspace_id":"first","label":"First"},{"workspace_id":"remembered","label":"Remembered"}]}"#
+                )
+            case "herdr pane list":
+                return SSHCommandResult(exitCode: 0, stdout: #"{"panes":[]}"#)
+            default:
+                return SSHCommandResult(exitCode: 1, stdout: "")
+            }
+        }
+        let container = AppContainer(transport: transport, restorationStore: store)
+
+        await container.connect(to: host)
+
+        XCTAssertEqual(container.activeSession?.state, .connected)
+        XCTAssertNil(container.activeHerdrSessionName)
+        XCTAssertEqual(container.activeHerdrWorkspaceID, "remembered")
+    }
+
     func testNamedHerdrSessionSelectionRoutesRootSelector() async throws {
         let mock = MockSSHConnection()
         let transport = ControllableTransport()
