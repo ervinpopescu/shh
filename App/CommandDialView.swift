@@ -141,11 +141,15 @@ struct SystemDialHaptics: DialHaptics {
 struct DialPointerEvent: Equatable {
     let id: UUID
     let location: CGPoint
+    let startLocation: CGPoint?
     let ended: Bool
 
-    init(id: UUID = UUID(), location: CGPoint, ended: Bool) {
+    init(
+        id: UUID = UUID(), location: CGPoint, startLocation: CGPoint? = nil, ended: Bool
+    ) {
         self.id = id
         self.location = location
+        self.startLocation = startLocation
         self.ended = ended
     }
 }
@@ -224,10 +228,16 @@ struct CommandDialTrigger: View {
                         isOpen = true
                         onOpen()
                     }
-                    onDrag(DialPointerEvent(location: value.location, ended: false))
+                    onDrag(
+                        DialPointerEvent(
+                            location: value.location, startLocation: value.startLocation,
+                            ended: false))
                 }
                 .onEnded { value in
-                    onDrag(DialPointerEvent(location: value.location, ended: true))
+                    onDrag(
+                        DialPointerEvent(
+                            location: value.location, startLocation: value.startLocation,
+                            ended: true))
                     scheduleTriggerGateClear()
                 }
         )
@@ -387,18 +397,24 @@ struct CommandDialSurface: View {
                 let frame = proxy.frame(in: .global)
                 let point = CGPoint(
                     x: event.location.x - frame.minX, y: event.location.y - frame.minY)
+                let start = event.startLocation.map {
+                    CGPoint(x: $0.x - frame.minX, y: $0.y - frame.minY)
+                }
                 handlePointer(
                     at: point, ended: false, containerSize: proxy.size,
-                    safeAreaInsets: surfaceSafeAreaInsets)
+                    safeAreaInsets: surfaceSafeAreaInsets, startPoint: start)
             }
             .onChange(of: triggerDrag) { _, event in
                 guard let event, !isListLayout else { return }
                 let frame = proxy.frame(in: .global)
                 let point = CGPoint(
                     x: event.location.x - frame.minX, y: event.location.y - frame.minY)
+                let start = event.startLocation.map {
+                    CGPoint(x: $0.x - frame.minX, y: $0.y - frame.minY)
+                }
                 handlePointer(
                     at: point, ended: event.ended, containerSize: proxy.size,
-                    safeAreaInsets: surfaceSafeAreaInsets)
+                    safeAreaInsets: surfaceSafeAreaInsets, startPoint: start)
             }
         }
         .accessibilityElement(children: .contain)
@@ -1054,22 +1070,23 @@ extension CommandDialSurface {
             .onChanged { value in
                 handlePointer(
                     at: value.location, ended: false, containerSize: containerSize,
-                    safeAreaInsets: safeAreaInsets)
+                    safeAreaInsets: safeAreaInsets, startPoint: value.startLocation)
             }
             .onEnded { value in
                 handlePointer(
                     at: value.location, ended: true, containerSize: containerSize,
-                    safeAreaInsets: safeAreaInsets)
+                    safeAreaInsets: safeAreaInsets, startPoint: value.startLocation)
             }
     }
 
     private func handlePointer(
-        at point: CGPoint, ended: Bool, containerSize: CGSize, safeAreaInsets: EdgeInsets
+        at point: CGPoint, ended: Bool, containerSize: CGSize, safeAreaInsets: EdgeInsets,
+        startPoint: CGPoint? = nil
     ) {
         let layout = radialLayout(containerSize: containerSize, safeAreaInsets: safeAreaInsets)
         let outcome = pullSession.process(
             point: point, ended: ended, layout: layout, nodes: currentNodes,
-            navigation: &navigation)
+            navigation: &navigation, startPoint: startPoint)
         switch outcome {
         case .none:
             break

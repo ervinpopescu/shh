@@ -203,21 +203,17 @@ final class CommandDialPullUITests: XCTestCase {
         XCTAssertFalse(surface.waitForExistence(timeout: 2), app.debugDescription)
     }
 
-    /// Scenario 3: Pulling from the closed trigger past a group's outer edge navigates
-    /// into that group and stays open without committing or closing on release.
+    /// Scenario 3: Pulling from the closed trigger onto a group's card navigates
+    /// into that group without an overshoot or a second touch.
     func testCommandDialPullIntoGroupNavigatesWithoutCommittingOrClosing() throws {
         let app = launchDemoApp(teardownCaptureName: "pull-group-teardown")
         let trigger = openDemoSession(app)
 
-        // Measure root.input and hub centers, then close back to the trigger.
+        // Measure the visible target, then close back to the trigger.
         trigger.tap()
-        let hub = requireDialTarget(
-            app.buttons["command-dial-home"], in: app, named: "measure-group-hub",
-            requireInsideWindow: true)
         let inputNode = requireDialTarget(
             app.buttons["command-dial-node-root-input"], in: app, named: "measure-root-input",
             requireInsideWindow: true)
-        let hubCenter = hub.frame.center
         let inputCenter = inputNode.frame.center
         tapHome(in: app, named: "close-before-group-pull")
         let surface = app.otherElements["command-dial-surface"]
@@ -227,22 +223,10 @@ final class CommandDialPullUITests: XCTestCase {
             app.buttons["command-dial-trigger"], in: app, named: "trigger-before-group-pull",
             requireEnabled: false, requireInsideWindow: true)
 
-        // Step just past root.input's outer edge (enterRadius ~ orbitRadius + 30.7pt) while
-        // staying inside the new Input hub's deadzone (< 40.25pt from inputCenter).
-        let dx = inputCenter.x - hubCenter.x
-        let dy = inputCenter.y - hubCenter.y
-        let distance = hypot(dx, dy)
-        let outerEntryPoint = CGPoint(
-            x: inputCenter.x + (dx / distance) * 35,
-            y: inputCenter.y + (dy / distance) * 35)
-
-        let window = requireElement(app.windows.firstMatch, in: app, named: "app-window")
-        XCTAssertTrue(
-            window.frame.contains(outerEntryPoint),
-            "Group outer-entry point \(outerEntryPoint) outside window \(window.frame)")
-
         closedTrigger.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
-            .press(forDuration: 0.25, thenDragTo: screenCoordinate(outerEntryPoint, in: app))
+            .press(
+                forDuration: 0.25, thenDragTo: screenCoordinate(inputCenter, in: app),
+                withVelocity: .slow, thenHoldForDuration: 0.4)
 
         _ = requireElement(
             surface, in: app, named: "surface-after-group-pull", requireInsideWindow: true)
@@ -250,7 +234,7 @@ final class CommandDialPullUITests: XCTestCase {
             app.staticTexts["command-dial-breadcrumb"], in: app, named: "group-pull-breadcrumb")
         XCTAssertTrue(
             breadcrumb.label.contains("Commands / Input, Connected, 3 actions"),
-            "Expected Input submenu after outer-edge group pull, got: \(breadcrumb.label)")
+            "Expected Input submenu after pulling onto the group card, got: \(breadcrumb.label)")
         for identifier in Self.inputChildIdentifiers {
             _ = requireDialTarget(
                 app.buttons[identifier], in: app, named: "input-child-\(identifier)",
