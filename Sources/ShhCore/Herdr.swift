@@ -547,6 +547,7 @@ public enum HerdrCommand: Hashable, Sendable {
     case base
     case remoteLaunch(workbox: String)
     case workspaceCreate(cwd: String, label: String)
+    case workspaceFocus(id: String)
     case tabCreate(label: String)
     case paneSplit(pane: String, direction: String = "right")
     case paneRun(pane: String, command: String)
@@ -600,6 +601,12 @@ public enum HerdrCommand: Hashable, Sendable {
             throw MultiplexerControlError.invalidIdentifier(sessionName)
         }
         switch self {
+        case .workspaceFocus(let id):
+            guard id == id.trimmingCharacters(in: .whitespacesAndNewlines),
+                !id.hasPrefix("-"), HerdrTargetContext.isSafeIdentifier(id)
+            else {
+                throw MultiplexerControlError.invalidIdentifier(id)
+            }
         case .paneSplit(let pane, let direction):
             if !pane.isEmpty, !HerdrTargetContext.isSafeIdentifier(pane) {
                 throw MultiplexerControlError.invalidIdentifier(pane)
@@ -668,6 +675,8 @@ public enum HerdrCommand: Hashable, Sendable {
             return "herdr --remote \(ShellQuoting.quote(workbox))"
         case .workspaceCreate(let cwd, let label):
             return "herdr workspace create --cwd \(ShellQuoting.quote(cwd)) --label \(ShellQuoting.quote(label))"
+        case .workspaceFocus(let id):
+            return "herdr workspace focus \(ShellQuoting.quote(id))"
         case .tabCreate(let label):
             return "herdr tab create --label \(ShellQuoting.quote(label))"
         case .paneSplit(let pane, let direction):

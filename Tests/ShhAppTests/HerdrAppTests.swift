@@ -172,7 +172,7 @@ final class HerdrAppTests: XCTestCase {
             if command == "herdr --session 'review' workspace list" {
                 return SSHCommandResult(
                     exitCode: 0,
-                    stdout: #"{"id":"cli:workspace:list","result":{"workspaces":[{"workspace_id":"wN","label":"review","pane_count":1}]}}"#
+                    stdout: #"{"id":"cli:workspace:list","result":{"workspaces":[{"workspace_id":"wN","label":"review","pane_count":1},{"workspace_id":"stale","label":"Stale"},{"workspace_id":"kill-server","label":"Blocked"}]}}"#
                 )
             }
             if command == "herdr --session 'review' pane list" {
@@ -180,6 +180,9 @@ final class HerdrAppTests: XCTestCase {
                     exitCode: 0,
                     stdout: #"{"id":"cli:pane:list","result":{"panes":[{"pane_id":"pN","workspace_id":"wN","label":"agent","agent_status":"idle"}]}}"#
                 )
+            }
+            if command == "herdr --session 'review' workspace focus 'stale'" {
+                return SSHCommandResult(exitCode: 1, stdout: "")
             }
             return SSHCommandResult(exitCode: 0, stdout: "")
         }
@@ -204,6 +207,38 @@ final class HerdrAppTests: XCTestCase {
         let workspaceMetadata = try await store.load()
         XCTAssertEqual(workspaceMetadata?.herdrSessionName, "review")
         XCTAssertEqual(workspaceMetadata?.lastUsedMultiplexerTarget, .herdr(workspaceID: "wN"))
+        let focusedRemoteWorkspace = await commands.contains(
+            "herdr --session 'review' workspace focus 'wN'")
+        XCTAssertTrue(focusedRemoteWorkspace, "Selection must focus the workspace in Herdr itself")
+
+        let openedStaleWorkspace = await container.selectHerdrWorkspace(id: "stale")
+        XCTAssertFalse(openedStaleWorkspace)
+        XCTAssertEqual(container.activeHerdrWorkspaceID, "wN")
+        XCTAssertNotNil(container.herdrError)
+        let metadataAfterFailure = try await store.load()
+        XCTAssertEqual(metadataAfterFailure?.lastUsedMultiplexerTarget, .herdr(workspaceID: "wN"))
+
+        let openedBlocked = await container.selectHerdrWorkspace(id: "kill-server")
+        XCTAssertFalse(openedBlocked)
+        let ranBlocked = await commands.contains(
+            "herdr --session 'review' workspace focus 'kill-server'")
+        XCTAssertFalse(ranBlocked, "CommandPolicy must block dangerous workspace focus commands")
+        XCTAssertEqual(container.activeHerdrWorkspaceID, "wN")
+
+        let context = try XCTUnwrap(container.selectedHerdrOperationContext)
+        XCTAssertTrue(mock.sentData.isEmpty, "Focusing a workspace must not type into the terminal")
+        let attached = await container.attachHerdrInTerminal(context: context)
+        XCTAssertTrue(attached)
+        XCTAssertEqual(mock.sentData.last, Data("herdr --session 'review'\n".utf8))
+        let switchedToDefault = await container.selectHerdrSession(name: nil)
+        XCTAssertTrue(switchedToDefault)
+        let attachedStaleContext = await container.attachHerdrInTerminal(context: context)
+        XCTAssertFalse(attachedStaleContext, "Stale Herdr context must not send attach command")
+        XCTAssertEqual(mock.sentData.count, 1)
+        await container.disconnect()
+        let attachedAfterDisconnect = await container.attachHerdrInTerminal(context: context)
+        XCTAssertFalse(attachedAfterDisconnect)
+        XCTAssertEqual(mock.sentData.count, 1)
     }
 
     func testHerdrABASwitchRejectsDelayedPaneOutputFromOriginalContext() async throws {

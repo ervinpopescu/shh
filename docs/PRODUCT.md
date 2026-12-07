@@ -53,9 +53,11 @@ its simulator App Group snapshot and credentials are available.
   forms.
 - **Herdr:** named persistent-session discovery and selection, workspace creation,
   pane splitting, command dispatch, polling, state parsing, output inspection,
-  and remembered workspace targets. The default Herdr context omits `--session`;
-  named contexts use the root-level `--session` selector and retain opaque
-  workspace/pane IDs per SSH runtime.
+  and remembered workspace targets. Tapping a workspace focuses it in the
+  selected remote Herdr session. If its terminal UI is not already open, use
+  **Open Herdr in Terminal** from an SSH shell prompt. The default Herdr
+  context omits `--session`; named contexts use the root-level `--session`
+  selector and retain opaque workspace/pane IDs per SSH runtime.
 - **Deferred multiplexers:** Zellij, Byobu, and Screen are represented as
   unavailable UI choices and do not have live adapters in this repository.
 

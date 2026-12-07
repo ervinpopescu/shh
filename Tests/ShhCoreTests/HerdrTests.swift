@@ -983,4 +983,35 @@ final class HerdrTests: XCTestCase {
             XCTAssertEqual(error as? MultiplexerControlError, .invalidIdentifier("p'1"))
         }
     }
+
+    func testWorkspaceFocusCommandValidationAndRendering() throws {
+        let context = HerdrTargetContext(sshSessionID: UUID(), herdrSessionName: "review")
+        XCTAssertEqual(
+            try HerdrCommand.workspaceFocus(id: "w4").validatedCommand(),
+            "herdr workspace focus 'w4'")
+        XCTAssertEqual(
+            try HerdrCommand.workspaceFocus(id: "w4").validatedCommand(
+                for: context, executable: "/opt/homebrew/bin/herdr"),
+            "'/opt/homebrew/bin/herdr' --session 'review' workspace focus 'w4'")
+        XCTAssertThrowsError(
+            try HerdrCommand.workspaceFocus(id: "-flag").validatedCommand()
+        ) { error in
+            XCTAssertEqual(error as? MultiplexerControlError, .invalidIdentifier("-flag"))
+        }
+        XCTAssertThrowsError(
+            try HerdrCommand.workspaceFocus(id: " -flag").validatedCommand()
+        ) { error in
+            XCTAssertEqual(error as? MultiplexerControlError, .invalidIdentifier(" -flag"))
+        }
+        XCTAssertThrowsError(
+            try HerdrCommand.workspaceFocus(id: "w4\n").validatedCommand()
+        ) { error in
+            XCTAssertEqual(error as? MultiplexerControlError, .invalidIdentifier("w4\n"))
+        }
+        XCTAssertThrowsError(
+            try HerdrCommand.workspaceFocus(id: "ws'1").validatedCommand()
+        ) { error in
+            XCTAssertEqual(error as? MultiplexerControlError, .invalidIdentifier("ws'1"))
+        }
+    }
 }

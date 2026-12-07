@@ -4496,6 +4496,7 @@ struct HerdrCreateWorkspaceSheet: View {
 
 struct HerdrAgentCardsView: View {
     @EnvironmentObject private var container: AppContainer
+    @Environment(\.dismiss) private var dismiss
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     var isStandalone: Bool = false
 
@@ -4504,9 +4505,29 @@ struct HerdrAgentCardsView: View {
     @State private var showCreateWorkspace: Bool = false
     @State private var createWorkspaceContext: HerdrOperationContext?
     @State private var initialLoadTask: Task<Void, Never>?
+    @State private var openingWorkspaceID: String?
+    @State private var failedWorkspaceError: (id: String, message: String)?
+    @State private var attachContext: HerdrOperationContext?
+    @State private var showAttachConfirmation = false
+    @State private var showSessionPicker = false
+    @State private var isSwitchingSession = false
+    @State private var sessionSwitchGeneration: UInt64 = 0
 
     var body: some View {
         containerView
+            .confirmationDialog("Open Herdr in terminal?", isPresented: $showAttachConfirmation) {
+                Button("Open Herdr") {
+                    guard let context = attachContext else { return }
+                    Task {
+                        if await container.attachHerdrInTerminal(context: context) { dismiss() }
+                    }
+                }
+            } message: {
+                Text(
+                    "Continue only at a shell prompt. If Herdr is already open, just return to the terminal."
+                )
+            }
+            .sheet(isPresented: $showSessionPicker) { sessionPicker }
             .sheet(item: $selectedOutputPane) { target in
                 HerdrOutputSheet(target: target)
                     .environmentObject(container)
@@ -4547,6 +4568,13 @@ struct HerdrAgentCardsView: View {
                 routePendingNavigationTargetIfReady()
             }
             .onChange(of: container.activeHerdrContextKey) { _, _ in
+                openingWorkspaceID = nil
+                failedWorkspaceError = nil
+                attachContext = nil
+                showAttachConfirmation = false
+                showSessionPicker = false
+                isSwitchingSession = false
+                sessionSwitchGeneration &+= 1
                 selectedOutputPane = nil
                 selectedCommandPane = nil
                 showCreateWorkspace = false
@@ -4612,39 +4640,35 @@ struct HerdrAgentCardsView: View {
         // Named persistent Herdr contexts are distinct from Shh SSH sessions.
         if Self.showsSessionSelector(for: container) {
             Section("Herdr Session") {
-                Menu {
-                    Button {
-                        Task { _ = await Self.selectDefaultSession(in: container) }
-                    } label: {
-                        if container.activeHerdrSessionName == nil {
-                            Label("Default", systemImage: "checkmark")
-                        } else {
-                            Text("Default")
-                        }
-                    }
-                    .accessibilityIdentifier("herdr-session-default-option")
-                    ForEach(container.herdrSessions.filter { !$0.isDefault }) { session in
-                        Button {
-                            Task { _ = await container.selectHerdrSession(name: session.name) }
-                        } label: {
-                            if container.activeHerdrSessionName == session.name {
-                                Label(session.name, systemImage: "checkmark")
-                            } else {
-                                Text(session.name)
-                            }
-                        }
-                    }
-                    Divider()
-                    Button("Refresh Sessions") {
-                        Task { _ = await container.listHerdrSessions() }
-                    }
+                Button {
+                    showSessionPicker = true
                 } label: {
-                    Label(
-                        Self.sessionSelectorLabel(for: container),
-                        systemImage: "rectangle.stack"
-                    )
+                    HStack {
+                        Label(
+                            Self.sessionSelectorLabel(for: container),
+                            systemImage: "rectangle.stack"
+                        )
+                        Spacer()
+                        Image(systemName: "chevron.right").font(.caption.weight(.semibold))
+                    }
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.borderless)
+                .disabled(openingWorkspaceID != nil)
                 .accessibilityIdentifier("herdr-session-selector")
+
+                if container.herdrAvailability.isAvailable {
+                    Button {
+                        attachContext = container.selectedHerdrOperationContext
+                        showAttachConfirmation = attachContext != nil
+                    } label: {
+                        Label("Open Herdr in Terminal", systemImage: "terminal")
+                            .frame(minHeight: 44)
+                    }
+                    .accessibilityIdentifier("herdr-open-in-terminal")
+                    .disabled(openingWorkspaceID != nil)
+                }
             }
         }
 
@@ -4721,6 +4745,10 @@ struct HerdrAgentCardsView: View {
             .accessibilityIdentifier("herdr-status-row")
 
             if let error = container.herdrError,
+                !(failedWorkspaceError?.message == error
+                    && container.herdrWorkspaces.contains(where: {
+                        $0.id == failedWorkspaceError?.id
+                    })),
                 error != container.herdrAvailability.unavailableReason
             {
                 Text(error)
@@ -4793,74 +4821,7 @@ struct HerdrAgentCardsView: View {
                             alignment: .leading,
                             spacing: AppControlSizing.isCompact(horizontalSizeClass) ? 8 : 12
                         ) {
-                            // Workspace Header
-                            let isWorkspaceSelected = container.activeHerdrWorkspaceID == workspace.id
-                            HStack {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(workspace.label.isEmpty ? workspace.id : workspace.label)
-                                        .appRowTitle()
-                                    if !workspace.cwd.isEmpty {
-                                        Text(workspace.cwd)
-                                            .font(.caption.monospaced())
-                                            .foregroundStyle(.secondary)
-                                    }
-                                }
-                                .accessibilityElement(children: .combine)
-                                .accessibilityLabel(
-                                    "Workspace \(workspace.label.isEmpty ? workspace.id : workspace.label), \(workspace.panes.count) agents, directory: \(workspace.cwd)"
-                                )
-                                Spacer()
-                                Button {
-                                    Task {
-                                        _ = await container.selectHerdrWorkspace(id: workspace.id)
-                                    }
-                                } label: {
-                                    Group {
-                                        if isWorkspaceSelected {
-                                            Label("Selected", systemImage: "checkmark.circle.fill")
-                                                .font(.caption.weight(.semibold))
-                                                .foregroundStyle(.green)
-                                                .padding(.horizontal, 10)
-                                                .padding(.vertical, 6)
-                                                .background(
-                                                    Color.green.opacity(0.12),
-                                                    in: RoundedRectangle(cornerRadius: 8)
-                                                )
-                                        } else {
-                                            Text("Select")
-                                                .font(.caption.weight(.semibold))
-                                                .foregroundStyle(Color.accentColor)
-                                                .padding(.horizontal, 10)
-                                                .padding(.vertical, 6)
-                                                .background(
-                                                    Color.accentColor.opacity(0.12),
-                                                    in: RoundedRectangle(cornerRadius: 8)
-                                                )
-                                        }
-                                    }
-                                    .appCompactHitTarget(
-                                        isCompact: AppControlSizing.isCompact(horizontalSizeClass)
-                                    )
-                                }
-                                .buttonStyle(.borderless)
-                                .disabled(isWorkspaceSelected)
-                                .accessibilityLabel(
-                                    isWorkspaceSelected
-                                        ? "Workspace \(workspace.label.isEmpty ? workspace.id : workspace.label) is selected"
-                                        : "Select workspace \(workspace.label.isEmpty ? workspace.id : workspace.label)"
-                                )
-                                .accessibilityIdentifier("select-herdr-workspace-\(workspace.id)")
-                                Text(
-                                    "\(workspace.panes.count) \(workspace.panes.count == 1 ? "agent" : "agents")"
-                                )
-                                .font(.caption2.bold())
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color(uiColor: .tertiarySystemFill))
-                                .cornerRadius(4)
-                            }
-                            .accessibilityElement(children: .contain)
-                            .accessibilityIdentifier("workspace-header-\(workspace.id)")
+                            workspaceHeader(workspace)
 
                             // Panes Layout
                             if workspace.panes.isEmpty {
@@ -4889,6 +4850,127 @@ struct HerdrAgentCardsView: View {
                 }
             }
         }
+    }
+
+    private var sessionPicker: some View {
+        NavigationStack {
+            List {
+                sessionOption("Default", name: nil)
+                    .accessibilityIdentifier("herdr-session-default-option")
+                ForEach(container.herdrSessions.filter { !$0.isDefault }) { session in
+                    sessionOption(session.name, name: session.name)
+                }
+                if isSwitchingSession {
+                    ProgressView("Switching session…")
+                } else if let error = container.herdrError {
+                    Text(error).font(.caption).foregroundStyle(.red)
+                }
+            }
+            .navigationTitle("Herdr Sessions")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Done") { showSessionPicker = false }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button("Refresh", systemImage: "arrow.clockwise") {
+                        Task { _ = await container.listHerdrSessions() }
+                    }
+                    .disabled(isSwitchingSession)
+                }
+            }
+        }
+    }
+
+    private func sessionOption(_ title: String, name: String?) -> some View {
+        Button {
+            guard !isSwitchingSession else { return }
+            isSwitchingSession = true
+            sessionSwitchGeneration &+= 1
+            let generation = sessionSwitchGeneration
+            Task {
+                let selected = await container.selectHerdrSession(name: name)
+                guard sessionSwitchGeneration == generation else { return }
+                isSwitchingSession = false
+                if selected { showSessionPicker = false }
+            }
+        } label: {
+            HStack {
+                Text(title)
+                Spacer()
+                if container.activeHerdrSessionName == name {
+                    Image(systemName: "checkmark")
+                }
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .disabled(isSwitchingSession)
+        .accessibilityAddTraits(container.activeHerdrSessionName == name ? .isSelected : [])
+    }
+
+    private func workspaceHeader(_ workspace: HerdrWorkspace) -> some View {
+        let title = workspace.label.isEmpty ? workspace.id : workspace.label
+        let isActive = container.activeHerdrWorkspaceID == workspace.id
+        let isOpening = openingWorkspaceID == workspace.id
+        let paneCount = workspace.panes.count
+        let agentCount = "\(paneCount) \(paneCount == 1 ? "agent" : "agents")"
+        return VStack(alignment: .leading, spacing: 4) {
+            Button {
+                guard openingWorkspaceID == nil else { return }
+                let context = container.activeHerdrContextKey
+                openingWorkspaceID = workspace.id
+                failedWorkspaceError = nil
+                Task {
+                    let opened = await container.selectHerdrWorkspace(id: workspace.id)
+                    guard context == container.activeHerdrContextKey else { return }
+                    if openingWorkspaceID == workspace.id { openingWorkspaceID = nil }
+                    if !opened, let message = container.herdrError {
+                        failedWorkspaceError = (id: workspace.id, message: message)
+                    }
+                }
+            } label: {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(title).appRowTitle().foregroundStyle(.primary)
+                        if !workspace.cwd.isEmpty {
+                            Text(workspace.cwd).font(.caption.monospaced())
+                        }
+                        Text(agentCount).font(.caption)
+                    }
+                    .foregroundStyle(.secondary)
+                    Spacer(minLength: 8)
+                    if isOpening {
+                        ProgressView().accessibilityLabel("Opening workspace")
+                    } else if isActive {
+                        Label("Active", systemImage: "checkmark.circle.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.green)
+                    } else {
+                        Image(systemName: "chevron.right").font(.caption.weight(.semibold))
+                    }
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .disabled(openingWorkspaceID != nil)
+            .accessibilityLabel("Open workspace \(title), \(agentCount)")
+            .accessibilityValue(isOpening ? "Opening" : isActive ? "Active" : "")
+            .accessibilityIdentifier("select-herdr-workspace-\(workspace.id)")
+
+            if let failure = failedWorkspaceError,
+                failure.id == workspace.id,
+                container.herdrError == failure.message
+            {
+                Text(failure.message)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .accessibilityIdentifier("herdr-workspace-error-\(workspace.id)")
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("workspace-header-\(workspace.id)")
     }
 
     private func paneCard(_ pane: HerdrPane, in workspace: HerdrWorkspace) -> some View {
