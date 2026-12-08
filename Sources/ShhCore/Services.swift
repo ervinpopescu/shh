@@ -311,6 +311,11 @@ public actor DemoSSHConnection: SSHConnection, SSHCommandExecuting {
         } else if trimmed.contains("herdr workspace list") || trimmed.contains("herdr status") {
             let data = (try? JSONEncoder().encode(herdrWorkspaces)) ?? Data()
             result = SSHCommandResult(exitCode: 0, stdout: String(data: data, encoding: .utf8)! + "\n", stderr: "")
+        } else if trimmed.hasPrefix("herdr workspace focus ") {
+            let exists = herdrWorkspaces.contains {
+                trimmed == HerdrCommand.workspaceFocus(id: $0.id).renderedCommand
+            }
+            result = SSHCommandResult(exitCode: exists ? 0 : 1, stdout: "")
         } else if trimmed.contains("herdr workspace create") {
             let newID = "ws-\(UUID().uuidString.prefix(8).lowercased())"
             let label: String

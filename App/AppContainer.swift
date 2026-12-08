@@ -6339,7 +6339,7 @@ final class AppContainer: ObservableObject {
     }
 
     @discardableResult
-    func selectHerdrWorkspace(id: String) async -> Bool {
+    func selectHerdrWorkspace(id: String, focusRemotely: Bool = true) async -> Bool {
         guard canUseHerdrFeatures,
             let target = LastUsedMultiplexerTarget.herdrTarget(id),
             activeSession?.state == .connected
@@ -6361,6 +6361,34 @@ final class AppContainer: ObservableObject {
             let runtime = selectedSessionRuntime
         else { return false }
         let context = captureHerdrOperationContext(for: runtime)
+        if focusRemotely {
+            guard let executor = runtime.connection as? SSHCommandExecuting,
+                isCurrentHerdrOperation(context)
+            else { return false }
+            do {
+                let command = try validatedHerdrCommand(
+                    .workspaceFocus(id: workspace.id), context: context,
+                    executable: currentHerdrExecutable(for: runtime))
+                guard CommandPolicy().canSend(command, approved: true) else {
+                    setHerdrError(
+                        "Safety policy blocked opening this Herdr workspace.", for: runtime)
+                    return false
+                }
+                let result = try await executor.executeCommand(command, timeout: 5.0)
+                guard !Task.isCancelled, isCurrentHerdrOperation(context) else { return false }
+                guard result.isSuccess else {
+                    setHerdrError(
+                        "Herdr couldn’t open this workspace. Refresh and try again.", for: runtime)
+                    return false
+                }
+            } catch {
+                guard !isHerdrCancellation(error), isCurrentHerdrOperation(context) else {
+                    return false
+                }
+                setHerdrError("Couldn’t open the Herdr workspace. Try again.", for: runtime)
+                return false
+            }
+        }
         runtime.herdr.actionError = nil
         runtime.herdr.activeWorkspaceID = workspace.id
         runtime.herdr.error = nil
@@ -6377,6 +6405,24 @@ final class AppContainer: ObservableObject {
             ))
         guard isCurrentHerdrOperation(context) else { return false }
         return true
+    }
+
+    func attachHerdrInTerminal(context: HerdrOperationContext) async -> Bool {
+        guard isCurrentHerdrOperation(context), let runtime = selectedSessionRuntime,
+            runtime.herdr.availability.isAvailable
+        else { return false }
+        do {
+            let command = try validatedHerdrCommand(
+                .base, context: context, executable: currentHerdrExecutable(for: runtime))
+            // The user confirms that this terminal is at a shell prompt.
+            let sent = await sendValidatedCommand(command + "\n", approved: true)
+            guard isCurrentHerdrOperation(context) else { return false }
+            if !sent { setHerdrError("Couldn’t open Herdr in the terminal.", for: runtime) }
+            return sent
+        } catch {
+            setHerdrError("Couldn’t open Herdr in the terminal.", for: runtime)
+            return false
+        }
     }
 
     func refreshHerdrState() async {
@@ -7113,7 +7159,7 @@ final class AppContainer: ObservableObject {
         }
 
         if currentRuntime.herdr.workspaces.contains(where: { $0.id == key.workspaceID }) {
-            _ = await selectHerdrWorkspace(id: key.workspaceID)
+            _ = await selectHerdrWorkspace(id: key.workspaceID, focusRemotely: false)
         }
 
         acknowledgeHerdrNotifications(for: key)
