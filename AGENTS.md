@@ -159,7 +159,7 @@ Useful lifecycle commands are:
 just devices
 just boot iphone
 just deploy iphone
-just deploy-device <simulator-or-device-udid>
+just deploy-device <simulator-or-device-udid-or-name>
 just launch iphone
 just logs iphone seconds=30
 just screenshot iphone name=launch
