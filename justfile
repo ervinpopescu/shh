@@ -271,9 +271,70 @@ deploy device="iphone" udid="":
             ;;
     esac
 
-# Convenience form for a specific simulator or physical-device UDID.
-deploy-device udid:
-    @just deploy custom "{{ udid }}"
+# Convenience form for a specific simulator or physical device (UDID, CoreDevice ID, or name).
+deploy-device target:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export DEVELOPER_DIR="{{ xcode_developer_dir }}"
+    query="{{ target }}"
+    query="${query#udid=}"
+    query="${query#target=}"
+    devicectl_json=""
+    cleanup() { [[ -n "$devicectl_json" ]] && rm -f "$devicectl_json"; }
+    trap cleanup EXIT
+    if xcrun --find devicectl >/dev/null 2>&1; then
+        devicectl_json=$(mktemp)
+        xcrun devicectl list devices --timeout 5 --json-output "$devicectl_json" >/dev/null 2>&1 || {
+            rm -f "$devicectl_json"
+            devicectl_json=""
+        }
+    fi
+    simctl_json=$(xcrun simctl list devices available -j 2>/dev/null || echo '{}')
+    resolved=$(QUERY="$query" DEVICECTL_JSON="$devicectl_json" SIMCTL_JSON="$simctl_json" python3 - <<'PY'
+    import json, os, sys
+
+    query = os.environ["QUERY"]
+    devices = []
+    seen = set()
+
+    def add(udid, name, identifiers=()):
+        if not udid or udid in seen:
+            return
+        seen.add(udid)
+        devices.append((udid, name or "", set(i for i in (udid, *identifiers) if i)))
+
+    devicectl_path = os.environ.get("DEVICECTL_JSON") or ""
+    if devicectl_path:
+        with open(devicectl_path) as f:
+            for d in json.load(f).get("result", {}).get("devices", []):
+                hw = d.get("hardwareProperties") or {}
+                dp = d.get("deviceProperties") or {}
+                add(hw.get("udid"), dp.get("name"), (d.get("identifier"),))
+
+    for ds in json.loads(os.environ.get("SIMCTL_JSON") or "{}").get("devices", {}).values():
+        for d in ds:
+            if d.get("isAvailable", True):
+                add(d.get("udid"), d.get("name"))
+
+    id_matches = [udid for udid, _, ids in devices if query in ids]
+    if len(id_matches) == 1:
+        print(id_matches[0])
+        sys.exit(0)
+
+    name_matches = [(udid, name) for udid, name, _ in devices if name == query]
+    if len(name_matches) == 1:
+        print(name_matches[0][0])
+        sys.exit(0)
+    if len(name_matches) > 1:
+        choices = ", ".join(f"{name} ({udid})" for udid, name in name_matches)
+        print(f"Error: ambiguous device name '{query}'; matching devices: {choices}", file=sys.stderr)
+        sys.exit(2)
+
+    print(f"Error: no available simulator or device matched '{query}' (run `just devices`)", file=sys.stderr)
+    sys.exit(1)
+    PY
+    )
+    just deploy custom "$resolved"
 
 # Launch the already-installed app on exactly one selected device.
 launch device="iphone" udid="" *args:
