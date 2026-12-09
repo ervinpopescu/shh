@@ -9,6 +9,7 @@ final class HostKeyValidatorDelegate: NIOSSHClientServerAuthenticationDelegate, 
     private let port: UInt16
     private let strictChecking: StrictHostKeyChecking
     private let trustEvaluator: any HostTrustEvaluator
+    private let expectedPins: [HostKeyPin]
     private let onChallengeReceived: (@Sendable (HostKeyChallenge) -> Void)?
     private let lock = NSLock()
     private var _capturedError: TransportError?
@@ -22,12 +23,14 @@ final class HostKeyValidatorDelegate: NIOSSHClientServerAuthenticationDelegate, 
         port: UInt16,
         strictChecking: StrictHostKeyChecking,
         trustEvaluator: any HostTrustEvaluator,
+        expectedPins: [HostKeyPin] = [],
         onChallengeReceived: (@Sendable (HostKeyChallenge) -> Void)? = nil
     ) {
         self.hostname = hostname
         self.port = port
         self.strictChecking = strictChecking
         self.trustEvaluator = trustEvaluator
+        self.expectedPins = expectedPins
         self.onChallengeReceived = onChallengeReceived
     }
 
@@ -47,6 +50,18 @@ final class HostKeyValidatorDelegate: NIOSSHClientServerAuthenticationDelegate, 
             algorithm: algorithm,
             fingerprint: fingerprint
         )
+
+        if !expectedPins.isEmpty {
+            guard expectedPins.contains(where: {
+                $0.algorithm == algorithm.lowercased() && $0.fingerprint == fingerprint
+            }) else {
+                lock.withLock { _capturedError = .fallbackHostKeyMismatch }
+                validationCompletePromise.fail(TransportError.fallbackHostKeyMismatch)
+                return
+            }
+            validationCompletePromise.succeed(())
+            return
+        }
 
         onChallengeReceived?(challenge)
 

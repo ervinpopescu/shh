@@ -37,6 +37,10 @@ extensions.
 ### 2. ShhSSH (Network & Transports)
 - **Citadel / SwiftNIO SSH:** Live SSH connection management, PTY
   allocation, remote command execution channels, and host-key callbacks.
+- **Direct SSH routes:** A shared bounded attempt policy selects ordered
+  alternate endpoints for fresh SSH handshakes only. The primary permanent
+  host-key pin gates fallback and validates each alternate before credentials;
+  existing channels remain attached to their established endpoint.
 - **ProxyJump Pipeline:** Recursive multi-hop bastion SSH channels.
 - **Port Forwarding:** Local port forwarding, remote port forwarding,
   and dynamic SOCKS5 server handlers.

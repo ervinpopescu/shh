@@ -459,6 +459,7 @@ public protocol SFTPRestrictedUploader: Sendable {
 }
 
 public protocol SFTPRepository: Sendable {
+    var activeRoute: SSHFallbackEndpoint? { get }
     func listDirectory(at path: RemotePath) async throws -> [RemoteFile]
     func readFile(at path: RemotePath) async throws -> Data
     func download(from remotePath: RemotePath, to localURL: URL, progress: (@Sendable (TransferProgress) -> Void)?) async throws
@@ -469,6 +470,10 @@ public protocol SFTPRepository: Sendable {
     func removeDirectory(at path: RemotePath) async throws
     func rename(from oldPath: RemotePath, to newPath: RemotePath) async throws
     func fetchAttributes(at path: RemotePath) async throws -> RemoteFile
+}
+
+public extension SFTPRepository {
+    var activeRoute: SSHFallbackEndpoint? { nil }
 }
 
 public protocol ClosableSFTPRepository: SFTPRepository {

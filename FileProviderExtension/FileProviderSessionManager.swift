@@ -35,6 +35,8 @@ public struct DemoFileProviderRepositoryProvider: FileProviderRepositoryProvider
 public final class LiveFileProviderRepositoryProvider: FileProviderRepositoryProvider, @unchecked Sendable {
     private let appGroupIdentifier: String
     private let keychainAccessGroup: String
+    private let containerURL: URL?
+    private let injectedCredentialStore: (any CredentialStore)?
 
     public init(
         appGroupIdentifier: String = SharedAppGroupConfiguration.identifier,
@@ -45,6 +47,15 @@ public final class LiveFileProviderRepositoryProvider: FileProviderRepositoryPro
             keychainAccessGroup
             ?? KeychainCredentialStore.defaultSharedAccessGroup
             ?? SharedAppGroupConfiguration.identifier
+        self.containerURL = nil
+        self.injectedCredentialStore = nil
+    }
+
+    init(containerURL: URL, credentialStore: any CredentialStore) {
+        self.appGroupIdentifier = SharedAppGroupConfiguration.identifier
+        self.keychainAccessGroup = SharedAppGroupConfiguration.identifier
+        self.containerURL = containerURL
+        self.injectedCredentialStore = credentialStore
     }
 
     public func withRepository<T: Sendable>(
@@ -55,15 +66,21 @@ public final class LiveFileProviderRepositoryProvider: FileProviderRepositoryPro
         // Load host record from shared App Group catalog
         let host = try loadHost(hostID: hostID)
         let identity = try? loadIdentity(identityID: host.identityID ?? UUID())
-        let credentialStore = KeychainCredentialStore(accessGroup: keychainAccessGroup)
+        let credentialStore = injectedCredentialStore
+            ?? KeychainCredentialStore(accessGroup: keychainAccessGroup)
         let trustRecords = loadSharedTrustRecords()
         let trustEvaluator = InMemoryTrustStore(records: trustRecords)
 
-        guard case .ssh(let sshOptions) = host.connection else {
+        guard case .ssh(var sshOptions) = host.connection else {
             throw TransportError.unsupported
         }
-
-        // Connect with bounded operation timeout
+        if timeoutSeconds.isFinite, timeoutSeconds > 0 {
+            sshOptions.connectTimeoutSeconds = sshOptions.connectTimeoutSeconds.isFinite
+                && sshOptions.connectTimeoutSeconds > 0
+                ? min(sshOptions.connectTimeoutSeconds, timeoutSeconds)
+                : timeoutSeconds
+        }
+        // Connect with bounded operation timeout without making a primary-only host eligible for fallback.
         return try await withThrowingTaskGroup(of: T.self) { group in
             group.addTask {
                 let repo = try await LiveSFTPRepository.connect(
@@ -84,7 +101,10 @@ public final class LiveFileProviderRepositoryProvider: FileProviderRepositoryPro
             }
 
             group.addTask {
-                try await Task.sleep(nanoseconds: UInt64(timeoutSeconds * 1_000_000_000))
+                let boundedTimeout = timeoutSeconds.isFinite && timeoutSeconds > 0
+                    ? min(timeoutSeconds, 9_000_000_000)
+                    : 0
+                try await Task.sleep(nanoseconds: UInt64(boundedTimeout * 1_000_000_000))
                 throw SFTPRepositoryError.connectionClosed
             }
 
@@ -110,11 +130,9 @@ public final class LiveFileProviderRepositoryProvider: FileProviderRepositoryPro
     }
 
     private var candidateContainerURLs: [URL] {
-        guard
-            let containerURL = SharedContainerResolver(
-                groupIdentifier: appGroupIdentifier
-            ).containerURL
-        else {
+        guard let containerURL = containerURL ?? SharedContainerResolver(
+            groupIdentifier: appGroupIdentifier
+        ).containerURL else {
             return []
         }
         return [containerURL]

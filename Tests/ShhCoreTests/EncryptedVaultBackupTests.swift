@@ -66,6 +66,22 @@ final class EncryptedVaultBackupTests: XCTestCase {
         }
     }
 
+    func testVaultBackupPreservesOrderedSSHFallbackRoutes() async throws {
+        let routes = [
+            try SSHFallbackEndpoint(hostname: "backup-a.example.com", port: 2222),
+            try SSHFallbackEndpoint(hostname: "backup-b.example.com", port: 2200),
+        ]
+        let host = try Host(
+            name: "Multi-route", hostname: "primary.example.com", username: "user",
+            fallbackEndpoints: routes)
+        let snapshot = CatalogSnapshot(hosts: [host])
+        let passphrase = fixturePassphrase()
+        let backup = try service.exportBackup(
+            catalog: snapshot, passphrase: passphrase, options: testOptions)
+        let restored = try service.restoreBackup(backup: backup, passphrase: passphrase)
+        XCTAssertEqual(restored.catalog.hosts.first?.fallbackEndpoints, routes)
+    }
+
     func testVaultRoundTripEncryptionAndDecryption() async throws {
         let catalog = InMemoryCatalog(seedDemoData: true)
         let snapshot = await catalog.snapshot()
