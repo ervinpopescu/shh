@@ -510,8 +510,12 @@ struct HostDetailView: View {
         .task {
             bastionHops = await container.resolveBastionNames(for: host)
         }
-        .sheet(isPresented: $showEditor) { HostEditorView(existing: host).environmentObject(container) }
-        .sheet(isPresented: $showPortForwarding) { PortForwardingSheet().environmentObject(container) }
+        .sheet(isPresented: $showEditor) {
+            HostEditorView(existing: host).environmentObject(container)
+        }
+        .sheet(isPresented: $showPortForwarding) {
+            PortForwardingSheet().environmentObject(container)
+        }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             if !hostSessions.isEmpty {
                 HStack(spacing: 8) {
@@ -1273,9 +1277,11 @@ struct HostEditorView: View {
                             .foregroundStyle(.red)
                             .accessibilityIdentifier("host-editor-tmux-executable-path-error")
                     } else {
-                        Text("Leave blank to discover tmux from the SSH command PATH, then the remote login PATH.")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                        Text(
+                            "Leave blank to discover tmux from the SSH command PATH, then the remote login PATH."
+                        )
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                     }
                 }
                 Section("Image transfer") {
@@ -1347,11 +1353,11 @@ struct HostEditorView: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") { save() }
-.disabled(
-                        name.isEmpty || hostname.isEmpty || username.isEmpty
-                            || (connectionType == .proxyJump && bastionHops.isEmpty)
-                            || !isMoshPortRangeValid || tmuxPathValidationMessage != nil
-                    )
+                        .disabled(
+                            name.isEmpty || hostname.isEmpty || username.isEmpty
+                                || (connectionType == .proxyJump && bastionHops.isEmpty)
+                                || !isMoshPortRangeValid || tmuxPathValidationMessage != nil
+                        )
                         .accessibilityIdentifier("host-editor-save-button")
                 }
                 ToolbarItemGroup(placement: .keyboard) {
@@ -1572,6 +1578,7 @@ struct SessionView: View {
     @Environment(\.collapseSidebar) private var collapseSidebar
     @EnvironmentObject private var container: AppContainer
     @State private var command = ""
+    @State private var showingHerdrInbox = false
     @State private var pendingSnippet: Snippet?
     @State private var pendingApproval: PendingCommand?
     @State private var blockedCommand = ""
@@ -1648,32 +1655,25 @@ struct SessionView: View {
 
     var body: some View {
         applyingSessionLifecycle(to: sessionBodyContent)
+            .sheet(isPresented: $showingHerdrInbox) {
+                HerdrInboxView().environmentObject(container)
+            }
     }
 
     @ViewBuilder
     private var herdrAttentionBadge: some View {
-        if let sessionID = container.selectedSessionID {
-            let unread = container.unreadHerdrNotifications(for: sessionID)
-            if let latest = unread.first {
-                Button(action: {
-                    Task { await container.handleHerdrNotificationTap(latest.key) }
-                }) {
-                    Label(
-                        "\(unread.count)",
-                        systemImage: "bell.badge.fill"
-                    )
+        let summary = container.herdrInboxSummary
+        if summary.count > 0 {
+            Button {
+                showingHerdrInbox = true
+            } label: {
+                Label("\(summary.count)", systemImage: "bell.badge.fill")
                     .font(.caption2.bold())
-                    .foregroundStyle(
-                        unread.contains(where: { $0.kind == .blocked })
-                            ? .orange : .green
-                    )
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(
-                    "\(unread.count) Herdr agent alert\(unread.count == 1 ? "" : "s")"
-                )
-                .accessibilityIdentifier("herdr-attention-indicator")
+                    .foregroundStyle(summary.hasBlocked ? .orange : .green)
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("\(summary.count) actionable Herdr agents")
+            .accessibilityIdentifier("herdr-attention-indicator")
         }
     }
 
@@ -3980,6 +3980,7 @@ struct HerdrAgentCardView: View {
                 )
         )
         .accessibilityElement(children: .contain)
+        .accessibilityValue(isFocused ? "Focused" : "")
         .accessibilityIdentifier("herdr-agent-card-\(pane.id)")
     }
 
@@ -4802,7 +4803,9 @@ struct HerdrAgentCardsView: View {
                                 .font(.subheadline.weight(.semibold))
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 8)
-                                .background(Color.accentColor, in: RoundedRectangle(cornerRadius: 8))
+                                .background(
+                                    Color.accentColor, in: RoundedRectangle(cornerRadius: 8)
+                                )
                                 .foregroundStyle(.white)
                                 .appCompactHitTarget(
                                     isCompact: AppControlSizing.isCompact(horizontalSizeClass)
@@ -4835,13 +4838,16 @@ struct HerdrAgentCardsView: View {
                                     ],
                                     spacing: 12
                                 ) {
-                                    ForEach(workspace.panes) { pane in paneCard(pane, in: workspace) }
+                                    ForEach(workspace.panes) { pane in paneCard(pane, in: workspace)
+                                    }
                                 }
                             } else {
                                 VStack(
-                                    spacing: AppControlSizing.isCompact(horizontalSizeClass) ? 8 : 12
+                                    spacing: AppControlSizing.isCompact(horizontalSizeClass)
+                                        ? 8 : 12
                                 ) {
-                                    ForEach(workspace.panes) { pane in paneCard(pane, in: workspace) }
+                                    ForEach(workspace.panes) { pane in paneCard(pane, in: workspace)
+                                    }
                                 }
                             }
                         }
@@ -5006,9 +5012,8 @@ struct HerdrAgentCardsView: View {
         else { return }
         guard
             let workspace = container.herdrWorkspaces.first(where: { $0.id == target.workspaceID }),
-            let pane = workspace.panes.first(where: { $0.id == target.paneID })
+            workspace.panes.contains(where: { $0.id == target.paneID })
         else { return }
-        selectedOutputPane = container.herdrPaneTarget(for: pane)
         container.consumePendingHerdrNavigationTarget()
     }
     private var herdrStatusAccessibilityLabel: String {
@@ -5026,7 +5031,9 @@ struct SnippetsView: View {
     @State private var snippets: [Snippet] = []
     var body: some View {
         List(snippets) { snippet in
-            NavigationLink { SnippetEditor(snippet: snippet) } label: {
+            NavigationLink {
+                SnippetEditor(snippet: snippet)
+            } label: {
                 VStack(alignment: .leading) {
                     Text(snippet.name)
                     Text(snippet.body)
@@ -5413,7 +5420,7 @@ struct SettingsView: View {
                         + "Speech voice active. Full Mosh SSP encryption and physical device "
                         + "TestFlight validation pending."
                 )
-                    .font(.caption)
+                .font(.caption)
             }
             Section("Live Activities") {
                 Text(

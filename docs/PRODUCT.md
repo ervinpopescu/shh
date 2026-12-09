@@ -53,7 +53,13 @@ its simulator App Group snapshot and credentials are available.
   forms.
 - **Herdr:** named persistent-session discovery and selection, workspace creation,
   pane splitting, command dispatch, polling, state parsing, output inspection,
-  and remembered workspace targets. Tapping a workspace focuses it in the
+  and remembered workspace targets. The terminal alert badge and session
+  switcher open an inbox of currently connected runtimes' blocked and completed
+  panes, grouped by attention status and ordered newest first. Opening a pane
+  acknowledges its unread alert without removing a still-blocked pane; stale,
+  disconnected, and closed runtimes are not shown as live. If an inbox target
+  disappears, Shh explains why and does not route to a different pane. Tapping a
+  workspace focuses it in the
   selected remote Herdr session. If its terminal UI is not already open, use
   **Open Herdr in Terminal** from an SSH shell prompt. The default Herdr
   context omits `--session`; named contexts use the root-level `--session`

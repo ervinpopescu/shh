@@ -9,11 +9,15 @@ extension CGRect {
 
 extension XCTestCase {
     @discardableResult
-    func launchDemoApp(teardownCaptureName: String? = nil) -> XCUIApplication {
+    func launchDemoApp(
+        teardownCaptureName: String? = nil,
+        launchEnvironment: [String: String] = [:]
+    ) -> XCUIApplication {
         continueAfterFailure = false
         let app = XCUIApplication()
         app.launchArguments = ["--demo"]
         app.launchEnvironment["SHH_DEMO_MODE"] = "1"
+        launchEnvironment.forEach { app.launchEnvironment[$0.key] = $0.value }
         if let teardownCaptureName {
             addTeardownBlock { [weak self] in
                 guard let self, app.state != .notRunning else { return }
