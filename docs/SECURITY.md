@@ -65,6 +65,10 @@ Relevant implementation and tests include `Sources/ShhCore/Services.swift`,
 - Voice transcription always appears in an editable preview and never executes
   automatically. Terminal accessory controls preserve exact escape sequences,
   UTF-8 input, bracketed paste, and Ctrl+Space NUL behavior.
+- Optional Pi question cards are restricted to the explicit `shh_ask` tool.
+  The phone sends only validated opaque IDs and an integer option index in a
+  fixed bridge command; question and option text are displayed as untrusted data
+  and never interpolated into shell commands, persisted, logged, or notified.
 - Remote output is displayed as data. Error mapping avoids exposing unrelated
   credential or filesystem details through user-facing transport failures.
 

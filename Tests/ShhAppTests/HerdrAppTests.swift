@@ -5,6 +5,52 @@ import XCTest
 import ShhCore
 import ShhTerminal
 
+private actor DeferredPiQuestionResult {
+    private var continuation: CheckedContinuation<SSHCommandResult, Never>?
+    private var started: CheckedContinuation<Void, Never>?
+    private var hasEntered = false
+
+    func wait() async -> SSHCommandResult {
+        guard !hasEntered else { return SSHCommandResult(exitCode: 1, stdout: "") }
+        hasEntered = true
+        return await withCheckedContinuation { continuation in
+            self.continuation = continuation
+            started?.resume()
+            started = nil
+        }
+    }
+
+    func waitUntilStarted() async {
+        guard !hasEntered else { return }
+        await withCheckedContinuation { started = $0 }
+    }
+
+    func resume(with result: SSHCommandResult) {
+        continuation?.resume(returning: result)
+        continuation = nil
+    }
+}
+
+private actor PiQuestionCommandCounter {
+    private var answerCount = 0
+
+    func recordAnswer() { answerCount += 1 }
+    func answers() -> Int { answerCount }
+}
+
+private actor PiQuestionConnectionSequence {
+    private var connections: [MockSSHConnection]
+
+    init(_ connections: [MockSSHConnection]) {
+        self.connections = connections
+    }
+
+    func next() -> MockSSHConnection {
+        connections.removeFirst()
+    }
+}
+
+
 private final class SpyHerdrNotificationDeliverer: HerdrNotificationDelivering, @unchecked Sendable {
     private let lock = NSLock()
     var status: HerdrNotificationAuthorizationStatus = .authorized
@@ -83,6 +129,354 @@ private actor HerdrResponseGate {
 @MainActor
 final class HerdrAppTests: XCTestCase {
     // MARK: - 1. Herdr Probe & Discovery
+    func testPiQuestionBridgeDemoFlowAndClearsAfterAnswer() async throws {
+        let container = AppContainer.demo()
+        let challenge = HostKeyChallenge(
+            hostname: "demo.local", port: 22, algorithm: "ssh-ed25519",
+            fingerprint: "SHA256:demo-fingerprint")
+        await container.trustStore.save(challenge)
+        let host = try Host(name: "Pi demo", hostname: "demo.local", username: "dev")
+        await container.connect(to: host)
+        await container.refreshHerdrState()
+
+        let pane = try XCTUnwrap(container.herdrWorkspaces.first?.panes.first)
+        let target = try XCTUnwrap(container.herdrPaneTarget(for: pane))
+        let instance = DemoSSHConnection.demoPiInstanceID
+        XCTAssertTrue(container.linkPi(instance: instance, to: target))
+        await container.refreshPiQuestion(for: target)
+        let request = try XCTUnwrap(container.piQuestion(for: target))
+        XCTAssertEqual(request.question, "Which demo answer should reach Pi?")
+        XCTAssertTrue(container.isPiLinked(for: target))
+        let card = PiQuestionCard(target: target, request: request).environmentObject(container)
+        let cardSize = UIHostingController(rootView: card).sizeThatFits(
+            in: CGSize(width: 393, height: 600))
+        XCTAssertGreaterThan(cardSize.width, 0)
+        XCTAssertGreaterThan(cardSize.height, 0)
+
+        let accepted = await container.answerPiQuestion(
+            for: target, request: request, index: 1)
+        XCTAssertTrue(accepted)
+        XCTAssertNil(container.piQuestion(for: target))
+        await container.closeSession(id: try XCTUnwrap(container.selectedSessionID))
+        XCTAssertFalse(container.isPiLinked(for: target))
+    }
+
+    func testPiQuestionLinkSurvivesSelectingAnotherSSHRuntime() async throws {
+        let container = AppContainer.demo()
+        let first = try Host(name: "Pi first", hostname: "demo.local", username: "dev")
+        let second = try Host(name: "Pi second", hostname: "pi-second.test", username: "dev")
+        for host in [first, second] {
+            await container.trustStore.save(
+                HostKeyChallenge(
+                    hostname: host.hostname, port: host.port, algorithm: "ssh-ed25519",
+                    fingerprint: host.hostname == "demo.local"
+                        ? "SHA256:demo-fingerprint" : "SHA256:\(host.hostname)"))
+        }
+        await container.connect(to: first)
+        await container.refreshHerdrState()
+        let firstPane = try XCTUnwrap(container.herdrWorkspaces.first?.panes.first)
+        let firstTarget = try XCTUnwrap(container.herdrPaneTarget(for: firstPane))
+        XCTAssertTrue(
+            container.linkPi(instance: String(repeating: "a", count: 16), to: firstTarget))
+        let firstSessionID = try XCTUnwrap(container.selectedSessionID)
+
+        await container.connect(to: second)
+        let secondSessionID = try XCTUnwrap(container.selectedSessionID)
+        container.selectSession(id: firstSessionID)
+        let selectedPane = try XCTUnwrap(container.herdrWorkspaces.first?.panes.first)
+        let selectedTarget = try XCTUnwrap(container.herdrPaneTarget(for: selectedPane))
+        XCTAssertTrue(container.isPiLinked(for: selectedTarget))
+        await container.closeSession(id: firstSessionID)
+        await container.closeSession(id: secondSessionID)
+    }
+
+    func testPiQuestionStatusFromOldLinkCannotRestoreAStaleCard() async throws {
+        let mock = MockSSHConnection()
+        let transport = ControllableTransport()
+        transport.onConnect = { _ in mock }
+        mock.onExecuteCommand = { command in
+            switch command {
+            case HerdrCommand.probe():
+                return SSHCommandResult(exitCode: 0, stdout: "herdr 0.9.5\n")
+            case "herdr workspace list":
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: #"{"workspaces":[{"workspace_id":"ws","label":"Workspace","cwd":"/"}]}"#)
+            case "herdr pane list":
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout: #"{"panes":[{"pane_id":"pane","workspace_id":"ws","label":"Pane","state":"idle"}]}"#)
+            default:
+                return SSHCommandResult(exitCode: 1, stdout: "")
+            }
+        }
+        let container = AppContainer(
+            transport: transport,
+            reachabilityMonitor: MockReachabilityMonitor(isReachable: true))
+        let host = try Host(name: "Pi race host", hostname: "pi-race.test", username: "user")
+        await container.connect(to: host)
+        await container.refreshHerdrState()
+        let pane = try XCTUnwrap(container.herdrWorkspaces.first?.panes.first)
+        let target = try XCTUnwrap(container.herdrPaneTarget(for: pane))
+        let oldInstance = String(repeating: "a", count: 16)
+        let newInstance = String(repeating: "b", count: 16)
+        XCTAssertTrue(container.linkPi(instance: oldInstance, to: target))
+        let deferred = DeferredPiQuestionResult()
+        mock.onExecuteCommand = { command in
+            guard command.hasPrefix("shh-pi-bridge status ") else {
+                return SSHCommandResult(exitCode: 1, stdout: "")
+            }
+            return await deferred.wait()
+        }
+
+        let refresh = Task { await container.refreshPiQuestion(for: target) }
+        await deferred.waitUntilStarted()
+        XCTAssertTrue(container.linkPi(instance: newInstance, to: target))
+        let status =
+            #"{"v":1,"instance":"\#(oldInstance)","request":{"id":"\#(String(repeating: "q", count: 16))","question":"Stale","options":["A","B"]}}"#
+        await deferred.resume(with: SSHCommandResult(exitCode: 0, stdout: status))
+        await refresh.value
+
+        XCTAssertTrue(container.isPiLinked(for: target))
+        XCTAssertNil(container.piQuestion(for: target))
+        XCTAssertNil(container.piQuestionError(for: target))
+
+        let cancellationGate = DeferredPiQuestionResult()
+        mock.onExecuteCommand = { _ in await cancellationGate.wait() }
+        let cancelledRefresh = Task { await container.refreshPiQuestion(for: target) }
+        await cancellationGate.waitUntilStarted()
+        cancelledRefresh.cancel()
+        let currentStatus =
+            #"{"v":1,"instance":"\#(newInstance)","request":{"id":"\#(String(repeating: "r", count: 16))","question":"Cancelled","options":["A","B"]}}"#
+        await cancellationGate.resume(
+            with: SSHCommandResult(exitCode: 0, stdout: currentStatus))
+        await cancelledRefresh.value
+        XCTAssertNil(container.piQuestion(for: target))
+        await container.closeSession(id: try XCTUnwrap(container.selectedSessionID))
+    }
+
+    func testPiSubmissionSettlesWhileAnotherSSHSessionIsSelected() async throws {
+        let firstConnection = MockSSHConnection()
+        let secondConnection = MockSSHConnection()
+        let connections = PiQuestionConnectionSequence([firstConnection, secondConnection])
+        let transport = ControllableTransport()
+        transport.onConnect = { _ in await connections.next() }
+        firstConnection.onExecuteCommand = { command in
+            switch command {
+            case HerdrCommand.probe():
+                return SSHCommandResult(exitCode: 0, stdout: "herdr 0.9.5\n")
+            case "herdr workspace list":
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout:
+                        #"{"workspaces":[{"workspace_id":"ws","label":"Workspace","cwd":"/"}]}"#
+                )
+            case "herdr pane list":
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout:
+                        #"{"panes":[{"pane_id":"pane","workspace_id":"ws","label":"Pane","state":"idle"}]}"#
+                )
+            default:
+                return SSHCommandResult(exitCode: 1, stdout: "")
+            }
+        }
+        let container = AppContainer(
+            transport: transport,
+            reachabilityMonitor: MockReachabilityMonitor(isReachable: true))
+        let firstHost = try Host(
+            name: "Pi submission", hostname: "pi-submit.test", username: "user")
+        let secondHost = try Host(
+            name: "Other session", hostname: "other.test", username: "user")
+        await container.connect(to: firstHost)
+        await container.refreshHerdrState()
+        let pane = try XCTUnwrap(container.herdrWorkspaces.first?.panes.first)
+        let target = try XCTUnwrap(container.herdrPaneTarget(for: pane))
+        let instance = String(repeating: "i", count: 16)
+        let requestID = String(repeating: "r", count: 16)
+        XCTAssertTrue(container.linkPi(instance: instance, to: target))
+        let pendingStatus =
+            #"{"v":1,"instance":"\#(instance)","request":{"id":"\#(requestID)","question":"Choose","options":["A","B"]}}"#
+        firstConnection.onExecuteCommand = { command in
+            if command.contains(" status ") {
+                return SSHCommandResult(exitCode: 0, stdout: pendingStatus)
+            }
+            return SSHCommandResult(exitCode: 1, stdout: "")
+        }
+        await container.refreshPiQuestion(for: target)
+        let request = try XCTUnwrap(container.piQuestion(for: target))
+        let submit = DeferredPiQuestionResult()
+        firstConnection.onExecuteCommand = { command in
+            if command.contains(" answer ") { return await submit.wait() }
+            return SSHCommandResult(exitCode: 1, stdout: "")
+        }
+        let answer = Task {
+            await container.answerPiQuestion(for: target, request: request, index: 1)
+        }
+        await submit.waitUntilStarted()
+        let firstSessionID = try XCTUnwrap(container.selectedSessionID)
+        await container.connect(to: secondHost)
+        XCTAssertNotEqual(container.selectedSessionID, firstSessionID)
+
+        await submit.resume(
+            with: SSHCommandResult(exitCode: 0, stdout: #"{"v":1,"result":"accepted"}"#))
+        let accepted = await answer.value
+        XCTAssertTrue(accepted)
+        container.selectSession(id: firstSessionID)
+        let restoredPane = try XCTUnwrap(container.herdrWorkspaces.first?.panes.first)
+        let restoredTarget = try XCTUnwrap(container.herdrPaneTarget(for: restoredPane))
+        XCTAssertNil(container.piQuestion(for: restoredTarget))
+        XCTAssertFalse(
+            container.isPiQuestionSubmitting(for: restoredTarget, requestID: request.id))
+        await container.closeSession(id: firstSessionID)
+        await container.closeSession(id: try XCTUnwrap(container.selectedSessionID))
+    }
+
+    func testAnswerLocksCardAndRejectsAnOlderSampledStatus() async throws {
+        let mock = MockSSHConnection()
+        let replacement = MockSSHConnection()
+        let connections = PiQuestionConnectionSequence([mock, replacement])
+        let transport = ControllableTransport()
+        transport.onConnect = { _ in await connections.next() }
+        mock.onExecuteCommand = { command in
+            switch command {
+            case HerdrCommand.probe():
+                return SSHCommandResult(exitCode: 0, stdout: "herdr 0.9.5\n")
+            case "herdr workspace list":
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout:
+                        #"{"workspaces":[{"workspace_id":"ws","label":"Workspace","cwd":"/"}]}"#
+                )
+            case "herdr pane list":
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout:
+                        #"{"panes":[{"pane_id":"pane","workspace_id":"ws","label":"Pane","state":"idle"}]}"#
+                )
+            default:
+                return SSHCommandResult(exitCode: 1, stdout: "")
+            }
+        }
+        replacement.onExecuteCommand = { command in
+            switch command {
+            case HerdrCommand.probe():
+                return SSHCommandResult(exitCode: 0, stdout: "herdr 0.9.5\n")
+            case "herdr workspace list":
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout:
+                        #"{"workspaces":[{"workspace_id":"ws","label":"Workspace","cwd":"/"}]}"#
+                )
+            case "herdr pane list":
+                return SSHCommandResult(
+                    exitCode: 0,
+                    stdout:
+                        #"{"panes":[{"pane_id":"pane","workspace_id":"ws","label":"Pane","state":"idle"}]}"#
+                )
+            default:
+                return SSHCommandResult(exitCode: 1, stdout: "")
+            }
+        }
+        let container = AppContainer(
+            transport: transport,
+            reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
+            reconnectCoordinator: ReconnectCoordinator(
+                maxAttempts: 1, clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter))
+        let host = try Host(
+            name: "Pi submission race", hostname: "pi-submit.test", username: "user")
+        await container.connect(to: host)
+        await container.refreshHerdrState()
+        let pane = try XCTUnwrap(container.herdrWorkspaces.first?.panes.first)
+        let target = try XCTUnwrap(container.herdrPaneTarget(for: pane))
+        let instance = String(repeating: "i", count: 16)
+        let requestID = String(repeating: "r", count: 16)
+        XCTAssertTrue(container.linkPi(instance: instance, to: target))
+        let pendingStatus =
+            #"{"v":1,"instance":"\#(instance)","request":{"id":"\#(requestID)","question":"Choose","options":["A","B"]}}"#
+        mock.onExecuteCommand = { _ in SSHCommandResult(exitCode: 0, stdout: pendingStatus) }
+        await container.refreshPiQuestion(for: target)
+        let request = try XCTUnwrap(container.piQuestion(for: target))
+
+        let oldStatus = DeferredPiQuestionResult()
+        let submit = DeferredPiQuestionResult()
+        let counter = PiQuestionCommandCounter()
+        mock.onExecuteCommand = { command in
+            if command.contains(" status ") { return await oldStatus.wait() }
+            if command.contains(" answer ") {
+                await counter.recordAnswer()
+                return await submit.wait()
+            }
+            return SSHCommandResult(exitCode: 1, stdout: "")
+        }
+        let polling = Task { await container.refreshPiQuestion(for: target) }
+        await oldStatus.waitUntilStarted()
+        XCTAssertTrue(container.linkPi(instance: instance, to: target))
+        let answer = Task {
+            await container.answerPiQuestion(for: target, request: request, index: 1)
+        }
+        await submit.waitUntilStarted()
+        XCTAssertTrue(container.isPiQuestionSubmitting(for: target, requestID: request.id))
+        let secondAnswer = await container.answerPiQuestion(for: target, request: request, index: 0)
+        XCTAssertFalse(secondAnswer)
+        let submittedAnswerCount = await counter.answers()
+        XCTAssertEqual(submittedAnswerCount, 1)
+
+        await submit.resume(
+            with: SSHCommandResult(exitCode: 0, stdout: #"{"v":1,"result":"accepted"}"#))
+        let accepted = await answer.value
+        XCTAssertTrue(accepted)
+        XCTAssertNil(container.piQuestion(for: target))
+        await oldStatus.resume(with: SSHCommandResult(exitCode: 0, stdout: pendingStatus))
+        await polling.value
+        XCTAssertNil(container.piQuestion(for: target))
+
+        mock.onExecuteCommand = { _ in SSHCommandResult(exitCode: 0, stdout: pendingStatus) }
+        await container.refreshPiQuestion(for: target)
+        let staleRequest = try XCTUnwrap(container.piQuestion(for: target))
+        mock.onExecuteCommand = { command in
+            if command.contains(" answer ") {
+                return SSHCommandResult(exitCode: 0, stdout: #"{"v":1,"result":"stale"}"#)
+            }
+            return SSHCommandResult(
+                exitCode: 0, stdout: #"{"v":1,"instance":"\#(instance)","request":null}"#)
+        }
+        let staleAccepted = await container.answerPiQuestion(
+            for: target, request: staleRequest, index: 0)
+        XCTAssertFalse(staleAccepted)
+        XCTAssertNil(container.piQuestion(for: target))
+        XCTAssertNotNil(container.piQuestionError(for: target))
+
+        mock.onExecuteCommand = { _ in SSHCommandResult(exitCode: 0, stdout: pendingStatus) }
+        await container.refreshPiQuestion(for: target)
+        let ambiguousRequest = try XCTUnwrap(container.piQuestion(for: target))
+        mock.onExecuteCommand = { command in
+            if command.contains(" answer ") { throw TransportError.timeout }
+            return SSHCommandResult(
+                exitCode: 0, stdout: #"{"v":1,"instance":"\#(instance)","request":null}"#)
+        }
+        let ambiguousAccepted = await container.answerPiQuestion(
+            for: target, request: ambiguousRequest, index: 1)
+        XCTAssertFalse(ambiguousAccepted)
+        XCTAssertNil(container.piQuestion(for: target))
+        XCTAssertNotNil(container.piQuestionError(for: target))
+        mock.emit(.error(TransportError.networkUnavailable))
+        for _ in 0..<100
+        where container.activeSession?.state != .connected
+            || (container.connection as AnyObject?) !== replacement
+        {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertEqual(container.activeSession?.state, .connected)
+        XCTAssertTrue((container.connection as AnyObject?) === replacement)
+        await container.refreshHerdrState()
+        let replacementPane = try XCTUnwrap(container.herdrWorkspaces.first?.panes.first)
+        let replacementTarget = try XCTUnwrap(container.herdrPaneTarget(for: replacementPane))
+        XCTAssertEqual(replacementPane.id, pane.id)
+        XCTAssertFalse(container.isPiLinked(for: replacementTarget))
+        await container.closeSession(id: try XCTUnwrap(container.selectedSessionID))
+    }
+
     func testHerdrProbeSuccess() async throws {
         let mock = MockSSHConnection()
         let transport = ControllableTransport()
