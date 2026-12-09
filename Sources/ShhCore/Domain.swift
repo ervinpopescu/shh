@@ -769,6 +769,7 @@ public struct PortForwardingProfile: Identifiable, Codable, Hashable, Sendable {
 public enum ForwardingStatus: Codable, Hashable, Sendable {
     case starting
     case active
+    case stopping
     case paused
     case failed(reason: String)
     case stopped

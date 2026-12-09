@@ -69,7 +69,7 @@ struct ForwardingStatusPill: View {
         switch status {
         case .active:
             Circle().fill(Color.green).frame(width: 6, height: 6)
-        case .starting:
+        case .starting, .stopping:
             ProgressView().controlSize(.mini)
         case .paused:
             Circle().fill(Color.orange).frame(width: 6, height: 6)
@@ -84,6 +84,7 @@ struct ForwardingStatusPill: View {
         switch status {
         case .active: return "Active"
         case .starting: return "Starting"
+        case .stopping: return "Stopping"
         case .paused: return "Paused"
         case .stopped: return "Stopped"
         case .failed: return "Failed"
@@ -93,7 +94,7 @@ struct ForwardingStatusPill: View {
     private var statusColor: Color {
         switch status {
         case .active: return .green
-        case .starting: return .blue
+        case .starting, .stopping: return .blue
         case .paused: return .orange
         case .stopped: return .secondary
         case .failed: return .red
@@ -357,11 +358,13 @@ struct PortForwardingRuleEditorSheet: View {
 
 struct PortForwardingRuleRow: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    @EnvironmentObject private var container: AppContainer
     let rule: PortForwardingRule
     let liveState: ForwardingSessionState?
     let isConnected: Bool
     let onStart: () -> Void
     let onStop: () -> Void
+    let onPreview: (ForwardingWebPreview) -> Void
 
     private var isCompact: Bool { AppControlSizing.isCompact(horizontalSizeClass) }
 
@@ -421,8 +424,22 @@ struct PortForwardingRuleRow: View {
             // Action control
             if isConnected {
                 HStack {
+                    if let preview = webPreviewTarget {
+                        Button("Open Web Preview") {
+                            onPreview(preview)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .accessibilityIdentifier("open-web-preview-\(rule.id)")
+                    }
                     Spacer()
-                    if isRunning {
+                    if effectiveStatus == .stopping {
+                        Button("Stopping…") {}
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(true)
+                            .accessibilityLabel("Stopping forwarder \(rule.name)")
+                    } else if isRunning {
                         Button("Stop", role: .destructive) {
                             onStop()
                         }
@@ -464,6 +481,15 @@ struct PortForwardingRuleRow: View {
         effectiveStatus == .active || effectiveStatus == .starting
     }
 
+    private var webPreviewTarget: ForwardingWebPreview? {
+        guard isConnected, isRunning,
+            ForwardingWebPreview.hasLiveListener(using: container.portForwardingManager),
+            let liveState,
+            let runtimeID = container.activeSession?.id
+        else { return nil }
+        return ForwardingWebPreview(rule: rule, session: liveState, runtimeID: runtimeID)
+    }
+
     private func trafficString(sent: Int64, recv: Int64) -> String {
         let sentStr = ByteCountFormatter.string(fromByteCount: sent, countStyle: .file)
         let recvStr = ByteCountFormatter.string(fromByteCount: recv, countStyle: .file)
@@ -479,6 +505,7 @@ struct PortForwardingSheet: View {
 
     @State private var showingAddRule = false
     @State private var ruleToEdit: PortForwardingRule? = nil
+    @State private var webPreview: ForwardingWebPreview?
     @State private var pendingNonLoopbackApprovalRule: PortForwardingRule? = nil
 
     private var isConnected: Bool {
@@ -551,7 +578,8 @@ struct PortForwardingSheet: View {
                                     },
                                     onStop: {
                                         Task { await container.stopForwarding(ruleID: rule.id) }
-                                    }
+                                    },
+                                    onPreview: { webPreview = $0 }
                                 )
                                 .contextMenu {
                                     Button("Edit") {
@@ -633,6 +661,10 @@ struct PortForwardingSheet: View {
                     )
                 }
             }
+        }
+        .sheet(item: $webPreview) { preview in
+            ForwardingWebPreviewSheet(preview: preview)
+                .environmentObject(container)
         }
         .editorSheetPresentation()
     }

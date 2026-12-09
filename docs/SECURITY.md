@@ -122,7 +122,11 @@ The relevant code is under `App/FileProviderManagerHelper.swift`,
 The manifest sets tracking to false and has no collected data types. The app
 also declares local-network access for `_ssh._tcp`, microphone and speech
 usage descriptions for explicit voice features, and non-exempt encryption in
-`project.yml`.
+`project.yml`. `NSAllowsLocalNetworking` permits the app's HTTP preview of
+explicit loopback forwarding listeners without weakening ATS for general
+Internet hosts. The preview uses a nonpersistent `WKWebView` store, restricts
+main-frame navigation and redirects to the exact listener origin, rejects
+new windows and downloads, and does not bypass TLS validation.
 
 `App/Shh.entitlements` and
 `FileProviderExtension/ShhFileProvider.entitlements` declare the shared App
