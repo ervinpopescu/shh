@@ -194,6 +194,7 @@ build device="iphone" udid="":
         -destination "$destination" \
         -derivedDataPath "{{ derived_data }}" \
         -skipPackagePluginValidation \
+        COMPILATION_CACHE_ENABLE_CACHING=YES \
         "${signing[@]}"
 
 # Build and run the full app test scheme on one selected simulator.
@@ -212,7 +213,7 @@ test device="iphone" udid="":
     result="tmp/e2e/$(date -u +%Y%m%dT%H%M%SZ)-$device-tests-$$.xcresult"
     destination="platform=iOS Simulator,id=$target"
     xcodegen generate --spec project.yml >/dev/null
-    bin/xcodebuild-locked build-for-testing -project "{{ project }}" -scheme "{{ test_scheme }}" -destination "$destination" -derivedDataPath "{{ derived_data }}" -skipPackagePluginValidation -enableCodeCoverage YES CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED="{{ signing_required }}" CODE_SIGN_IDENTITY="{{ signing_identity }}"
+    bin/xcodebuild-locked build-for-testing -project "{{ project }}" -scheme "{{ test_scheme }}" -destination "$destination" -derivedDataPath "{{ derived_data }}" -skipPackagePluginValidation -enableCodeCoverage YES COMPILATION_CACHE_ENABLE_CACHING=YES CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED="{{ signing_required }}" CODE_SIGN_IDENTITY="{{ signing_identity }}"
     bin/xcodebuild-locked test-without-building -project "{{ project }}" -scheme "{{ test_scheme }}" -destination "$destination" -derivedDataPath "{{ derived_data }}" -skipPackagePluginValidation -resultBundlePath "$result" -enableCodeCoverage YES
     echo "Result bundle: $result"
 
@@ -228,7 +229,7 @@ test-focused test="ShhAppTests/AppContainerTests" device="iphone" udid="":
     mkdir -p "{{ derived_data }}" tmp/e2e
     result="tmp/e2e/$(date -u +%Y%m%dT%H%M%SZ)-focused-$$.xcresult"
     xcodegen generate --spec project.yml >/dev/null
-    bin/xcodebuild-locked test -project "{{ project }}" -scheme "{{ test_scheme }}" -destination "platform=iOS Simulator,id=$target" -derivedDataPath "{{ derived_data }}" -skipPackagePluginValidation -only-testing:"$test" -resultBundlePath "$result" -enableCodeCoverage YES
+    bin/xcodebuild-locked test -project "{{ project }}" -scheme "{{ test_scheme }}" -destination "platform=iOS Simulator,id=$target" -derivedDataPath "{{ derived_data }}" -skipPackagePluginValidation -only-testing:"$test" -resultBundlePath "$result" -enableCodeCoverage YES COMPILATION_CACHE_ENABLE_CACHING=YES
     echo "Result bundle: $result"
 
 # CI-equivalent host, generic-device, and iPhone/iPad simulator validation.
@@ -239,8 +240,8 @@ ci:
     just generate
     export DEVELOPER_DIR="{{ xcode_developer_dir }}"
     mkdir -p "{{ derived_data }}"
-    bin/xcodebuild-locked build -project "{{ project }}" -scheme "{{ app_scheme }}" -destination 'generic/platform=iOS' -derivedDataPath "{{ derived_data }}" -skipPackagePluginValidation CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO
-    bin/xcodebuild-locked build -project "{{ project }}" -scheme ShhFileProvider -destination 'generic/platform=iOS' -derivedDataPath "{{ derived_data }}" -skipPackagePluginValidation CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO
+    bin/xcodebuild-locked build -project "{{ project }}" -scheme "{{ app_scheme }}" -destination 'generic/platform=iOS' -derivedDataPath "{{ derived_data }}" -skipPackagePluginValidation COMPILATION_CACHE_ENABLE_CACHING=YES CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO
+    bin/xcodebuild-locked build -project "{{ project }}" -scheme ShhFileProvider -destination 'generic/platform=iOS' -derivedDataPath "{{ derived_data }}" -skipPackagePluginValidation COMPILATION_CACHE_ENABLE_CACHING=YES CODE_SIGNING_ALLOWED=NO CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO
     Tests/verify-app-icon.sh "{{ derived_data }}/Build/Products/Debug-iphoneos/Shh.app"
     Tests/verify-audio-permissions.sh "{{ derived_data }}/Build/Products/Debug-iphoneos/Shh.app"
     just test iphone

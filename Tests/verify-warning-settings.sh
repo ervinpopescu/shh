@@ -24,20 +24,25 @@ if ! swift package dump-package --package-path "$repo_root" | jq -e '
   exit 1
 fi
 
-xcodebuild_args=(
-  -project "$project"
-  -alltargets
-  -configuration Debug
-  -skipPackagePluginValidation
-  -skipPackageUpdates
-  -showBuildSettings
-)
-if [[ -n "${DERIVED_DATA_PATH:-}" ]]; then
-  # xcodebuild rejects -derivedDataPath without -scheme, so point -alltargets at SourcePackages directly.
-  xcodebuild_args+=(-clonedSourcePackagesDirPath "$DERIVED_DATA_PATH/SourcePackages")
-fi
+if [[ -n "${BUILD_SETTINGS_FILE:-}" ]]; then
+  [[ -f "$BUILD_SETTINGS_FILE" ]] || { echo "BUILD_SETTINGS_FILE not found: $BUILD_SETTINGS_FILE" >&2; exit 1; }
+  all_settings=$(<"$BUILD_SETTINGS_FILE")
+else
+  xcodebuild_args=(
+    -project "$project"
+    -alltargets
+    -configuration Debug
+    -skipPackagePluginValidation
+    -skipPackageUpdates
+    -showBuildSettings
+  )
+  if [[ -n "${DERIVED_DATA_PATH:-}" ]]; then
+    # xcodebuild rejects -derivedDataPath without -scheme, so point -alltargets at SourcePackages directly.
+    xcodebuild_args+=(-clonedSourcePackagesDirPath "$DERIVED_DATA_PATH/SourcePackages")
+  fi
 
-all_settings=$(xcodebuild "${xcodebuild_args[@]}" 2>/dev/null)
+  all_settings=$(xcodebuild "${xcodebuild_args[@]}" 2>/dev/null)
+fi
 
 for target in Shh ShhFileProvider ShhCoreTests ShhSSHTests ShhTerminalTests ShhVoiceTests ShhAppTests; do
   settings=$(awk -v target="$target" '
