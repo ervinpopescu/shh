@@ -4494,9 +4494,44 @@ struct HerdrCreateWorkspaceSheet: View {
     }
 }
 
+struct PiQuestionCard: View {
+    @EnvironmentObject private var container: AppContainer
+    let target: HerdrPaneTarget
+    let request: PiQuestionRequest
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(request.question)
+                .font(.subheadline)
+                .textSelection(.enabled)
+            ForEach(Array(request.options.enumerated()), id: \.offset) { index, option in
+                Button {
+                    Task {
+                        _ = await container.answerPiQuestion(
+                            for: target, request: request, index: index)
+                    }
+                } label: {
+                    Text(option)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .disabled(container.isPiQuestionSubmitting(for: target, requestID: request.id))
+                .buttonStyle(.bordered)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(uiColor: .tertiarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("pi-question-\(target.pane.id)")
+    }
+}
+
 struct HerdrAgentCardsView: View {
     @EnvironmentObject private var container: AppContainer
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     var isStandalone: Bool = false
 
@@ -4512,9 +4547,48 @@ struct HerdrAgentCardsView: View {
     @State private var showSessionPicker = false
     @State private var isSwitchingSession = false
     @State private var sessionSwitchGeneration: UInt64 = 0
+    @State private var piLinkTarget: HerdrPaneTarget?
+    @State private var piInstanceInput = ""
+    @State private var piPollingTask: Task<Void, Never>?
+    @State private var visiblePiPaneIDs: Set<String> = []
 
     var body: some View {
         containerView
+            .alert(
+                "Link Pi instance",
+                isPresented: Binding(
+                    get: { piLinkTarget != nil },
+                    set: {
+                        if !$0 {
+                            piLinkTarget = nil
+                            piInstanceInput = ""
+                        }
+                    }
+                )
+            ) {
+                TextField("Instance ID from /shh-link", text: $piInstanceInput)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                Button("Link") {
+                    if let target = piLinkTarget {
+                        if container.linkPi(instance: piInstanceInput, to: target) {
+                            Task { await container.refreshPiQuestion(for: target) }
+                        } else {
+                            container.setPiQuestionLinkError(
+                                "Invalid Pi instance ID. The terminal question remains available.",
+                                for: target)
+                        }
+                    }
+                    piLinkTarget = nil
+                    piInstanceInput = ""
+                }
+                Button("Cancel", role: .cancel) {
+                    piLinkTarget = nil
+                    piInstanceInput = ""
+                }
+            } message: {
+                Text("Run /shh-link in the Pi terminal and paste its ID.")
+            }
             .confirmationDialog("Open Herdr in terminal?", isPresented: $showAttachConfirmation) {
                 Button("Open Herdr") {
                     guard let context = attachContext else { return }
@@ -4541,6 +4615,7 @@ struct HerdrAgentCardsView: View {
                     .environmentObject(container)
             }
             .onAppear {
+                startPiQuestionPolling()
                 if container.activeSession?.state == .connected {
                     initialLoadTask?.cancel()
                     initialLoadTask = Task {
@@ -4558,8 +4633,22 @@ struct HerdrAgentCardsView: View {
             .onDisappear {
                 initialLoadTask?.cancel()
                 initialLoadTask = nil
+                piPollingTask?.cancel()
+                piPollingTask = nil
+                visiblePiPaneIDs.removeAll()
                 container.stopHerdrPolling()
                 container.clearHerdrActionError()
+            }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .active {
+                    startPiQuestionPolling()
+                } else {
+                    piPollingTask?.cancel()
+                    piPollingTask = nil
+                }
+            }
+            .onChange(of: visiblePiPaneIDs) { _, _ in
+                startPiQuestionPolling()
             }
             .onChange(of: container.pendingHerdrNavigationTarget) { _, _ in
                 routePendingNavigationTargetIfReady()
@@ -4817,35 +4906,23 @@ struct HerdrAgentCardsView: View {
             } else {
                 ForEach(container.herdrWorkspaces) { workspace in
                     Section {
-                        VStack(
-                            alignment: .leading,
-                            spacing: AppControlSizing.isCompact(horizontalSizeClass) ? 8 : 12
-                        ) {
-                            workspaceHeader(workspace)
-
-                            // Panes Layout
-                            if workspace.panes.isEmpty {
-                                Text("No agent panes in this workspace.")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            } else if horizontalSizeClass == .regular {
-                                LazyVGrid(
-                                    columns: [
-                                        GridItem(.adaptive(minimum: 300, maximum: 500), spacing: 12)
-                                    ],
-                                    spacing: 12
-                                ) {
-                                    ForEach(workspace.panes) { pane in paneCard(pane, in: workspace) }
-                                }
-                            } else {
-                                VStack(
-                                    spacing: AppControlSizing.isCompact(horizontalSizeClass) ? 8 : 12
-                                ) {
-                                    ForEach(workspace.panes) { pane in paneCard(pane, in: workspace) }
-                                }
+                        workspaceHeader(workspace)
+                        if workspace.panes.isEmpty {
+                            Text("No agent panes in this workspace.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else if horizontalSizeClass == .regular {
+                            LazyVGrid(
+                                columns: [
+                                    GridItem(.adaptive(minimum: 300, maximum: 500), spacing: 12)
+                                ],
+                                spacing: 12
+                            ) {
+                                ForEach(workspace.panes) { pane in paneCard(pane, in: workspace) }
                             }
+                        } else {
+                            ForEach(workspace.panes) { pane in paneCard(pane, in: workspace) }
                         }
-                        .padding(.vertical, 4)
                     }
                 }
             }
@@ -4974,21 +5051,71 @@ struct HerdrAgentCardsView: View {
     }
 
     private func paneCard(_ pane: HerdrPane, in workspace: HerdrWorkspace) -> some View {
-        HerdrAgentCardView(
-            pane: pane,
-            isSplitting: container.splittingHerdrPaneIDs.contains(pane.id),
-            onReadOutput: { selectedOutputPane = container.herdrPaneTarget(for: pane) },
-            onSendCommand: { selectedCommandPane = container.herdrPaneTarget(for: pane) },
-            onSplitPane: {
-                guard let target = container.herdrPaneTarget(for: pane),
-                    !container.splittingHerdrPaneIDs.contains(pane.id)
-                else { return }
-                Task {
-                    await container.splitHerdrPane(paneID: target.pane.id, context: target.context)
+        VStack(alignment: .leading, spacing: 8) {
+            HerdrAgentCardView(
+                pane: pane,
+                isSplitting: container.splittingHerdrPaneIDs.contains(pane.id),
+                onReadOutput: { selectedOutputPane = container.herdrPaneTarget(for: pane) },
+                onSendCommand: { selectedCommandPane = container.herdrPaneTarget(for: pane) },
+                onSplitPane: {
+                    guard let target = container.herdrPaneTarget(for: pane),
+                        !container.splittingHerdrPaneIDs.contains(pane.id)
+                    else { return }
+                    Task {
+                        await container.splitHerdrPane(
+                            paneID: target.pane.id, context: target.context)
+                    }
+                },
+                isFocused: isFocusedPane(pane, in: workspace)
+            )
+            if let target = container.herdrPaneTarget(for: pane) {
+                Button {
+                    piInstanceInput = ""
+                    piLinkTarget = target
+                } label: {
+                    Text(container.isPiLinked(for: target) ? "Relink Pi" : "Link Pi")
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                        .appCompactHitTarget(
+                            isCompact: AppControlSizing.isCompact(horizontalSizeClass))
                 }
-            },
-            isFocused: isFocusedPane(pane, in: workspace)
-        )
+                .buttonStyle(.borderless)
+                if let question = container.piQuestion(for: target) {
+                    PiQuestionCard(target: target, request: question)
+                        .id(container.piQuestionLinkGeneration(for: target))
+                        .environmentObject(container)
+                }
+                if let message = container.piQuestionError(for: target) {
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .onAppear { visiblePiPaneIDs.insert(pane.id) }
+        .onDisappear { visiblePiPaneIDs.remove(pane.id) }
+    }
+
+    private func startPiQuestionPolling() {
+        piPollingTask?.cancel()
+        piPollingTask = nil
+        guard scenePhase == .active, !visiblePiPaneIDs.isEmpty else { return }
+        let paneIDs = visiblePiPaneIDs
+        piPollingTask = Task {
+            while !Task.isCancelled {
+                guard scenePhase == .active else { return }
+                for workspace in container.herdrWorkspaces {
+                    for pane in workspace.panes where paneIDs.contains(pane.id) {
+                        guard let target = container.herdrPaneTarget(for: pane),
+                            container.isPiLinked(for: target)
+                        else { continue }
+                        await container.refreshPiQuestion(for: target)
+                        guard !Task.isCancelled else { return }
+                    }
+                }
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
     }
 
     private func isFocusedPane(_ pane: HerdrPane, in workspace: HerdrWorkspace) -> Bool {

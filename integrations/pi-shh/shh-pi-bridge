@@ -1,0 +1,97 @@
+#!/usr/bin/env node
+import net from "node:net";
+import { socketPath, verifySocket } from "./runtime-path.js";
+
+const MAX_MESSAGE = 16_384;
+
+function isValidID(value) {
+  return typeof value === "string" && value.length >= 16 && value.length <= 64
+    && [...value].every((character) => {
+      const code = character.charCodeAt(0);
+      return (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
+        || (code >= 48 && code <= 57) || code === 95 || code === 45;
+    });
+}
+
+function request(pathname, payload) {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection(pathname);
+    const chunks = [];
+    let byteCount = 0;
+    let settled = false;
+    const timer = setTimeout(() => socket.destroy(new Error("Bridge timeout")), 2_000);
+    const fail = (error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(error);
+    };
+    socket.on("connect", () => socket.write(`${JSON.stringify(payload)}\n`));
+    socket.on("data", (chunk) => {
+      byteCount += chunk.length;
+      if (byteCount > MAX_MESSAGE) {
+        socket.destroy(new Error("Oversized bridge response"));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    socket.on("end", () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks, byteCount).toString("utf8")));
+      } catch (error) {
+        reject(error);
+      }
+    });
+    socket.on("error", fail);
+    socket.on("close", () => {
+      if (!settled) fail(new Error("Bridge closed before responding"));
+    });
+  });
+}
+
+async function main(args) {
+  const [command, instance, requestID, indexText, extra] = args;
+  if (extra !== undefined || !isValidID(instance)) {
+    throw new Error("Invalid command or instance ID");
+  }
+  const pathname = socketPath(instance);
+  verifySocket(pathname);
+  if (command === "status" && requestID === undefined) {
+    const response = await request(pathname, { v: 1, op: "status", instance });
+    if (
+      response.v !== 1 || response.instance !== instance
+      || !(response.request === null || (
+        response.request && isValidID(response.request.id)
+        && typeof response.request.question === "string"
+        && response.request.question.length <= 1_000
+        && Array.isArray(response.request.options)
+        && response.request.options.length >= 2 && response.request.options.length <= 4
+        && response.request.options.every((option) => typeof option === "string" && option.length <= 200)
+      ))
+    ) throw new Error("Invalid bridge status response");
+    process.stdout.write(`${JSON.stringify(response)}\n`);
+    return;
+  }
+  if (command !== "answer" || !isValidID(requestID) || !/^(0|[1-3])$/.test(indexText ?? "")) {
+    throw new Error("Invalid answer arguments");
+  }
+  const response = await request(pathname, {
+    v: 1,
+    op: "answer",
+    instance,
+    request: requestID,
+    index: Number(indexText),
+  });
+  if (response.v !== 1 || !["accepted", "stale", "invalid"].includes(response.result)) {
+    throw new Error("Invalid bridge answer response");
+  }
+  process.stdout.write(`${JSON.stringify(response)}\n`);
+}
+
+main(process.argv.slice(2)).catch((error) => {
+  process.stderr.write(`${error.message}\n`);
+  process.exitCode = 1;
+});

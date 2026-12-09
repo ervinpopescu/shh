@@ -37,10 +37,33 @@ final class HerdrRuntimeState {
     var refreshGeneration: Int = 0
     var pollingGeneration: Int = 0
     var pollingTask: Task<Void, Never>?
+    var piQuestionsByPane: [String: PiQuestionPaneState] = [:]
+    var piLinkErrorsByPane: [String: String] = [:]
+    private var piLinkGeneration: UInt64 = 0
+
+    func makePiQuestionState(instance: String) -> PiQuestionPaneState {
+        piLinkGeneration &+= 1
+        return PiQuestionPaneState(instance: instance, linkGeneration: piLinkGeneration)
+    }
+
+    func clearPiQuestions() {
+        piLinkGeneration &+= 1
+        piQuestionsByPane.removeAll()
+        piLinkErrorsByPane.removeAll()
+    }
 
     init(sessionName: String? = nil) {
         self.sessionName = sessionName
     }
+}
+
+struct PiQuestionPaneState {
+    let instance: String
+    let linkGeneration: UInt64
+    var statusGeneration: UInt64 = 0
+    var request: PiQuestionRequest?
+    var submittingRequestID: String?
+    var error: String?
 }
 
 /// State owned by one SSH runtime for its file transfers. The queue records are
@@ -136,6 +159,7 @@ final class SessionRuntime {
     /// and closed the transport. The runtime remains the owner of the transport;
     /// the owner may use this hook to start recovery or update projections.
     var onTermination: (@MainActor (TerminalEvent?, Bool) async -> Void)?
+    var onPiStateReset: (@MainActor () -> Void)?
 
     convenience init(
         host: Host,
@@ -299,6 +323,7 @@ final class SessionRuntime {
     /// owner of its lifecycle projection. AppContainer may be projecting a
     /// different session when the transport operation finishes.
     func markReconnectFailed(reason: String) {
+        clearPiQuestions()
         session.state = .failed
         reconnectState = .failed(reason: reason)
         clearRedactor()
@@ -308,6 +333,7 @@ final class SessionRuntime {
     /// Records a cancelled reconnect without allowing a stale operation to
     /// resurrect this runtime as connecting.
     func markReconnectCancelled() {
+        clearPiQuestions()
         session.state = .disconnected
         reconnectState = .cancelled
         clearRedactor()
@@ -324,6 +350,7 @@ final class SessionRuntime {
     ) async -> Bool {
         let previous = connection
         let pending = invalidateCallbacks()
+        clearPiQuestions()
         clearMoshProjection()
         transportGeneration &+= 1
         reconnectGeneration &+= 1
@@ -389,6 +416,7 @@ final class SessionRuntime {
     func disconnect() async {
         let activeConnection = connection
         let pending = invalidateCallbacks()
+        clearPiQuestions()
         session.state = .disconnected
         reconnectState = .idle
         clearMoshProjection()
@@ -544,6 +572,7 @@ final class SessionRuntime {
         guard accepts(token) else { return }
         session.state = state
         self.reconnectState = reconnectState
+        clearPiQuestions()
         clearRedactor()
         let pending = invalidateCallbacks()
         _ = await closeAndAwaitQuiescence(
@@ -552,6 +581,11 @@ final class SessionRuntime {
             deadline: teardownDeadline()
         )
         // The event task invokes this method and must not await itself.
+    }
+
+    private func clearPiQuestions() {
+        herdr.clearPiQuestions()
+        onPiStateReset?()
     }
 
     private func consume(_ data: Data) {
