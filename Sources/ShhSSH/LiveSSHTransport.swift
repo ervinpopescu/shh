@@ -1,5 +1,6 @@
 @preconcurrency import Crypto
 import Foundation
+import Citadel
 import NIOCore
 import NIOPosix
 @preconcurrency import NIOSSH
@@ -8,6 +9,75 @@ import ShhCore
 // NIOSSHHandler is intentionally non-Sendable: its mutable state belongs to one
 // channel's event loop. These synchronous pipeline operations are only called from
 // NIO event-loop callbacks, so the handler never crosses an isolation boundary.
+final class SSHAttemptAuthenticationState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var started = false
+    private var retryClaimed = false
+
+    func markStarted() -> Bool {
+        lock.withLock {
+            guard !retryClaimed else { return false }
+            started = true
+            return true
+        }
+    }
+
+    func claimRetrySlice() -> Bool {
+        lock.withLock {
+            guard !started else { return false }
+            retryClaimed = true
+            return true
+        }
+    }
+
+    func beginAttempt() { lock.withLock { retryClaimed = false } }
+
+    var hasStarted: Bool { lock.withLock { started } }
+}
+
+private final class CancellableChannelConnect: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Channel, Error>?
+    private var result: Result<Channel, Error>?
+
+    func install(_ continuation: CheckedContinuation<Channel, Error>) {
+        let result = lock.withLock { () -> Result<Channel, Error>? in
+            if let result { return result }
+            self.continuation = continuation
+            return nil
+        }
+        if let result { continuation.resume(with: result) }
+    }
+
+    func complete(_ result: Result<Channel, Error>) {
+        let continuation = lock.withLock { () -> CheckedContinuation<Channel, Error>? in
+            guard self.result == nil else {
+                if case .success(let channel) = result { channel.close(promise: nil) }
+                return nil
+            }
+            self.result = result
+            let continuation = self.continuation
+            self.continuation = nil
+            return continuation
+        }
+        continuation?.resume(with: result)
+    }
+
+    func cancel() { complete(.failure(CancellationError())) }
+}
+
+private func cancellableChannelConnect(_ future: EventLoopFuture<Channel>) async throws -> Channel {
+    let state = CancellableChannelConnect()
+    return try await withTaskCancellationHandler {
+        try await withCheckedThrowingContinuation { continuation in
+            state.install(continuation)
+            future.whenComplete { state.complete($0) }
+        }
+    } onCancel: {
+        state.cancel()
+    }
+}
+
 private func addHandlersOnEventLoop(
     _ handlers: ChannelHandler...,
     to pipeline: ChannelPipeline
@@ -253,15 +323,48 @@ public struct LiveSSHTransport: SSHTransport {
     ) async throws -> any SSHConnection {
         switch host.connection {
         case .ssh(let options):
-            return try await withConnectTimeout(seconds: options.connectTimeoutSeconds) {
-                try await self.performConnect(
-                    host: host,
-                    identity: identity,
-                    trustEvaluator: trustEvaluator,
-                    initialSize: initialSize,
-                    options: options
-                )
+            let primaryPins = await trustEvaluator.permanentPins(hostname: host.hostname, port: host.port)
+            let authState = SSHAttemptAuthenticationState()
+            let result = try await SSHRouteAttemptPolicy.connect(
+                primaryHostname: host.hostname,
+                primaryPort: host.port,
+                fallbacks: host.fallbackEndpoints,
+                fallbackPins: primaryPins,
+                totalBudget: options.connectTimeoutSeconds,
+                shouldRetry: { error in
+                    !authState.hasStarted && SSHRouteAttemptPolicy.mayRetry(error)
+                },
+                fallbackEligible: { !authState.hasStarted },
+                claimRetrySlice: { authState.claimRetrySlice() },
+                discard: { await $0.close() }
+            ) { endpoint, remaining, expectedPins in
+                authState.beginAttempt()
+                let attemptHost: ShhCore.Host = {
+                    var copy = host
+                    copy.hostname = endpoint.hostname
+                    copy.port = endpoint.port
+                    return copy
+                }()
+                let attemptOptions: SSHOptions = {
+                    var copy = options
+                    copy.connectTimeoutSeconds = remaining
+                    return copy
+                }()
+                return try await self.withConnectTimeout(seconds: remaining) {
+                    try await self.performConnect(
+                        host: attemptHost,
+                        identity: identity,
+                        trustEvaluator: trustEvaluator,
+                        initialSize: initialSize,
+                        options: attemptOptions,
+                        expectedPins: expectedPins ?? [],
+                        onAuthenticationStart: {
+                            guard authState.markStarted() else { throw CancellationError() }
+                        }
+                    )
+                }
             }
+            return result.value
         case .proxyJump(let jumpOptions):
             var resolvedHops: [(ShhCore.Host, IdentityDescriptor?)] = []
             if !jumpOptions.config.hops.isEmpty {
@@ -523,13 +626,13 @@ public struct LiveSSHTransport: SSHTransport {
         operation: @escaping @Sendable () async throws -> any SSHConnection
     ) async throws -> any SSHConnection {
         do {
-            if seconds > 0 {
+            if seconds.isFinite, seconds > 0 {
                 return try await withThrowingTaskGroup(of: (any SSHConnection).self) { group in
                     group.addTask {
                         try await operation()
                     }
                     group.addTask {
-                        let nanos = UInt64(max(0.001, seconds) * 1_000_000_000)
+                        let nanos = UInt64(min(max(0.001, seconds) * 1_000_000_000, 9_000_000_000_000_000_000))
                         try await Task.sleep(nanoseconds: nanos)
                         throw TransportError.timeout
                     }
@@ -569,19 +672,23 @@ public struct LiveSSHTransport: SSHTransport {
         for host: ShhCore.Host,
         identity: IdentityDescriptor?,
         options: SSHOptions,
-        trustEvaluator: any HostTrustEvaluator
+        trustEvaluator: any HostTrustEvaluator,
+        expectedPins: [HostKeyPin] = [],
+        onAuthenticationStart: (@Sendable () throws -> Void)? = nil
     ) -> (config: SSHClientConfiguration, validator: HostKeyValidatorDelegate) {
         let validator = HostKeyValidatorDelegate(
             hostname: host.hostname,
             port: host.port,
             strictChecking: options.strictHostKeyChecking,
-            trustEvaluator: trustEvaluator
+            trustEvaluator: trustEvaluator,
+            expectedPins: expectedPins
         )
         let credStore = self.credentialStore
         let userAuthDelegate = LiveSSHUserAuthDelegate(
             username: host.username,
             resolveCredential: {
-                try await Self.resolveAuthenticationCredential(
+                try onAuthenticationStart?()
+                return try await Self.resolveAuthenticationCredential(
                     identity: identity, credentialStore: credStore)
             }
         )
@@ -699,12 +806,14 @@ public struct LiveSSHTransport: SSHTransport {
         ownsGroup: Bool,
         redactor: Redactor,
         inboundRouter: InboundChildChannelRouter?,
+        activeRoute: SSHFallbackEndpoint?,
         initialSize: TerminalSize,
         createdConnection: inout LiveSSHConnection?
     ) async throws -> LiveSSHConnection {
         let router = InboundEventRouter()
-        let (sessionChannel, sessionHandler) = try await channel.eventLoop.flatSubmit {
-            channel.pipeline.handler(type: NIOSSHHandler.self).flatMap { sshHandler in
+        let (sessionChannel, sessionHandler) = try await withTaskCancellationHandler {
+            try await channel.eventLoop.flatSubmit {
+                channel.pipeline.handler(type: NIOSSHHandler.self).flatMap { sshHandler in
                 let childPromise = channel.eventLoop.makePromise(of: Channel.self)
                 let handlerPromise = channel.eventLoop.makePromise(
                     of: LiveSSHChildChannelHandler.self)
@@ -728,9 +837,12 @@ public struct LiveSSHTransport: SSHTransport {
                 }
                 return childPromise.futureResult.flatMap { child in
                     handlerPromise.futureResult.map { handler in (child, handler) }
+                    }
                 }
-            }
-        }.get()
+            }.get()
+        } onCancel: {
+            channel.close(promise: nil)
+        }
 
         let connection = LiveSSHConnection(
             childChannel: sessionChannel,
@@ -739,7 +851,8 @@ public struct LiveSSHTransport: SSHTransport {
             eventLoopGroup: eventLoopGroup,
             ownsGroup: ownsGroup,
             redactor: redactor,
-            inboundRouter: inboundRouter
+            inboundRouter: inboundRouter,
+            activeRoute: activeRoute
         )
         createdConnection = connection
         router.setConnection(connection)
@@ -784,7 +897,9 @@ public struct LiveSSHTransport: SSHTransport {
         trustEvaluator: any HostTrustEvaluator,
         initialSize: TerminalSize,
         options: SSHOptions,
-        additionalSecretRefs: [String] = []
+        additionalSecretRefs: [String] = [],
+        expectedPins: [HostKeyPin] = [],
+        onAuthenticationStart: (@Sendable () throws -> Void)? = nil
     ) async throws -> any SSHConnection {
         if Task.isCancelled { throw TransportError.cancelled }
 
@@ -794,7 +909,9 @@ public struct LiveSSHTransport: SSHTransport {
             for: host,
             identity: identity,
             options: options,
-            trustEvaluator: trustEvaluator
+            trustEvaluator: trustEvaluator,
+            expectedPins: expectedPins,
+            onAuthenticationStart: onAuthenticationStart
         )
 
         var rawChannel: Channel?
@@ -813,7 +930,7 @@ public struct LiveSSHTransport: SSHTransport {
 
             if options.connectTimeoutSeconds > 0 {
                 bootstrap = bootstrap.connectTimeout(
-                    .milliseconds(Int64(options.connectTimeoutSeconds * 1000)))
+                    .milliseconds(Self.connectTimeoutMilliseconds(options.connectTimeoutSeconds)))
             }
 
             let handshakePromise = eventLoopGroup.next().makePromise(of: Void.self)
@@ -836,10 +953,8 @@ public struct LiveSSHTransport: SSHTransport {
                 return addHandlersOnEventLoop(sshHandler, handshakeHandler, to: channel.pipeline)
             }
 
-            let channel = try await withTaskCancellationHandler {
-                try await bootstrap.connect(host: host.hostname, port: Int(host.port)).get()
-            } onCancel: {
-            }
+            let channel = try await cancellableChannelConnect(
+                bootstrap.connect(host: host.hostname, port: Int(host.port)))
             rawChannel = channel
 
             if Task.isCancelled { throw TransportError.cancelled }
@@ -880,6 +995,7 @@ public struct LiveSSHTransport: SSHTransport {
                 ownsGroup: ownsGroup,
                 redactor: redactor,
                 inboundRouter: inboundRouter,
+                activeRoute: try? SSHFallbackEndpoint(hostname: host.hostname, port: host.port),
                 initialSize: initialSize,
                 createdConnection: &createdConnection
             )
@@ -941,7 +1057,7 @@ public struct LiveSSHTransport: SSHTransport {
 
             if options.connectTimeoutSeconds > 0 {
                 bootstrap = bootstrap.connectTimeout(
-                    .milliseconds(Int64(options.connectTimeoutSeconds * 1000)))
+                    .milliseconds(Self.connectTimeoutMilliseconds(options.connectTimeoutSeconds)))
             }
 
             let b1HandshakePromise = eventLoopGroup.next().makePromise(of: Void.self)
@@ -1037,6 +1153,7 @@ public struct LiveSSHTransport: SSHTransport {
                 ownsGroup: ownsGroup,
                 redactor: redactor,
                 inboundRouter: targetInboundRouter,
+                activeRoute: try? SSHFallbackEndpoint(hostname: target.hostname, port: target.port),
                 initialSize: initialSize,
                 createdConnection: &createdConnection
             )
@@ -1104,12 +1221,23 @@ public struct LiveSSHTransport: SSHTransport {
         }
     }
 
+    static func connectTimeoutMilliseconds(_ seconds: TimeInterval) -> Int64 {
+        guard seconds.isFinite, seconds > 0 else { return 0 }
+        return Int64(min(seconds, 9_000_000_000_000_000) * 1_000)
+    }
+
     static func mapError(_ error: Error) -> TransportError {
         if let transportError = error as? TransportError {
             return transportError
         }
         if Task.isCancelled || error is CancellationError {
             return .cancelled
+        }
+
+        if let clientError = error as? SSHClientError,
+            case .allAuthenticationOptionsFailed = clientError
+        {
+            return .authenticationRequired
         }
 
         if let nioError = error as? NIOConnectionError {
@@ -1127,36 +1255,6 @@ public struct LiveSSHTransport: SSHTransport {
 
         if let mapped = mapSocketError(error) {
             return mapped
-        }
-
-        let description = "\(error.localizedDescription) \(String(describing: error))".lowercased()
-
-        if description.contains("timed out") || description.contains("timeout") {
-            return .timeout
-        }
-
-        if description.contains("connection refused") {
-            return .connectionRefused
-        }
-
-        if description.contains("nodename nor servname") || description.contains("unknownhost")
-            || description.contains("hostname could not be resolved")
-            || description.contains("name resolution") || description.contains("eai_")
-            || description.contains("no address associated")
-        {
-            return .dnsFailure("DNS resolution failed for hostname")
-        }
-
-        if description.contains("unreachable") || description.contains("network is down")
-            || description.contains("network unreachable")
-        {
-            return .networkUnavailable
-        }
-
-        if description.contains("authentication") || description.contains("auth failed")
-            || description.contains("permission denied")
-        {
-            return .authenticationRequired
         }
 
         return .remoteFailure("SSH connection failed.")

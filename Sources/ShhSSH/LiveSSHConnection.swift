@@ -11,6 +11,7 @@ public final class LiveSSHConnection: SSHConnection, SSHCommandExecuting, @unche
     private let eventLoopGroup: EventLoopGroup?
     private let ownsGroup: Bool
     private let inboundRouter: InboundChildChannelRouter?
+    public let activeRoute: SSHFallbackEndpoint?
     private let lock = NSLock()
     private(set) var isClosed = false
     private var closeTask: Task<Void, Never>?
@@ -35,7 +36,8 @@ public final class LiveSSHConnection: SSHConnection, SSHCommandExecuting, @unche
         eventLoopGroup: EventLoopGroup?,
         ownsGroup: Bool,
         redactor: Redactor = Redactor(),
-        inboundRouter: InboundChildChannelRouter? = nil
+        inboundRouter: InboundChildChannelRouter? = nil,
+        activeRoute: SSHFallbackEndpoint? = nil
     ) {
         self.childChannel = childChannel
         self.parentChannel = parentChannel
@@ -44,6 +46,7 @@ public final class LiveSSHConnection: SSHConnection, SSHCommandExecuting, @unche
         self.ownsGroup = ownsGroup
         self.redactor = redactor
         self.inboundRouter = inboundRouter
+        self.activeRoute = activeRoute
     }
 
     /// Starts a cancellable SSH-level liveness probe. NIOSSH 0.3 exposes

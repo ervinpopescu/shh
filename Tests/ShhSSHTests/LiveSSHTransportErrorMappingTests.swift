@@ -1,5 +1,6 @@
 #if canImport(XCTest)
 import XCTest
+import Citadel
 @testable import ShhSSH
 import ShhCore
 import Crypto
@@ -67,6 +68,10 @@ final class LiveSSHTransportErrorMappingTests: XCTestCase {
         assertMapped(CancellationError(), to: .cancelled)
     }
 
+    func testCitadelAuthenticationFailureMapsByTypedCase() {
+        assertMapped(SSHClientError.allAuthenticationOptionsFailed, to: .authenticationRequired)
+    }
+
     func testChannelErrorMapping() {
         assertMapped(ChannelError.connectTimeout(.seconds(5)), to: .timeout)
         assertMapped(ChannelError.alreadyClosed, to: .remoteFailure("SSH connection failed."))
@@ -81,38 +86,33 @@ final class LiveSSHTransportErrorMappingTests: XCTestCase {
         assertMapped(POSIXError(.EINVAL), to: .remoteFailure("SSH connection failed."))
     }
 
-    func testFallbackErrorDescriptionMatching() {
+    func testDiagnosticTextNeverMapsErrorsToRetryableTransportFailures() {
         struct MockDescribedError: LocalizedError, CustomStringConvertible {
             let errorDescription: String?
             var description: String { errorDescription ?? "" }
         }
 
-        let cases: [(String, TransportError)] = [
-            ("operation timed out", .timeout),
-            ("request timeout occurred", .timeout),
-            ("connection refused by target", .connectionRefused),
-            (
-                "nodename nor servname provided, or not known",
-                .dnsFailure("DNS resolution failed for hostname")
-            ),
-            ("unknownhost error", .dnsFailure("DNS resolution failed for hostname")),
-            ("hostname could not be resolved", .dnsFailure("DNS resolution failed for hostname")),
-            ("name resolution failed", .dnsFailure("DNS resolution failed for hostname")),
-            ("eai_again", .dnsFailure("DNS resolution failed for hostname")),
-            (
-                "no address associated with nodename",
-                .dnsFailure("DNS resolution failed for hostname")
-            ),
-            ("network is down", .networkUnavailable),
-            ("network unreachable", .networkUnavailable),
-            ("host unreachable", .networkUnavailable),
-            ("permission denied (publickey)", .authenticationRequired),
-            ("auth failed", .authenticationRequired),
-            ("authentication rejected", .authenticationRequired),
-            ("something completely generic", .remoteFailure("SSH connection failed.")),
+        let descriptions = [
+            "operation timed out",
+            "connection refused by target",
+            "nodename nor servname provided, or not known",
+            "unknownhost error",
+            "hostname could not be resolved",
+            "name resolution failed",
+            "eai_again",
+            "network is down",
+            "network unreachable",
+            "host unreachable",
+            "permission denied (publickey)",
+            "auth failed",
+            "authentication rejected",
+            "something completely generic",
         ]
-        for (description, expected) in cases {
-            assertMapped(MockDescribedError(errorDescription: description), to: expected)
+        for description in descriptions {
+            assertMapped(
+                MockDescribedError(errorDescription: description),
+                to: .remoteFailure("SSH connection failed.")
+            )
         }
     }
 

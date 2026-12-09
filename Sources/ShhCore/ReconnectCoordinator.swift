@@ -146,6 +146,7 @@ public actor ReconnectCoordinator {
         case .cancelled,
             .hostKeyChanged,
             .hostKeyApprovalRequired,
+            .fallbackHostKeyMismatch,
             .authenticationRequired,
             .unsupported,
             .invalidConfiguration,

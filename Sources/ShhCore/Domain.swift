@@ -469,6 +469,32 @@ public struct HostTmuxPreferences: Codable, Hashable, Sendable {
     }
 }
 
+public struct SSHFallbackEndpoint: Codable, Hashable, Sendable, Identifiable {
+    public let hostname: String
+    public let port: UInt16
+    public var id: String { "\(TrustRecord.canonicalHost(hostname)):\(port)" }
+    public init(hostname: String, port: UInt16) throws {
+        guard !hostname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw ShhValidationError.empty(field: "fallback hostname") }
+        guard port != 0 else { throw ShhValidationError.invalidPort }
+        self.hostname = hostname; self.port = port
+    }
+    public static func validate(_ endpoints: [SSHFallbackEndpoint], primaryHostname: String, primaryPort: UInt16) throws {
+        var ids: Set<String> = ["\(TrustRecord.canonicalHost(primaryHostname)):\(primaryPort)"]
+        for endpoint in endpoints {
+            guard !endpoint.hostname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                endpoint.port != 0, ids.insert(endpoint.id).inserted else {
+                throw ShhValidationError.invalidHost
+            }
+        }
+    }
+    private enum CodingKeys: String, CodingKey { case hostname, port }
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        do { try self.init(hostname: values.decode(String.self, forKey: .hostname), port: values.decode(UInt16.self, forKey: .port)) }
+        catch { throw DecodingError.dataCorruptedError(forKey: .hostname, in: values, debugDescription: "Invalid SSH fallback endpoint") }
+    }
+}
+
 public struct Host: Identifiable, Codable, Hashable, Sendable {
     public let id: UUID
     public var name: String
@@ -488,6 +514,7 @@ public struct Host: Identifiable, Codable, Hashable, Sendable {
     /// Absolute SFTP directory override for Command Dial image uploads.
     /// Nil uses a private directory under the remote home.
     public var sendImageDestination: String?
+    public private(set) var fallbackEndpoints: [SSHFallbackEndpoint]
 
     public var isVoiceEnabled: Bool {
         voicePolicy.isEnabled
@@ -521,18 +548,24 @@ public struct Host: Identifiable, Codable, Hashable, Sendable {
         voicePolicy: HostVoicePolicy = .disabled,
         isProduction: Bool? = nil,
         forwardingRules: [PortForwardingRule] = [],
-        sendImageDestination: String? = nil
+        sendImageDestination: String? = nil,
+        fallbackEndpoints: [SSHFallbackEndpoint] = []
     ) throws {
         guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw ShhValidationError.empty(field: "host name") }
         guard !hostname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw ShhValidationError.empty(field: "hostname") }
         guard !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw ShhValidationError.empty(field: "username") }
         guard port != 0 else { throw ShhValidationError.invalidPort }
+        if !fallbackEndpoints.isEmpty {
+            guard case .ssh = connection else { throw ShhValidationError.invalidHost }
+        }
+        try SSHFallbackEndpoint.validate(fallbackEndpoints, primaryHostname: hostname, primaryPort: port)
         self.id = id; self.name = name; self.hostname = hostname; self.port = port; self.username = username
         self.groupID = groupID; self.tagIDs = tagIDs; self.identityID = identityID; self.connection = connection
         self.health = health; self.lastUsedAt = lastUsedAt
         self.voicePolicy = voicePolicy
         self.forwardingRules = forwardingRules
         self.sendImageDestination = sendImageDestination
+        self.fallbackEndpoints = fallbackEndpoints
         let inferredProd = name.localizedCaseInsensitiveContains("prod") || hostname.localizedCaseInsensitiveContains("prod")
         self.isProduction = isProduction ?? inferredProd
         if defaultTmuxSession != nil || autoAttachTmux {
@@ -548,10 +581,16 @@ public struct Host: Identifiable, Codable, Hashable, Sendable {
 
     public var address: String { "\(username)@\(hostname):\(port)" }
 
+    public func validateFallbackEndpoints() throws {
+        guard !fallbackEndpoints.isEmpty else { return }
+        guard case .ssh = connection else { throw ShhValidationError.invalidHost }
+        try SSHFallbackEndpoint.validate(fallbackEndpoints, primaryHostname: hostname, primaryPort: port)
+    }
+
     enum CodingKeys: String, CodingKey {
         case id, name, hostname, port, username, groupID, tagIDs, identityID, connection, health, lastUsedAt
         case tmuxPreferences, defaultTmuxSession, autoAttachTmux, autoAttach
-        case voicePolicy, isProduction, forwardingRules, sendImageDestination
+        case voicePolicy, isProduction, forwardingRules, sendImageDestination, fallbackEndpoints
     }
 
     public init(from decoder: Decoder) throws {
@@ -584,6 +623,18 @@ public struct Host: Identifiable, Codable, Hashable, Sendable {
         self.forwardingRules = (try? container.decodeIfPresent([PortForwardingRule].self, forKey: .forwardingRules)) ?? []
         self.sendImageDestination = try container.decodeIfPresent(
             String.self, forKey: .sendImageDestination)
+        self.fallbackEndpoints = try container.decodeIfPresent([SSHFallbackEndpoint].self, forKey: .fallbackEndpoints) ?? []
+        do {
+            if !fallbackEndpoints.isEmpty {
+                guard case .ssh = connection else { throw ShhValidationError.invalidHost }
+            }
+            try SSHFallbackEndpoint.validate(
+                fallbackEndpoints, primaryHostname: hostname, primaryPort: port)
+        } catch {
+            throw DecodingError.dataCorruptedError(
+                forKey: .fallbackEndpoints, in: container,
+                debugDescription: "Invalid SSH fallback routes")
+        }
 
         if let prefs = try container.decodeIfPresent(HostTmuxPreferences.self, forKey: .tmuxPreferences) {
             self.tmuxPreferences = prefs
@@ -597,6 +648,7 @@ public struct Host: Identifiable, Codable, Hashable, Sendable {
     }
 
     public func encode(to encoder: Encoder) throws {
+        try validateFallbackEndpoints()
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(id, forKey: .id)
         try container.encode(name, forKey: .name)
@@ -615,6 +667,7 @@ public struct Host: Identifiable, Codable, Hashable, Sendable {
         try container.encode(isProduction, forKey: .isProduction)
         try container.encode(forwardingRules, forKey: .forwardingRules)
         try container.encodeIfPresent(sendImageDestination, forKey: .sendImageDestination)
+        try container.encode(fallbackEndpoints, forKey: .fallbackEndpoints)
     }
 }
 
@@ -1065,6 +1118,13 @@ public struct ConnectionFailure: Codable, Sendable, Equatable, Identifiable {
                     reason: "Host key has changed.",
                     technicalDetail: "Host key mismatch. Saved: \(safeOld), Received: \(safeNew).",
                     recoveryAction: "Confirm whether the server was recently reinstalled or rotated its key before trusting."
+                )
+            case .fallbackHostKeyMismatch:
+                return ConnectionFailure(
+                    stage: .hostKey,
+                    reason: "Fallback server identity did not match the primary host.",
+                    technicalDetail: "The fallback SSH host key differs from the permanent primary pin.",
+                    recoveryAction: "Verify the fallback address points to the same SSH server."
                 )
             case .hostKeyApprovalRequired:
                 return ConnectionFailure(
