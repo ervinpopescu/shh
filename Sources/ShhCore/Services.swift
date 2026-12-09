@@ -158,6 +158,11 @@ public actor DemoSSHConnection: SSHConnection, SSHCommandExecuting {
     private var commandHandler: (@Sendable (String) -> SSHCommandResult)?
     private var herdrWorkspaces: [HerdrWorkspace] = DemoSSHConnection.makeDefaultHerdrWorkspaces()
     private var herdrPaneOutputs: [String: String] = DemoSSHConnection.makeDefaultHerdrOutputs()
+    private var demoInboxPaneDisappearanceRequested =
+        ProcessInfo.processInfo.environment["SHH_DEMO_INBOX_TARGET_DISAPPEARS"] == "1"
+    private var demoInboxRouteDelayRequested =
+        ProcessInfo.processInfo.environment["SHH_DEMO_INBOX_ROUTE_DELAY"] == "1"
+    private var removeDemoInboxPaneAfterNextList = false
 
     public static func makeDefaultHerdrWorkspaces() -> [HerdrWorkspace] {
         let workspaceID = "ws-main"
@@ -219,6 +224,17 @@ public actor DemoSSHConnection: SSHConnection, SSHCommandExecuting {
     public func resetHerdrState() {
         self.herdrWorkspaces = DemoSSHConnection.makeDefaultHerdrWorkspaces()
         self.herdrPaneOutputs = DemoSSHConnection.makeDefaultHerdrOutputs()
+    }
+
+    public func prepareInboxTargetForRoute() async {
+        if demoInboxPaneDisappearanceRequested {
+            demoInboxPaneDisappearanceRequested = false
+            removeDemoInboxPaneAfterNextList = true
+        }
+        if demoInboxRouteDelayRequested {
+            demoInboxRouteDelayRequested = false
+            try? await Task.sleep(for: .seconds(3))
+        }
     }
 
     public func transitionPane(paneID: String, to state: HerdrAgentState, currentCommand: String? = nil) {
@@ -345,6 +361,17 @@ public actor DemoSSHConnection: SSHConnection, SSHCommandExecuting {
             let data = (try? JSONEncoder().encode(newPane)) ?? Data()
             result = SSHCommandResult(exitCode: 0, stdout: String(data: data, encoding: .utf8)! + "\n", stderr: "")
         } else if trimmed.contains("herdr pane list") {
+            if removeDemoInboxPaneAfterNextList {
+                removeDemoInboxPaneAfterNextList = false
+                herdrWorkspaces = herdrWorkspaces.map { workspace in
+                    HerdrWorkspace(
+                        id: workspace.id,
+                        label: workspace.label,
+                        cwd: workspace.cwd,
+                        panes: []
+                    )
+                }
+            }
             let allPanes = herdrWorkspaces.flatMap(\.panes)
             let data = (try? JSONEncoder().encode(allPanes)) ?? Data()
             result = SSHCommandResult(exitCode: 0, stdout: String(data: data, encoding: .utf8)! + "\n", stderr: "")

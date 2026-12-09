@@ -4,6 +4,14 @@ import XCTest
 @testable import ShhCore
 
 final class HerdrNotificationTests: XCTestCase {
+    func testSanitizerRedactsSecretsBeforeCollapsingWhitespace() {
+        let secret = "token  with   spaces"
+        let sanitized = HerdrNotificationDetector.sanitize(
+            "Agent: \(secret)", redactor: Redactor(secrets: [secret]), fallback: "Agent")
+        XCTAssertEqual(sanitized, "Agent: [REDACTED]")
+        XCTAssertFalse(sanitized.contains("token"))
+    }
+
     func testInitialLoadSuppressesPreExistingActionableStates() {
         var detector = HerdrNotificationDetector()
         let sessionID = UUID()
