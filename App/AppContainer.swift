@@ -1285,6 +1285,7 @@ final class AppContainer: ObservableObject {
     }
 
     func closeSession(id: UUID) async {
+        if selectedSessionID == id { invalidateForwardingPreviewProjection() }
         if let coordinator = reconnectCoordinators[id] {
             await coordinator.cancel()
             if reconnectCoordinators[id] === coordinator {
@@ -4459,6 +4460,7 @@ final class AppContainer: ObservableObject {
         if let ownerSessionID {
             pendingForegroundRecoverySessionIDs.remove(ownerSessionID)
         }
+        if ownerWasSelected { invalidateForwardingPreviewProjection() }
         let ownerHost = ownerWasSelected ? activeHost : nil
         let ownerSession = ownerWasSelected ? activeSession : nil
         let ownerTarget: LastUsedMultiplexerTarget? = {
@@ -9276,6 +9278,14 @@ final class AppContainer: ObservableObject {
             && isCurrentForwardingManager(manager, ownerSessionID: ownerContext.sessionID)
     }
 
+    private func invalidateForwardingPreviewProjection() {
+        forwardingStreamTask?.cancel()
+        forwardingStreamTask = nil
+        forwardingProjectionGeneration &+= 1
+        forwardingSessions = []
+        forwardingErrorMessage = nil
+    }
+
     private func beginInFlightForwardingStops(_ ruleIDs: [UUID], sessionID: UUID) {
         for ruleID in ruleIDs {
             inFlightForwardingStopCounts[sessionID, default: [:]][ruleID, default: 0] += 1
@@ -9346,10 +9356,14 @@ final class AppContainer: ObservableObject {
                 guard self.selectedSessionID == ownerContext.sessionID, snapshotConsistent else {
                     continue
                 }
-                let projectedSessions = self.ownedForwardingStates(
+                var projectedSessions = self.ownedForwardingStates(
                     currentStates, sessionID: ownerContext.sessionID)
                 let inFlightStops =
                     self.inFlightForwardingStopCounts[ownerContext.sessionID] ?? [:]
+                for index in projectedSessions.indices
+                where inFlightStops[projectedSessions[index].ruleID, default: 0] > 0 {
+                    projectedSessions[index].status = .stopping
+                }
                 // Managers report active sessions only. Preserve stopped
                 // records and in-flight stops so explicit stop/delete remains
                 // observable without resurfacing those rules in the sheet's
@@ -9434,6 +9448,10 @@ final class AppContainer: ObservableObject {
         else {
             throw TransportError.cancelled
         }
+        let sessionID = ownerContext.sessionID
+        guard (inFlightForwardingStopCounts[sessionID]?[rule.id] ?? 0) == 0 else {
+            throw TransportError.cancelled
+        }
         forwardingErrorMessage = nil
         do {
             guard
@@ -9449,7 +9467,9 @@ final class AppContainer: ObservableObject {
                     ruleID: rule.id, manager: manager, generation: managerGeneration)
                 throw TransportError.cancelled
             }
-            publishForwardingSessions([session])
+            if selectedSessionID == ownerContext.sessionID {
+                publishForwardingSessions([session])
+            }
             return session
         } catch {
             guard isCurrentForwardingOperation(ownerContext, manager: manager) else {
@@ -9474,6 +9494,11 @@ final class AppContainer: ObservableObject {
         let sessionID = ownerContext.sessionID
         let existingSession = forwardingSessions.first(where: { $0.ruleID == ruleID })
         beginInFlightForwardingStops([ruleID], sessionID: sessionID)
+        ForwardingWebPreview.invalidate(sessionID: existingSession?.id ?? ruleID)
+        forwardingProjectionGeneration &+= 1
+        if let idx = forwardingSessions.firstIndex(where: { $0.ruleID == ruleID }) {
+            forwardingSessions[idx].status = .stopping
+        }
         defer { endInFlightForwardingStops([ruleID], sessionID: sessionID) }
         do {
             try await stopForwarding(
@@ -9490,6 +9515,12 @@ final class AppContainer: ObservableObject {
             }
         } catch {
             guard isCurrentForwardingOperation(ownerContext, manager: manager) else { return }
+            if let existingSession,
+                let idx = forwardingSessions.firstIndex(where: { $0.ruleID == ruleID })
+            {
+                forwardingProjectionGeneration &+= 1
+                forwardingSessions[idx] = existingSession
+            }
             forwardingErrorMessage = error.localizedDescription
         }
     }
@@ -9509,6 +9540,13 @@ final class AppContainer: ObservableObject {
         let existingSessions = forwardingSessions
         let existingRuleIDs = existingSessions.map(\.ruleID)
         beginInFlightForwardingStops(existingRuleIDs, sessionID: sessionID)
+        for session in existingSessions {
+            ForwardingWebPreview.invalidate(sessionID: session.id)
+        }
+        forwardingProjectionGeneration &+= 1
+        for idx in forwardingSessions.indices {
+            forwardingSessions[idx].status = .stopping
+        }
         defer { endInFlightForwardingStops(existingRuleIDs, sessionID: sessionID) }
         await stopAllForwarding(
             manager: manager,

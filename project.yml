@@ -39,6 +39,8 @@ targets:
           - _ssh._tcp
         NSLocalNetworkUsageDescription: >-
           Shh discovers SSH servers on your local network.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
         NSMicrophoneUsageDescription: >-
           Shh records only while you hold the local push-to-talk control.
         NSSpeechRecognitionUsageDescription: >-
@@ -153,6 +155,7 @@ targets:
     deploymentTarget: "17.0"
     sources:
       - Tests/ShhAppTests
+      - Tests/ShhSSHTests/SSHTestServer.swift
       - FileProviderExtension/FileProviderEnumerator.swift
       - FileProviderExtension/FileProviderExtension.swift
       - FileProviderExtension/FileProviderItem.swift

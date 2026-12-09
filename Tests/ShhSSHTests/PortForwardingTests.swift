@@ -127,6 +127,73 @@ final class PortForwardingTests: XCTestCase {
         XCTAssertEqual(remaining.count, 0)
     }
 
+    func testRestartWhilePreviousStopIsInFlightIsRejected() async throws {
+        let (manager, _) = try await makeConnectedForwardingManager()
+        let rule = try PortForwardingRule(
+            type: .local, localHost: "127.0.0.1", localPort: 0,
+            remoteHost: "127.0.0.1", remotePort: 22)
+        let started = try await manager.startForwarding(rule: rule)
+        let cleanupGate = ForwardingCleanupGate()
+        await manager.setStopCleanupBarrier { await cleanupGate.wait() }
+        let stopping = Task { try await manager.stopForwarding(ruleID: rule.id) }
+        let gateStarted = await cleanupGate.waitForEntry(timeout: 5)
+        XCTAssertTrue(gateStarted, "Expected stop cleanup to reach its hold point")
+        let state = await manager.sessionState(for: rule.id)
+        XCTAssertEqual(state?.status, .stopping)
+        do {
+            _ = try await manager.startForwarding(rule: rule)
+            XCTFail("A restart must not overlap teardown of the previous listener")
+        } catch {
+            XCTAssertEqual(error as? TransportError, .cancelled)
+        }
+        await cleanupGate.release()
+        try await stopping.value
+        await manager.setStopCleanupBarrier(nil)
+        let stoppedState = await manager.sessionState(for: rule.id)
+        XCTAssertEqual(stoppedState?.status, .stopped)
+
+        let replacement = try await manager.startForwarding(rule: rule)
+        XCTAssertEqual(replacement.status, .active)
+        XCTAssertNotEqual(replacement.id, started.id)
+        try await manager.stopForwarding(ruleID: rule.id)
+    }
+
+    private func waitForStatus(
+        _ status: ForwardingStatus,
+        ruleID: UUID,
+        manager: PortForwardingManager,
+        timeout: TimeInterval = 5,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async -> ForwardingSessionState? {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if let state = await manager.sessionState(for: ruleID), state.status == status {
+                return state
+            }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTFail("Timed out waiting for forwarding status \(status)", file: file, line: line)
+        return await manager.sessionState(for: ruleID)
+    }
+
+    func testUnexpectedListenerCloseRemovesActiveForwardingState() async throws {
+        let (manager, _) = try await makeConnectedForwardingManager()
+        let rule = try PortForwardingRule(
+            type: .local, localHost: "127.0.0.1", localPort: 0,
+            remoteHost: "127.0.0.1", remotePort: 22)
+        let started = try await manager.startForwarding(rule: rule)
+        await manager.closeListener(ruleID: rule.id)
+        let expectedFailure = ForwardingStatus.failed(
+            reason: "Forwarding listener closed unexpectedly")
+        let closedState = await waitForStatus(expectedFailure, ruleID: rule.id, manager: manager)
+        XCTAssertEqual(closedState?.status, expectedFailure)
+        let activeSessions = await manager.activeSessions()
+        XCTAssertTrue(activeSessions.isEmpty)
+        let terminalState = await manager.sessionState(for: rule.id)
+        XCTAssertEqual(terminalState?.boundPort, started.boundPort)
+    }
+
     func testDynamicSOCKS5HandshakeAndRoutingIPv4() async throws {
         let (forwardingManager, echoPort) = try await makeConnectedForwardingManager(
             echoHost: "127.0.0.1"
@@ -370,5 +437,32 @@ final class PortForwardingTests: XCTestCase {
 
         let activeAfter = await forwardingManager.activeSessions()
         XCTAssertEqual(activeAfter.count, 0)
+    }
+}
+
+private actor ForwardingCleanupGate {
+    private(set) var entered = false
+    private var released = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        entered = true
+        guard !released else { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+
+    func waitForEntry(timeout: TimeInterval) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if entered { return true }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        return entered
+    }
+
+    func release() {
+        released = true
+        for waiter in waiters { waiter.resume() }
+        waiters.removeAll()
     }
 }

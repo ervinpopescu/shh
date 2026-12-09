@@ -88,7 +88,12 @@ requires Apple provisioning and physical-device validation for release use.
 
 - **Forwarding:** local, remote, and dynamic SOCKS5 forwarding with rule
   validation, traffic counters, status state, non-loopback approval, and
-  ProxyJump support.
+  ProxyJump support. Active local TCP forwards bound to a loopback address can
+  open an in-app web preview at the live listener port. The preview uses a
+  nonpersistent web data store and restricts top-level navigation to its exact
+  HTTP origin; it ends when its listener or SSH runtime ends or changes. iOS
+  may suspend forwarding while Shh is backgrounded, so the preview is not
+  guaranteed to remain connected.
 - **Bonjour:** `_ssh._tcp` browsing with advertised hostname and port
   resolution, trailing-dot normalization, retained discoveries, and actionable
   network failure states.
@@ -101,6 +106,7 @@ requires Apple provisioning and physical-device validation for release use.
   death, session replacement, explicit dismissal, or leaving the session.
 
 Evidence is in `Tests/ShhSSHTests/PortForwardingTests.swift`,
+`Tests/ShhAppTests/PortForwardingAppTests.swift`,
 `Tests/ShhCoreTests/PortForwardingModelTests.swift`,
 `Tests/ShhSSHTests/BonjourSSHDiscoveryTests.swift`,
 `Tests/ShhAppTests/RestorationAndReachabilityTests.swift`, and
