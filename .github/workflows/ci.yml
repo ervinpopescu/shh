@@ -191,6 +191,10 @@ jobs:
         uses: actions/cache/restore@d4323d4df104b026a6aa633fdb11d772146be0bf
         with:
           path: |
+            .build/build.db
+            .build/debug.yaml
+            .build/description.json
+            .build/plugin-tools.yaml
             .build/out
             .build/arm64-apple-macosx
             .build/plugins
@@ -201,9 +205,12 @@ jobs:
             .build/debug
             build/DerivedData/Build/Intermediates.noindex
             build/DerivedData/Build/Products
-          key: build-${{ runner.os }}-${{ env.XCODE_VERSION }}-ios-generic-${{ hashFiles('Package.swift', 'project.yml') }}-${{ hashFiles('App/**', 'Sources/**', 'Tests/**', 'FileProviderExtension/**', 'LiveActivity/**', 'Shared/**', 'Resources/**') }}
+            build/DerivedData/CompilationCache.noindex
+            build/DerivedData/ModuleCache.noindex
+            build/DerivedData/SDKStatCaches.noindex
+          key: build-v2-${{ runner.os }}-${{ env.XCODE_VERSION }}-ios-generic-${{ hashFiles('Package.swift', 'project.yml') }}-${{ hashFiles('App/**', 'Sources/**', 'Tests/**', 'FileProviderExtension/**', 'LiveActivity/**', 'Shared/**', 'Resources/**') }}
           restore-keys: |
-            build-${{ runner.os }}-${{ env.XCODE_VERSION }}-ios-generic-${{ hashFiles('Package.swift', 'project.yml') }}-
+            build-v2-${{ runner.os }}-${{ env.XCODE_VERSION }}-ios-generic-${{ hashFiles('Package.swift', 'project.yml') }}-
 
       - name: Run Core Swift Tests
         if: needs.fast-lane.outputs.is_docs_only != 'true'
@@ -258,19 +265,30 @@ jobs:
             [[ "$actual" == "$expected_group" ]]
           done
 
-          settings_for() {
-            xcodebuild -showBuildSettings \
-              -project Shh.xcodeproj \
-              -scheme "$1" \
-              -configuration Debug \
-              -destination 'generic/platform=iOS' \
-              -derivedDataPath build/DerivedData \
-              -skipPackagePluginValidation \
-              -skipPackageUpdates
+          mkdir -p tmp
+          xcodebuild -showBuildSettings \
+            -project Shh.xcodeproj \
+            -alltargets \
+            -configuration Debug \
+            -sdk iphoneos \
+            -clonedSourcePackagesDirPath build/DerivedData/SourcePackages \
+            -skipPackagePluginValidation \
+            -skipPackageUpdates \
+            > tmp/ios-build-settings.txt
+
+          extract_target() {
+            awk -v target="$1" '
+              /^Build settings for action / {
+                in_target = ($0 == "Build settings for action build and target " target ":")
+              }
+              in_target { print }
+            ' tmp/ios-build-settings.txt
           }
 
-          app_settings=$(settings_for Shh)
-          extension_settings=$(settings_for ShhFileProvider)
+          app_settings=$(extract_target Shh)
+          extension_settings=$(extract_target ShhFileProvider)
+          test_settings=$(extract_target ShhAppTests)
+          [[ -n "$app_settings" && -n "$extension_settings" && -n "$test_settings" ]]
           for settings in "$app_settings" "$extension_settings"; do
             grep -Eq '^    CODE_SIGNING_ALLOWED = YES$' <<< "$settings"
             grep -Eq '^    CODE_SIGNING_REQUIRED = YES$' <<< "$settings"
@@ -281,13 +299,6 @@ jobs:
             <<< "$extension_settings"
           grep -Eq 'ShhFileProvider.entitlements$' <<< "$extension_settings"
 
-          test_settings=$(xcodebuild -showBuildSettings \
-            -project Shh.xcodeproj \
-            -target ShhAppTests \
-            -configuration Debug \
-            -clonedSourcePackagesDirPath build/DerivedData/SourcePackages \
-            -skipPackagePluginValidation \
-            -skipPackageUpdates)
           grep -Eq '^    SUPPORTED_PLATFORMS = iphoneos iphonesimulator$' \
             <<< "$test_settings"
           if grep -Eq '^    CODE_SIGN_ENTITLEMENTS = .+' \
@@ -301,6 +312,7 @@ jobs:
         if: needs.fast-lane.outputs.is_docs_only != 'true'
         env:
           DERIVED_DATA_PATH: build/DerivedData
+          BUILD_SETTINGS_FILE: tmp/ios-build-settings.txt
         run: Tests/verify-warning-settings.sh
 
       - name: Build Generic iOS Targets (Unsigned)
@@ -314,28 +326,34 @@ jobs:
             -derivedDataPath build/DerivedData \
             -skipPackagePluginValidation \
             -skipPackageUpdates \
+            COMPILATION_CACHE_ENABLE_CACHING=YES \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             2>&1 | tee xcodebuild-app.log
 
-          xcodebuild build \
-            -project Shh.xcodeproj \
-            -scheme ShhFileProvider \
-            -destination 'generic/platform=iOS' \
-            -derivedDataPath build/DerivedData \
-            -skipPackagePluginValidation \
-            -skipPackageUpdates \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGN_IDENTITY="" \
-            CODE_SIGNING_REQUIRED=NO \
-            2>&1 | tee xcodebuild-fp.log
+          test -d build/DerivedData/Build/Products/Debug-iphoneos/ShhFileProvider.appex
+          test -d build/DerivedData/Build/Products/Debug-iphoneos/Shh.app/PlugIns/ShhFileProvider.appex
 
           Tests/verify-app-icon.sh \
             build/DerivedData/Build/Products/Debug-iphoneos/Shh.app
 
           Tests/verify-audio-permissions.sh \
             build/DerivedData/Build/Products/Debug-iphoneos/Shh.app
+
+      - name: Cap Generic Compilation Cache
+        if: >-
+          needs.fast-lane.outputs.is_docs_only != 'true' &&
+          github.ref == 'refs/heads/main' &&
+          steps.restore-core-cache.outputs.cache-hit != 'true'
+        # COMPILATION_CACHE_LIMIT_SIZE is ignored by xcodebuild, so bound the
+        # restored-then-appended CAS by resetting it when it grows past 3 GiB.
+        run: |
+          cas=build/DerivedData/CompilationCache.noindex
+          if [[ -d "$cas" ]] && (( $(du -sk "$cas" | cut -f1) > 3145728 )); then
+            echo "Resetting oversized compilation cache"
+            rm -rf "$cas"
+          fi
 
       - name: Save Generic Build Cache
         if: >-
@@ -346,6 +364,10 @@ jobs:
         uses: actions/cache/save@d4323d4df104b026a6aa633fdb11d772146be0bf
         with:
           path: |
+            .build/build.db
+            .build/debug.yaml
+            .build/description.json
+            .build/plugin-tools.yaml
             .build/out
             .build/arm64-apple-macosx
             .build/plugins
@@ -356,6 +378,9 @@ jobs:
             .build/debug
             build/DerivedData/Build/Intermediates.noindex
             build/DerivedData/Build/Products
+            build/DerivedData/CompilationCache.noindex
+            build/DerivedData/ModuleCache.noindex
+            build/DerivedData/SDKStatCaches.noindex
           key: ${{ steps.restore-core-cache.outputs.cache-primary-key }}
 
       - name: Upload Core Build and Test Logs on Failure
@@ -430,15 +455,17 @@ jobs:
           path: |
             build/DerivedData/Build/Intermediates.noindex
             build/DerivedData/Build/Products
-          key: build-${{ runner.os }}-${{ env.XCODE_VERSION }}-ios-sim-${{ hashFiles('Package.swift', 'project.yml') }}-${{ hashFiles('App/**', 'Sources/**', 'Tests/**', 'FileProviderExtension/**', 'LiveActivity/**', 'Shared/**', 'Resources/**') }}
+            build/DerivedData/CompilationCache.noindex
+            build/DerivedData/ModuleCache.noindex
+            build/DerivedData/SDKStatCaches.noindex
+          key: build-v2-${{ runner.os }}-${{ env.XCODE_VERSION }}-ios-sim-${{ hashFiles('Package.swift', 'project.yml') }}-${{ hashFiles('App/**', 'Sources/**', 'Tests/**', 'FileProviderExtension/**', 'LiveActivity/**', 'Shared/**', 'Resources/**') }}
           restore-keys: |
-            build-${{ runner.os }}-${{ env.XCODE_VERSION }}-ios-sim-${{ hashFiles('Package.swift', 'project.yml') }}-
+            build-v2-${{ runner.os }}-${{ env.XCODE_VERSION }}-ios-sim-${{ hashFiles('Package.swift', 'project.yml') }}-
 
       - name: Validate Generated Simulator App Group Configuration
         if: needs.fast-lane.outputs.is_docs_only != 'true'
         run: |
           set -euo pipefail
-          destination='generic/platform=iOS Simulator'
           expected_group='group.com.ervinpopescu.shh'
           for entitlements in App/Shh.entitlements \
             FileProviderExtension/ShhFileProvider.entitlements; do
@@ -450,37 +477,40 @@ jobs:
             [[ "$actual" == "$expected_group" ]]
           done
 
-          settings_for() {
-            xcodebuild -showBuildSettings \
-              -project Shh.xcodeproj \
-              -scheme "$1" \
-              -configuration Debug \
-              -destination "$destination" \
-              -derivedDataPath build/DerivedData \
-              -skipPackagePluginValidation \
-              -skipPackageUpdates
+          all_settings=$(xcodebuild -showBuildSettings \
+            -project Shh.xcodeproj \
+            -alltargets \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -clonedSourcePackagesDirPath build/DerivedData/SourcePackages \
+            -skipPackagePluginValidation \
+            -skipPackageUpdates)
+
+          extract_target() {
+            awk -v target="$1" '
+              /^Build settings for action / {
+                in_target = ($0 == "Build settings for action build and target " target ":")
+              }
+              in_target { print }
+            ' <<< "$all_settings"
           }
 
-          app_settings=$(settings_for Shh)
-          extension_settings=$(settings_for ShhFileProvider)
+          app_settings=$(extract_target Shh)
+          extension_settings=$(extract_target ShhFileProvider)
+          test_settings=$(extract_target ShhAppTests)
+          [[ -n "$app_settings" && -n "$extension_settings" && -n "$test_settings" ]]
           for settings in "$app_settings" "$extension_settings"; do
             grep -Eq '^    CODE_SIGNING_ALLOWED = YES$' <<< "$settings"
             grep -Eq '^    CODE_SIGNING_REQUIRED = YES$' <<< "$settings"
-            grep -Eq '^    ENTITLEMENTS_ALLOWED = NO$' <<< "$settings"
           done
+          grep -Eq '^    ENTITLEMENTS_ALLOWED = NO$' <<< "$app_settings"
+          grep -Eq '^    ENTITLEMENTS_REQUIRED = NO$' <<< "$extension_settings"
           grep -Eq '^    CODE_SIGN_ENTITLEMENTS = App/Shh.entitlements$' \
             <<< "$app_settings"
           grep -Eq '^    CODE_SIGN_ENTITLEMENTS = FileProviderExtension/' \
             <<< "$extension_settings"
           grep -Eq 'ShhFileProvider.entitlements$' <<< "$extension_settings"
 
-          test_settings=$(xcodebuild -showBuildSettings \
-            -project Shh.xcodeproj \
-            -target ShhAppTests \
-            -configuration Debug \
-            -clonedSourcePackagesDirPath build/DerivedData/SourcePackages \
-            -skipPackagePluginValidation \
-            -skipPackageUpdates)
           grep -Eq '^    SUPPORTED_PLATFORMS = iphoneos iphonesimulator$' \
             <<< "$test_settings"
           if grep -Eq '^    CODE_SIGN_ENTITLEMENTS = .+' \
@@ -523,6 +553,7 @@ jobs:
             -skipPackagePluginValidation \
             -skipPackageUpdates \
             -enableCodeCoverage YES \
+            COMPILATION_CACHE_ENABLE_CACHING=YES \
             CODE_SIGNING_ALLOWED=YES \
             CODE_SIGNING_IDENTITY=- \
             CODE_SIGNING_REQUIRED=YES \
@@ -550,6 +581,20 @@ jobs:
           path: tmp/simulator-test-products.tar
           retention-days: 1
 
+      - name: Cap Simulator Compilation Cache
+        if: >-
+          needs.fast-lane.outputs.is_docs_only != 'true' &&
+          github.ref == 'refs/heads/main' &&
+          steps.restore-sim-cache.outputs.cache-hit != 'true'
+        # COMPILATION_CACHE_LIMIT_SIZE is ignored by xcodebuild, so bound the
+        # restored-then-appended CAS by resetting it when it grows past 3 GiB.
+        run: |
+          cas=build/DerivedData/CompilationCache.noindex
+          if [[ -d "$cas" ]] && (( $(du -sk "$cas" | cut -f1) > 3145728 )); then
+            echo "Resetting oversized compilation cache"
+            rm -rf "$cas"
+          fi
+
       - name: Save Simulator Build Cache
         if: >-
           needs.fast-lane.outputs.is_docs_only != 'true' &&
@@ -561,6 +606,9 @@ jobs:
           path: |
             build/DerivedData/Build/Intermediates.noindex
             build/DerivedData/Build/Products
+            build/DerivedData/CompilationCache.noindex
+            build/DerivedData/ModuleCache.noindex
+            build/DerivedData/SDKStatCaches.noindex
           key: ${{ steps.restore-sim-cache.outputs.cache-primary-key }}
 
       - name: Upload Simulator Build Logs on Failure

@@ -4,6 +4,9 @@ options:
   deploymentTarget:
     iOS: "17.0"
   createIntermediateGroups: true
+settings:
+  base:
+    COMPILATION_CACHE_ENABLE_CACHING: YES
 packages:
   ShhCore:
     path: .
