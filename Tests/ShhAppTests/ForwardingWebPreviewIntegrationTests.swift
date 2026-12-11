@@ -247,17 +247,12 @@ final class ForwardingWebPreviewIntegrationTests: XCTestCase {
             if webView.title == title { return }
             try await Task.sleep(nanoseconds: 50_000_000)
         }
-        let urlSummary: String
-        if let url = webView.url {
-            let port = url.port.map { String($0) } ?? "<default>"
-            urlSummary = "\(url.scheme ?? "<none>")://\(url.host ?? "<none>"):\(port)\(url.path)"
-        } else {
-            urlSummary = "<none>"
-        }
         XCTFail(
             "Expected WKWebView to render the forwarded page "
-                + "(fixture root requests: \(fixture.requestCount(for: "/")), "
-                + "URL: \(urlSummary), isLoading: \(webView.isLoading))")
+                + "(root requests: \(fixture.requestCount(for: "/")), "
+                + "root response write: \(fixture.rootResponseWriteStatus()), "
+                + "/frame requests: \(fixture.requestCount(for: "/frame")), "
+                + "isLoading: \(webView.isLoading))")
     }
 
     private func waitForWebViewRemoval(from view: UIView) async throws {
@@ -303,6 +298,10 @@ private final class PreviewHTTPFixture: @unchecked Sendable {
         requestCounter.count(for: path)
     }
 
+    func rootResponseWriteStatus() -> String {
+        requestCounter.rootResponseWriteStatus
+    }
+
     func stop() async throws {
         _ = try? await channel?.close().get()
         try await group.shutdownGracefully()
@@ -340,13 +339,22 @@ private actor PreviewCloseGate {
 private final class PreviewRequestCounter: @unchecked Sendable {
     private let lock = NSLock()
     private var counts: [String: Int] = [:]
+    private var rootResponseWrite = "pending"
 
     func record(_ path: String) {
         lock.withLock { counts[path, default: 0] += 1 }
     }
 
+    func recordRootResponseWrite(succeeded: Bool) {
+        lock.withLock { rootResponseWrite = succeeded ? "success" : "failure" }
+    }
+
     func count(for path: String) -> Int {
         lock.withLock { counts[path, default: 0] }
+    }
+
+    var rootResponseWriteStatus: String {
+        lock.withLock { rootResponseWrite }
     }
 }
 
@@ -396,11 +404,20 @@ private final class PreviewHTTPHandler: ChannelInboundHandler, @unchecked Sendab
         }
 
         requestCounter.record(path)
+        let requestCounter = self.requestCounter
         let channel = context.channel
         let writeResponse: @Sendable () -> Void = {
             var responseBuffer = channel.allocator.buffer(capacity: response.utf8.count)
             responseBuffer.writeString(response)
-            channel.writeAndFlush(responseBuffer).whenComplete { _ in
+            channel.writeAndFlush(responseBuffer).whenComplete { result in
+                if path == "/" {
+                    switch result {
+                    case .success:
+                        requestCounter.recordRootResponseWrite(succeeded: true)
+                    case .failure:
+                        requestCounter.recordRootResponseWrite(succeeded: false)
+                    }
+                }
                 channel.close(promise: nil)
             }
         }
