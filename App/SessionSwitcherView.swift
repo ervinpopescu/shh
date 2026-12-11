@@ -7,6 +7,7 @@ struct SessionSwitcherBar: View {
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @EnvironmentObject private var container: AppContainer
     @State private var showingHostPicker = false
+    @State private var showingHerdrInbox = false
 
     private var isCompact: Bool { AppControlSizing.isCompact(horizontalSizeClass) }
 
@@ -28,6 +29,22 @@ struct SessionSwitcherBar: View {
                             }
                         }
                     )
+                }
+
+                Button {
+                    showingHerdrInbox = true
+                } label: {
+                    Image(systemName: "tray.full")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(minWidth: 44, minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Herdr agent inbox")
+                .accessibilityIdentifier("herdr-inbox-switcher-button")
+                .sheet(isPresented: $showingHerdrInbox) {
+                    HerdrInboxView().environmentObject(container)
                 }
 
                 Button(action: {

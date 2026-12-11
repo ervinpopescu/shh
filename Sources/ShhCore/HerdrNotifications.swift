@@ -320,13 +320,14 @@ public struct HerdrNotificationDetector: Sendable {
     /// Strips ANSI escapes, control characters, newlines, and active secrets from notification text.
     /// Untrusted remote command strings, reason/summary fields, and terminal output are never
     /// included in notification payloads.
-    static func sanitize(
+    public static func sanitize(
         _ raw: String,
         redactor: Redactor,
         fallback: String,
         maxLength: Int = 64
     ) -> String {
-        let ansiStripped = HerdrOutputParser.stripANSIEscapes(raw)
+        let redactedInput = redactor.redact(raw)
+        let ansiStripped = HerdrOutputParser.stripANSIEscapes(redactedInput)
         let controlCleaned = String(
             ansiStripped.unicodeScalars.map { scalar in
                 if scalar.value < 0x20 || scalar.value == 0x7F {
@@ -341,8 +342,7 @@ public struct HerdrNotificationDetector: Sendable {
             .joined(separator: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !collapsed.isEmpty else { return fallback }
-        let redacted = redactor.redact(collapsed)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let redacted = collapsed
         guard !redacted.isEmpty else { return fallback }
         if redacted.count <= maxLength {
             return redacted
