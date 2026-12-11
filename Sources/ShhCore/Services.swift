@@ -153,6 +153,9 @@ public extension SSHTransport {
 }
 
 public actor DemoSSHConnection: SSHConnection, SSHCommandExecuting {
+    public static let demoPiInstanceID = "ShhDemoPiInstance001"
+    private static let demoPiRequestID = "ShhDemoPiRequest001"
+    private var hasPendingDemoPiQuestion = true
     private var isClosed = false
     private var continuation: AsyncThrowingStream<TerminalEvent, Error>.Continuation?
     private var commandHandler: (@Sendable (String) -> SSHCommandResult)?
@@ -292,7 +295,32 @@ public actor DemoSSHConnection: SSHConnection, SSHCommandExecuting {
 
         let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
         let result: SSHCommandResult
-        if trimmed == TmuxCommand.probe() || trimmed == "tmux -V" {
+        if trimmed == "shh-pi-bridge status '\(Self.demoPiInstanceID)'" {
+            let request: Any =
+                hasPendingDemoPiQuestion
+                ? [
+                    "id": Self.demoPiRequestID,
+                    "question": "Which demo answer should reach Pi?",
+                    "options": ["A", "Second choice"],
+                ] as [String: Any]
+                : NSNull()
+            let payload: [String: Any] = [
+                "v": 1,
+                "instance": Self.demoPiInstanceID,
+                "request": request,
+            ]
+            let data = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data()
+            result = SSHCommandResult(
+                exitCode: 0, stdout: String(data: data, encoding: .utf8) ?? "", stderr: "")
+        } else if trimmed.hasPrefix(
+            "shh-pi-bridge answer '\(Self.demoPiInstanceID)' '\(Self.demoPiRequestID)' "
+        ),
+            let index = Int(trimmed.split(separator: " ").last ?? ""),
+            (0..<2).contains(index), hasPendingDemoPiQuestion
+        {
+            hasPendingDemoPiQuestion = false
+            result = SSHCommandResult(exitCode: 0, stdout: #"{"v":1,"result":"accepted"}"#)
+        } else if trimmed == TmuxCommand.probe() || trimmed == "tmux -V" {
             result = SSHCommandResult(exitCode: 0, stdout: "tmux 3.4\n", stderr: "")
         } else if trimmed == TmuxCommand.listSessions || trimmed.contains("list-sessions") {
             let sample = "$0|demo-main|1|1700000000|1700000000|1\n"

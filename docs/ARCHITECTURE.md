@@ -26,6 +26,8 @@ extensions.
   contracts, change anchors, and LRU cache eviction rules.
 - **Mosh & Herdr Contracts:** Datagram parsing, command templates, and
   output parsers.
+- **Pi Question Cards:** Bounded versioned response parsing, opaque-ID
+  validation, fixed bridge command construction, and submission state.
 - **Command Dial & Multiplexer Controls:** Node hierarchies, navigation
   state, preferences, insert-only literal validation, typed tmux/herdr
   control commands (`TmuxControl`, `HerdrControl`), and client identity
@@ -90,7 +92,8 @@ extensions.
   background audio modes, and probes transport responsiveness on
   foreground return before reconnecting. Forwards Bonjour discovery
   state invalidations to drive reactive status and retry banners in
-  host views.
+  host views. The Herdr pane UI optionally polls the explicit Pi question
+  bridge over SSH, keeping instance links in the owning runtime only.
 - **Command Dial UI:** `CommandDialSurface` and `CommandDialTrigger`
   providing thumb-reachable overlay navigation, hit-testing isolation,
   and gesture handling over the terminal view.
