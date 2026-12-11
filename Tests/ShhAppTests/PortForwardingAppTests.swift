@@ -1,9 +1,10 @@
-import SwiftUI
-import XCTest
-@testable import Shh
 import ShhCore
 import ShhSSH
 import ShhTerminal
+import SwiftUI
+import XCTest
+
+@testable import Shh
 
 @MainActor
 final class PortForwardingAppTests: XCTestCase {
@@ -67,14 +68,18 @@ final class PortForwardingAppTests: XCTestCase {
         let catalog = InMemoryCatalog(seedDemoData: false)
         let credStore = InMemoryCredentialStore()
 
-        let b1Ident = try IdentityDescriptor(name: "B1 Key", kind: .password, keychainReference: "kc-b1")
+        let b1Ident = try IdentityDescriptor(
+            name: "B1 Key", kind: .password, keychainReference: "kc-b1")
         try await catalog.save(b1Ident)
-        let bastion1 = try Host(name: "Bastion 1", hostname: "b1.example.com", username: "u1", identityID: b1Ident.id)
+        let bastion1 = try Host(
+            name: "Bastion 1", hostname: "b1.example.com", username: "u1", identityID: b1Ident.id)
         try await catalog.save(bastion1)
 
-        let b2Ident = try IdentityDescriptor(name: "B2 Key", kind: .password, keychainReference: "kc-b2")
+        let b2Ident = try IdentityDescriptor(
+            name: "B2 Key", kind: .password, keychainReference: "kc-b2")
         try await catalog.save(b2Ident)
-        let bastion2 = try Host(name: "Bastion 2", hostname: "b2.example.com", username: "u2", identityID: b2Ident.id)
+        let bastion2 = try Host(
+            name: "Bastion 2", hostname: "b2.example.com", username: "u2", identityID: b2Ident.id)
         try await catalog.save(bastion2)
 
         let target = try Host(
@@ -116,7 +121,10 @@ final class PortForwardingAppTests: XCTestCase {
         // Attempting to connect when a jump bastion does not exist in catalog
         await container.connect(to: target)
         XCTAssertEqual(container.activeSession?.state, .failed)
-        XCTAssertTrue(container.terminalText.contains("Unsupported") || container.terminalText.contains("unavailable") || container.terminalText.contains("failed"))
+        XCTAssertTrue(
+            container.terminalText.contains("Unsupported")
+                || container.terminalText.contains("unavailable")
+                || container.terminalText.contains("failed"))
     }
 
     // MARK: - 2. Port Forwarding Lifecycle
@@ -148,7 +156,9 @@ final class PortForwardingAppTests: XCTestCase {
             forwardingRules: [rule1, rule2]
         )
 
-        let demoChallenge = HostKeyChallenge(hostname: "demo.invalid", port: 22, algorithm: "ssh-ed25519", fingerprint: "SHA256:demo-fingerprint")
+        let demoChallenge = HostKeyChallenge(
+            hostname: "demo.invalid", port: 22, algorithm: "ssh-ed25519",
+            fingerprint: "SHA256:demo-fingerprint")
         await container.trustStore.save(demoChallenge)
 
         await container.connect(to: host)
@@ -156,8 +166,10 @@ final class PortForwardingAppTests: XCTestCase {
 
         // Give the auto-start task a brief moment to finish updating published sessions
         let deadline = DispatchTime.now().uptimeNanoseconds + 1_000_000_000
-        while container.forwardingSessions.first(where: { $0.ruleID == rule1.id })?.status != .active
-            && DispatchTime.now().uptimeNanoseconds < deadline {
+        while container.forwardingSessions.first(where: { $0.ruleID == rule1.id })?.status
+            != .active
+            && DispatchTime.now().uptimeNanoseconds < deadline
+        {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
 
@@ -199,7 +211,9 @@ final class PortForwardingAppTests: XCTestCase {
             username: "dev",
             forwardingRules: [rule1, rule2]
         )
-        let challenge = HostKeyChallenge(hostname: "demo.invalid", port: 22, algorithm: "ssh-ed25519", fingerprint: "SHA256:demo-fingerprint")
+        let challenge = HostKeyChallenge(
+            hostname: "demo.invalid", port: 22, algorithm: "ssh-ed25519",
+            fingerprint: "SHA256:demo-fingerprint")
         await container.trustStore.save(challenge)
 
         await container.connect(to: host)
@@ -222,7 +236,8 @@ final class PortForwardingAppTests: XCTestCase {
         await container.stopForwarding(ruleID: rule1.id)
         try await Task.sleep(nanoseconds: 20_000_000)
         XCTAssertEqual(container.activeForwardersCount, 1)
-        XCTAssertEqual(container.forwardingSessions.first(where: { $0.ruleID == rule1.id })?.status, .stopped)
+        XCTAssertEqual(
+            container.forwardingSessions.first(where: { $0.ruleID == rule1.id })?.status, .stopped)
 
         // Stop All
         await container.stopAllForwarding()
@@ -240,7 +255,9 @@ final class PortForwardingAppTests: XCTestCase {
             username: "dev"
         )
         try await catalog.save(host)
-        let challenge = HostKeyChallenge(hostname: "demo.invalid", port: 22, algorithm: "ssh-ed25519", fingerprint: "SHA256:demo-fingerprint")
+        let challenge = HostKeyChallenge(
+            hostname: "demo.invalid", port: 22, algorithm: "ssh-ed25519",
+            fingerprint: "SHA256:demo-fingerprint")
         await container.trustStore.save(challenge)
 
         await container.connect(to: host)
@@ -293,13 +310,16 @@ final class PortForwardingAppTests: XCTestCase {
             username: "dev",
             forwardingRules: [rule]
         )
-        let challenge = HostKeyChallenge(hostname: "demo.invalid", port: 22, algorithm: "ssh-ed25519", fingerprint: "SHA256:demo-fingerprint")
+        let challenge = HostKeyChallenge(
+            hostname: "demo.invalid", port: 22, algorithm: "ssh-ed25519",
+            fingerprint: "SHA256:demo-fingerprint")
         await container.trustStore.save(challenge)
 
         await container.connect(to: host)
         let disconnectHostDeadline = DispatchTime.now().uptimeNanoseconds + 1_000_000_000
         while container.activeForwardersCount != 1
-            && DispatchTime.now().uptimeNanoseconds < disconnectHostDeadline {
+            && DispatchTime.now().uptimeNanoseconds < disconnectHostDeadline
+        {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         XCTAssertEqual(container.activeForwardersCount, 1)
@@ -498,6 +518,165 @@ final class PortForwardingAppTests: XCTestCase {
         }
     }
 
+    func testForwardingWebPreviewEligibilityURLAndOriginPolicy() throws {
+        XCTAssertFalse(
+            ForwardingWebPreview.hasLiveListener(using: DemoPortForwardingManager()))
+        XCTAssertFalse(ForwardingWebPreview.hasLiveListener(using: nil))
+
+        let local = try PortForwardingRule(
+            name: "Web", type: .local, localHost: "127.0.0.42", localPort: 8080,
+            remoteHost: "web", remotePort: 80
+        )
+        let live = ForwardingSessionState(
+            ruleID: local.id, rule: local, status: .active, boundPort: 43127
+        )
+        let runtimeID = UUID()
+        let preview = try XCTUnwrap(
+            ForwardingWebPreview(rule: local, session: live, runtimeID: runtimeID)
+        )
+        XCTAssertEqual(preview.url.absoluteString, "http://127.0.0.42:43127/")
+
+        let ipv6 = try PortForwardingRule(
+            name: "IPv6", type: .local, localHost: "::1", localPort: 8080,
+            remoteHost: "web", remotePort: 80
+        )
+        let ipv6Session = ForwardingSessionState(
+            ruleID: ipv6.id, rule: ipv6, status: .active, boundPort: 45678
+        )
+        let ipv6Preview = try XCTUnwrap(
+            ForwardingWebPreview(rule: ipv6, session: ipv6Session, runtimeID: runtimeID)
+        )
+        XCTAssertEqual(ipv6Preview.url.absoluteString, "http://[::1]:45678/")
+        let expandedIPv6 = try PortForwardingRule(
+            name: "Expanded IPv6", type: .local, localHost: "0:0:0:0:0:0:0:1",
+            localPort: 8080, remoteHost: "web", remotePort: 80)
+        let expandedIPv6Preview = try XCTUnwrap(
+            ForwardingWebPreview(
+                rule: expandedIPv6,
+                session: ForwardingSessionState(
+                    ruleID: expandedIPv6.id, rule: expandedIPv6, status: .active,
+                    boundPort: 45678),
+                runtimeID: runtimeID))
+        XCTAssertEqual(expandedIPv6Preview.url.absoluteString, "http://[::1]:45678/")
+        let canonicalIPv6Origin = try XCTUnwrap(URL(string: "http://[::1]:45678/"))
+        XCTAssertTrue(
+            expandedIPv6Preview.allowsNavigation(
+                to: canonicalIPv6Origin))
+
+        let malformedIPv4 = try PortForwardingRule(
+            name: "Malformed IPv4", type: .local, localHost: "127.0.0.1\0:evil",
+            localPort: 8080, remoteHost: "web", remotePort: 80)
+        XCTAssertNil(
+            ForwardingWebPreview(
+                rule: malformedIPv4,
+                session: ForwardingSessionState(
+                    ruleID: malformedIPv4.id, rule: malformedIPv4, status: .active,
+                    boundPort: 45678),
+                runtimeID: runtimeID))
+
+        XCTAssertTrue(preview.allowsNavigation(to: preview.url))
+        XCTAssertFalse(
+            preview.allowsNavigation(
+                to: preview.url, shouldPerformDownload: true))
+        XCTAssertFalse(
+            preview.allowsNavigation(
+                to: URL(string: "https://127.0.0.42:43127/")!))
+        XCTAssertFalse(
+            preview.allowsNavigation(
+                to: URL(string: "http://example.com:43127/")!))
+        XCTAssertFalse(
+            preview.allowsNavigation(
+                to: URL(string: "http://127.0.0.42:43128/")!))
+        XCTAssertFalse(
+            preview.allowsNavigation(to: URL(string: "file:///etc/passwd")!))
+        XCTAssertTrue(preview.allowsNavigation(to: preview.url))
+        XCTAssertFalse(
+            preview.allowsNavigation(
+                to: URL(string: "http://example.com:43127/")!))
+        XCTAssertTrue(
+            preview.allowsResponse(to: preview.url, canShowMIMEType: true))
+        XCTAssertFalse(
+            preview.allowsResponse(
+                to: preview.url, canShowMIMEType: true, isAttachment: true))
+        XCTAssertFalse(
+            preview.allowsResponse(to: preview.url, canShowMIMEType: false))
+        XCTAssertFalse(
+            preview.allowsResponse(
+                to: URL(string: "http://example.com/")!,
+                canShowMIMEType: true))
+        XCTAssertTrue(
+            preview.allowsResponse(to: preview.url, canShowMIMEType: true))
+        XCTAssertFalse(
+            preview.allowsResponse(
+                to: URL(string: "http://example.com:43127/")!,
+                canShowMIMEType: true))
+
+        var stopped = live
+        stopped.status = .stopped
+        XCTAssertNil(ForwardingWebPreview(rule: local, session: stopped, runtimeID: runtimeID))
+        XCTAssertNil(
+            ForwardingWebPreview(
+                rule: ipv6,
+                session: ForwardingSessionState(
+                    ruleID: ipv6.id, rule: ipv6, status: .starting, boundPort: 45678
+                ), runtimeID: runtimeID))
+
+        let remote = try PortForwardingRule(
+            name: "Remote", type: .remote, localHost: "127.0.0.1", localPort: 8080,
+            remoteHost: "0.0.0.0", remotePort: 80
+        )
+        XCTAssertNil(
+            ForwardingWebPreview(
+                rule: remote,
+                session: ForwardingSessionState(
+                    ruleID: remote.id, rule: remote, status: .active, boundPort: 80
+                ), runtimeID: runtimeID))
+        var mismatchedSessionRule = live
+        mismatchedSessionRule.rule = try PortForwardingRule(
+            id: local.id, name: "SOCKS", type: .dynamic, localPort: 8080)
+        XCTAssertNil(
+            ForwardingWebPreview(rule: local, session: mismatchedSessionRule, runtimeID: runtimeID))
+
+        let socks = try PortForwardingRule(name: "SOCKS", type: .dynamic, localPort: 1080)
+        XCTAssertNil(
+            ForwardingWebPreview(
+                rule: socks,
+                session: ForwardingSessionState(
+                    ruleID: socks.id, rule: socks, status: .active, boundPort: 1080
+                ), runtimeID: runtimeID))
+
+        for address in ["0.0.0.0", "::", "localhost", "192.168.1.5"] {
+            let wildcard = try PortForwardingRule(
+                name: address, type: .local, localHost: address, localPort: 8000,
+                remoteHost: "web", remotePort: 80
+            )
+            XCTAssertNil(
+                ForwardingWebPreview(
+                    rule: wildcard,
+                    session: ForwardingSessionState(
+                        ruleID: wildcard.id, rule: wildcard, status: .active, boundPort: 8000
+                    ), runtimeID: runtimeID))
+        }
+
+        XCTAssertTrue(preview.remainsCurrent(in: [live], runtimeID: runtimeID, connected: true))
+        XCTAssertFalse(preview.remainsCurrent(in: [live], runtimeID: UUID(), connected: true))
+        XCTAssertFalse(preview.remainsCurrent(in: [stopped], runtimeID: runtimeID, connected: true))
+        var stopping = live
+        stopping.status = .stopping
+        XCTAssertFalse(
+            preview.remainsCurrent(in: [stopping], runtimeID: runtimeID, connected: true))
+        let replacement = ForwardingSessionState(
+            id: UUID(), ruleID: local.id, rule: local, status: .active, boundPort: 43127
+        )
+        XCTAssertFalse(
+            preview.remainsCurrent(in: [replacement], runtimeID: runtimeID, connected: true))
+        var changedPort = live
+        changedPort.boundPort = 43128
+        XCTAssertFalse(
+            preview.remainsCurrent(in: [changedPort], runtimeID: runtimeID, connected: true))
+        XCTAssertFalse(preview.remainsCurrent(in: [live], runtimeID: runtimeID, connected: false))
+    }
+
     // MARK: - 4. UI State, VoiceOver Accessibility & Dynamic Type
 
     func testPortForwardingSheetRenderingAndAccessibility() throws {
@@ -510,10 +689,10 @@ final class PortForwardingAppTests: XCTestCase {
         _ = controller.view
 
         // Verify view loads without crashing across iPhone and iPad traits
-        controller.view.bounds = CGRect(x: 0, y: 0, width: 393, height: 852) // iPhone 16 Pro
+        controller.view.bounds = CGRect(x: 0, y: 0, width: 393, height: 852)  // iPhone 16 Pro
         controller.view.layoutIfNeeded()
 
-        controller.view.bounds = CGRect(x: 0, y: 0, width: 1024, height: 1366) // iPad Pro 12.9
+        controller.view.bounds = CGRect(x: 0, y: 0, width: 1024, height: 1366)  // iPad Pro 12.9
         controller.view.layoutIfNeeded()
     }
 
@@ -633,7 +812,9 @@ final class PortForwardingAppTests: XCTestCase {
             username: "dev",
             forwardingRules: [nonLoopbackRule, loopbackRule]
         )
-        let challenge = HostKeyChallenge(hostname: "demo.invalid", port: 22, algorithm: "ssh-ed25519", fingerprint: "SHA256:demo-fingerprint")
+        let challenge = HostKeyChallenge(
+            hostname: "demo.invalid", port: 22, algorithm: "ssh-ed25519",
+            fingerprint: "SHA256:demo-fingerprint")
         await container.trustStore.save(challenge)
 
         await container.connect(to: host)
@@ -642,11 +823,14 @@ final class PortForwardingAppTests: XCTestCase {
 
         // Non-loopback rule was skipped; only loopback rule started
         XCTAssertEqual(container.activeForwardersCount, 1)
-        let nonLoopbackSession = container.forwardingSessions.first(where: { $0.ruleID == nonLoopbackRule.id })
+        let nonLoopbackSession = container.forwardingSessions.first(where: {
+            $0.ruleID == nonLoopbackRule.id
+        })
         XCTAssertTrue(nonLoopbackSession == nil || nonLoopbackSession?.status != .active)
         XCTAssertNotNil(container.forwardingErrorMessage)
         XCTAssertTrue(container.forwardingErrorMessage?.contains("requires approval") == true)
-        XCTAssertTrue(container.terminalController.currentTranscript(limit: 10).contains("requires approval"))
+        XCTAssertTrue(
+            container.terminalController.currentTranscript(limit: 10).contains("requires approval"))
     }
 
     func testNonLoopbackRuleNotAutoStartedOnAddRule() async throws {
@@ -657,7 +841,9 @@ final class PortForwardingAppTests: XCTestCase {
             hostname: "demo.invalid",
             username: "dev"
         )
-        let challenge = HostKeyChallenge(hostname: "demo.invalid", port: 22, algorithm: "ssh-ed25519", fingerprint: "SHA256:demo-fingerprint")
+        let challenge = HostKeyChallenge(
+            hostname: "demo.invalid", port: 22, algorithm: "ssh-ed25519",
+            fingerprint: "SHA256:demo-fingerprint")
         await container.trustStore.save(challenge)
 
         await container.connect(to: host)
@@ -699,7 +885,9 @@ final class PortForwardingAppTests: XCTestCase {
             username: "dev",
             forwardingRules: [rule]
         )
-        let challenge = HostKeyChallenge(hostname: "demo.invalid", port: 22, algorithm: "ssh-ed25519", fingerprint: "SHA256:demo-fingerprint")
+        let challenge = HostKeyChallenge(
+            hostname: "demo.invalid", port: 22, algorithm: "ssh-ed25519",
+            fingerprint: "SHA256:demo-fingerprint")
         await container.trustStore.save(challenge)
 
         await container.connect(to: host)
@@ -745,7 +933,9 @@ final class PortForwardingAppTests: XCTestCase {
             forwardingRules: [rule1, rule2]
         )
         try await catalog.save(host)
-        let challenge = HostKeyChallenge(hostname: "demo.invalid", port: 22, algorithm: "ssh-ed25519", fingerprint: "SHA256:demo-fingerprint")
+        let challenge = HostKeyChallenge(
+            hostname: "demo.invalid", port: 22, algorithm: "ssh-ed25519",
+            fingerprint: "SHA256:demo-fingerprint")
         await container.trustStore.save(challenge)
 
         await container.connect(to: host)
@@ -844,7 +1034,10 @@ final class PortForwardingAppTests: XCTestCase {
             username: "dev",
             forwardingRules: [rule]
         )
-        await container.trustStore.save(HostKeyChallenge(hostname: "demo.invalid", port: 22, algorithm: "ssh-ed25519", fingerprint: "SHA256:demo-fingerprint"))
+        await container.trustStore.save(
+            HostKeyChallenge(
+                hostname: "demo.invalid", port: 22, algorithm: "ssh-ed25519",
+                fingerprint: "SHA256:demo-fingerprint"))
         await container.connect(to: host)
         try await Task.sleep(nanoseconds: 30_000_000)
         XCTAssertEqual(container.activeForwardersCount, 1)
@@ -854,7 +1047,10 @@ final class PortForwardingAppTests: XCTestCase {
         try await Task.sleep(nanoseconds: 30_000_000)
 
         // Session exists in stopped state
-        XCTAssertTrue(container.forwardingSessions.contains(where: { $0.ruleID == rule.id && $0.status == .stopped }))
+        XCTAssertTrue(
+            container.forwardingSessions.contains(where: {
+                $0.ruleID == rule.id && $0.status == .stopped
+            }))
 
         // Host rules is empty
         XCTAssertEqual(container.activeHost?.forwardingRules.count, 0)
@@ -866,6 +1062,37 @@ final class PortForwardingAppTests: XCTestCase {
         controller.view.bounds = CGRect(x: 0, y: 0, width: 393, height: 852)
         controller.view.layoutIfNeeded()
         XCTAssertEqual(container.activeForwardersCount, 0)
+    }
+
+    func testManualForwardingStartDoesNotPublishToNewlySelectedSession() async throws {
+        let manager = StopInterleavingPortForwardingManager()
+        let transport = ControllableTransport()
+        transport.onConnect = { _ in MockSSHConnection() }
+        let container = AppContainer(transport: transport, portForwardingManager: manager)
+        let rule = try PortForwardingRule(
+            name: "Owner A", type: .local, localHost: "127.0.0.1", localPort: 8090,
+            remoteHost: "localhost", remotePort: 80, enabled: false)
+        let hostA = try Host(name: "Owner A", hostname: "owner-a.test", username: "dev")
+        let hostB = try Host(name: "Owner B", hostname: "owner-b.test", username: "dev")
+
+        await container.connect(to: hostA)
+        let sessionAID = try XCTUnwrap(container.selectedSessionID)
+        await manager.waitForStreamStart()
+        await manager.pauseNextStart()
+        let starting = Task { @MainActor in try await container.startForwarding(rule: rule) }
+        let startPaused = await manager.waitForStartToPause(timeout: 5)
+        XCTAssertTrue(startPaused)
+
+        await container.connect(to: hostB)
+        let sessionBID = try XCTUnwrap(container.selectedSessionID)
+        XCTAssertNotEqual(sessionAID, sessionBID)
+        await manager.releasePausedStart()
+        _ = try await starting.value
+
+        XCTAssertEqual(container.selectedSessionID, sessionBID)
+        XCTAssertFalse(container.forwardingSessions.contains(where: { $0.ruleID == rule.id }))
+        let ownerState = await manager.sessionState(for: rule.id)
+        XCTAssertEqual(ownerState?.status, .active)
     }
 
     func testStopForwardingPreservesStoppedStateWhenStreamYieldsDuringStop() async throws {
@@ -912,6 +1139,16 @@ final class PortForwardingAppTests: XCTestCase {
         // before stopForwarding resumes from the manager call.
         await Task.yield()
 
+        XCTAssertEqual(
+            container.forwardingSessions.first(where: { $0.ruleID == rule1.id })?.status,
+            .stopping
+        )
+        do {
+            _ = try await container.startForwarding(rule: rule1)
+            XCTFail("A start must be rejected while the same rule is stopping")
+        } catch {
+            XCTAssertEqual(error as? TransportError, .cancelled)
+        }
         await manager.releasePausedStop()
         await stopTask.value
 
@@ -923,6 +1160,42 @@ final class PortForwardingAppTests: XCTestCase {
             container.forwardingSessions.first(where: { $0.ruleID == rule2.id })?.status,
             .active
         )
+    }
+
+    func testStopAllKeepsEveryRuleStoppingWhileFirstStopIsPaused() async throws {
+        let manager = StopInterleavingPortForwardingManager()
+        let transport = ControllableTransport()
+        transport.onConnect = { _ in MockSSHConnection() }
+        let container = AppContainer(transport: transport, portForwardingManager: manager)
+        let rule1 = try PortForwardingRule(
+            name: "Rule A", type: .local, localHost: "127.0.0.1", localPort: 8083,
+            remoteHost: "localhost", remotePort: 80, enabled: false)
+        let rule2 = try PortForwardingRule(
+            name: "Rule B", type: .local, localHost: "127.0.0.1", localPort: 8084,
+            remoteHost: "localhost", remotePort: 80, enabled: false)
+        let host = try Host(
+            name: "Stop All Host", hostname: "stop-all.test", username: "dev",
+            forwardingRules: [rule1, rule2])
+
+        await container.connect(to: host)
+        await manager.waitForStreamStart()
+        _ = try await container.startForwarding(rule: rule1)
+        _ = try await container.startForwarding(rule: rule2)
+
+        await manager.pauseAfterNextStopBroadcast()
+        let stopTask = Task { await container.stopAllForwarding() }
+        await manager.waitForActiveSessionsQueryAfterStop()
+        await Task.yield()
+
+        XCTAssertEqual(
+            container.forwardingSessions.first(where: { $0.ruleID == rule1.id })?.status,
+            .stopping)
+        XCTAssertEqual(
+            container.forwardingSessions.first(where: { $0.ruleID == rule2.id })?.status,
+            .stopping)
+        await manager.releasePausedStop()
+        await stopTask.value
+        XCTAssertEqual(container.activeForwardersCount, 0)
     }
 
     func testStopForwardingNotOverwrittenByStaleActiveSessionsSnapshot() async throws {
@@ -1017,6 +1290,11 @@ private actor StopInterleavingPortForwardingManager: PortForwardingManaging {
     private var streamStarted = false
     private var streamStartWaiters: [CheckedContinuation<Void, Never>] = []
 
+    private var shouldPauseStart = false
+    private var startPaused = false
+    private var startReleased = false
+    private var startReleaseWaiters: [CheckedContinuation<Void, Never>] = []
+
     private var pauseNextStop = false
     private var stopBroadcasted = false
     private var stopReleased = false
@@ -1041,6 +1319,28 @@ private actor StopInterleavingPortForwardingManager: PortForwardingManaging {
 
     func emitSnapshot() {
         broadcast()
+    }
+
+    func pauseNextStart() {
+        shouldPauseStart = true
+        startPaused = false
+        startReleased = false
+    }
+
+    func waitForStartToPause(timeout: TimeInterval) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if startPaused { return true }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+        return startPaused
+    }
+
+    func releasePausedStart() {
+        startReleased = true
+        let waiters = startReleaseWaiters
+        startReleaseWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
     }
 
     func pauseAfterNextStopBroadcast() {
@@ -1106,6 +1406,13 @@ private actor StopInterleavingPortForwardingManager: PortForwardingManaging {
             startedAt: Date(),
             lastActivityAt: Date()
         )
+        if shouldPauseStart {
+            shouldPauseStart = false
+            startPaused = true
+            if !startReleased {
+                await withCheckedContinuation { startReleaseWaiters.append($0) }
+            }
+        }
         sessions[rule.id] = state
         broadcast()
         return state
@@ -1139,7 +1446,8 @@ private actor StopInterleavingPortForwardingManager: PortForwardingManaging {
     }
 
     func activeSessions() async -> [ForwardingSessionState] {
-        let snapshot = Array(sessions.values.filter { $0.status == .active || $0.status == .starting })
+        let snapshot = Array(
+            sessions.values.filter { $0.status == .active || $0.status == .starting })
         if stopBroadcasted {
             activeQueriesAfterStop += 1
             let waiters = activeQueryAfterStopWaiters

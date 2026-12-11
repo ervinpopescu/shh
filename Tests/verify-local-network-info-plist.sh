@@ -27,6 +27,8 @@ if plist.get("NSLocalNetworkUsageDescription") != expected_description:
     raise SystemExit("NSLocalNetworkUsageDescription is missing or incorrect")
 if plist.get("NSBonjourServices") != ["_ssh._tcp"]:
     raise SystemExit("NSBonjourServices must be the array [_ssh._tcp]")
+if plist.get("NSAppTransportSecurity", {}).get("NSAllowsLocalNetworking") is not True:
+    raise SystemExit("NSAllowsLocalNetworking must be enabled for loopback web previews")
 
 expected_orientations = [
     "UIInterfaceOrientationPortrait",
