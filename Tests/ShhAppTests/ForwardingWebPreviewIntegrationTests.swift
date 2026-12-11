@@ -82,7 +82,7 @@ final class ForwardingWebPreviewIntegrationTests: XCTestCase {
 
         let webView = try await waitForWebView(in: hostingController.view)
         XCTAssertFalse(webView.allowsLinkPreview)
-        try await waitForTitle("Forwarded Page", in: webView)
+        try await waitForTitle("Forwarded Page", in: webView, fixture: httpServer)
         XCTAssertEqual(webView.url?.port, Int(session.boundPort ?? 0))
         let iframeTitle = try await waitForIframeTitle(in: webView)
         XCTAssertEqual(iframeTitle, "Same-Origin Frame")
@@ -240,12 +240,24 @@ final class ForwardingWebPreviewIntegrationTests: XCTestCase {
         XCTFail("Expected WKWebView navigation to settle")
     }
 
-    private func waitForTitle(_ title: String, in webView: WKWebView) async throws {
+    private func waitForTitle(
+        _ title: String, in webView: WKWebView, fixture: PreviewHTTPFixture
+    ) async throws {
         for _ in 0..<100 {
             if webView.title == title { return }
             try await Task.sleep(nanoseconds: 50_000_000)
         }
-        XCTFail("Expected WKWebView to render the forwarded page")
+        let urlSummary: String
+        if let url = webView.url {
+            let port = url.port.map { String($0) } ?? "<default>"
+            urlSummary = "\(url.scheme ?? "<none>")://\(url.host ?? "<none>"):\(port)\(url.path)"
+        } else {
+            urlSummary = "<none>"
+        }
+        XCTFail(
+            "Expected WKWebView to render the forwarded page "
+                + "(fixture root requests: \(fixture.requestCount(for: "/")), "
+                + "URL: \(urlSummary), isLoading: \(webView.isLoading))")
     }
 
     private func waitForWebViewRemoval(from view: UIView) async throws {
