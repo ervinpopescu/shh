@@ -1,5 +1,6 @@
-import XCTest
+import Darwin
 import Foundation
+import XCTest
 @testable import ShhCore
 
 final class HerdrTests: XCTestCase {
@@ -650,6 +651,70 @@ final class HerdrTests: XCTestCase {
         let finalWorkspaces = try HerdrOutputParser.parseWorkspaces(from: workspacesAfterWait.stdout)
         let finalPane = finalWorkspaces.flatMap(\.panes).first(where: { $0.id == "pane-idle" })
         XCTAssertEqual(finalPane?.agentState.statusName, "completed")
+    }
+
+    func testDemoSSHConnectionInboxRouteSimulation() async throws {
+        let connection: DemoSSHConnection = {
+            let disappearanceKey = "SHH_DEMO_INBOX_TARGET_DISAPPEARS"
+            let delayKey = "SHH_DEMO_INBOX_ROUTE_DELAY"
+            let previousDisappearance = getenv(disappearanceKey).map { String(cString: $0) }
+            let previousDelay = getenv(delayKey).map { String(cString: $0) }
+            func restoreEnvironment(_ key: String, value: String?) {
+                if let value {
+                    _ = setenv(key, value, 1)
+                } else {
+                    _ = unsetenv(key)
+                }
+            }
+            defer {
+                restoreEnvironment(disappearanceKey, value: previousDisappearance)
+                restoreEnvironment(delayKey, value: previousDelay)
+            }
+            XCTAssertEqual(setenv(disappearanceKey, "1", 1), 0)
+            XCTAssertEqual(setenv(delayKey, "1", 1), 0)
+            return DemoSSHConnection()
+        }()
+
+        let defaultWorkspaces = DemoSSHConnection.makeDefaultHerdrWorkspaces()
+        let emptyWorkspaces = defaultWorkspaces.map {
+            HerdrWorkspace(id: $0.id, label: $0.label, cwd: $0.cwd)
+        }
+        let panesBeforePreparation = try await connection.executeCommand("herdr pane list")
+        XCTAssertTrue(panesBeforePreparation.isSuccess)
+        XCTAssertEqual(
+            try HerdrOutputParser.parsePanes(from: panesBeforePreparation.stdout),
+            defaultWorkspaces.flatMap(\.panes)
+        )
+        let clock = ContinuousClock()
+        let firstPreparation = clock.now
+        await connection.prepareInboxTargetForRoute()
+        XCTAssertGreaterThanOrEqual(firstPreparation.duration(to: clock.now), .seconds(3))
+        let preparedWorkspaces = try await connection.executeCommand("herdr workspace list")
+        XCTAssertTrue(preparedWorkspaces.isSuccess)
+        XCTAssertEqual(
+            try HerdrOutputParser.parseWorkspaces(from: preparedWorkspaces.stdout),
+            defaultWorkspaces
+        )
+        let disappeared = try await connection.executeCommand("herdr pane list")
+        XCTAssertTrue(disappeared.isSuccess)
+        XCTAssertTrue(try HerdrOutputParser.parsePanes(from: disappeared.stdout).isEmpty)
+        let workspacesAfterDisappearance = try await connection.executeCommand(
+            "herdr workspace list")
+        XCTAssertTrue(workspacesAfterDisappearance.isSuccess)
+        let remainingWorkspaces = try HerdrOutputParser.parseWorkspaces(
+            from: workspacesAfterDisappearance.stdout)
+        XCTAssertEqual(remainingWorkspaces, emptyWorkspaces)
+
+        await connection.resetHerdrState()
+        let repeatedPreparation = clock.now
+        await connection.prepareInboxTargetForRoute()
+        XCTAssertLessThan(repeatedPreparation.duration(to: clock.now), .seconds(2.5))
+        let restored = try await connection.executeCommand("herdr pane list")
+        XCTAssertTrue(restored.isSuccess)
+        XCTAssertEqual(
+            try HerdrOutputParser.parsePanes(from: restored.stdout),
+            defaultWorkspaces.flatMap(\.panes)
+        )
     }
 
     // MARK: - 8. Herdr Executable Discovery & Path Policy Tests
