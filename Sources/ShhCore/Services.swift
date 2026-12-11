@@ -15,6 +15,7 @@ public enum TransportError: Error, Equatable, Sendable, LocalizedError {
     case remoteFailure(String)
     case dnsFailure(String)
     case connectionRefused
+    case fallbackHostKeyMismatch
     case missingCredential(reference: String)
     /// The host references an identity descriptor UUID that is not present in the catalog.
     case missingIdentity(id: UUID)
@@ -48,6 +49,8 @@ public enum TransportError: Error, Equatable, Sendable, LocalizedError {
             return detail.isEmpty ? "DNS lookup failed for target host." : "DNS lookup failed: \(detail)"
         case .connectionRefused:
             return "Connection refused by remote host."
+        case .fallbackHostKeyMismatch:
+            return "Fallback server host key does not match the primary server's trusted key."
         case .missingCredential(let reference):
             let safeRef = reference.count > 8 ? String(reference.prefix(4)) + "..." + String(reference.suffix(4)) : reference
             return "Saved credential could not be found in Keychain (reference: \(safeRef))."
@@ -84,6 +87,8 @@ public enum TransportError: Error, Equatable, Sendable, LocalizedError {
             return "Check the host address spelling and your device network/DNS configuration."
         case .connectionRefused:
             return "Verify that the SSH service is running on the target port and firewall rules permit connections."
+        case .fallbackHostKeyMismatch:
+            return "Verify that the fallback address reaches the same SSH server as the primary address."
         case .missingCredential:
             return "Re-import or generate a new SSH key for this identity in Key Management."
         case .missingIdentity:
@@ -107,9 +112,152 @@ public struct HostKeyChallenge: Sendable, Equatable, Identifiable {
 }
 public enum TrustStatus: Equatable, Sendable { case unknown; case trusted; case changed(oldFingerprint: String) }
 public enum TrustDecision: Sendable, Equatable { case trustOnce; case trustPermanently; case reject }
+public struct HostKeyPin: Equatable, Sendable {
+    public let algorithm: String
+    public let fingerprint: String
+    public init(algorithm: String, fingerprint: String) {
+        self.algorithm = algorithm.lowercased()
+        self.fingerprint = fingerprint
+    }
+}
+
 public protocol HostTrustEvaluator: Sendable {
     func status(for challenge: HostKeyChallenge) async -> TrustStatus
     func evaluate(_ challenge: HostKeyChallenge) async -> TrustDecision
+    func permanentPin(hostname: String, port: UInt16) async -> HostKeyPin?
+    func permanentPins(hostname: String, port: UInt16) async -> [HostKeyPin]
+}
+
+public extension HostTrustEvaluator {
+    func permanentPin(hostname: String, port: UInt16) async -> HostKeyPin? { nil }
+    func permanentPins(hostname: String, port: UInt16) async -> [HostKeyPin] {
+        await permanentPin(hostname: hostname, port: port).map { [$0] } ?? []
+    }
+}
+
+private enum SSHRouteAttemptRace<T: Sendable> {
+    case result(Result<T, Error>)
+    case timedOut
+}
+
+public enum SSHRouteAttemptPolicy {
+    public static func mayRetry(_ error: Error) -> Bool {
+        guard let error = error as? TransportError else { return false }
+        switch error {
+        case .dnsFailure, .connectionRefused, .networkUnavailable, .timeout: return true
+        default: return false
+        }
+    }
+
+    public static func connect<T: Sendable>(
+        primaryHostname: String,
+        primaryPort: UInt16,
+        fallbacks: [SSHFallbackEndpoint],
+        fallbackPins: [HostKeyPin],
+        totalBudget: TimeInterval,
+        fallbackEnabled: Bool = true,
+        shouldRetry: @Sendable (Error) -> Bool = { error in SSHRouteAttemptPolicy.mayRetry(error) },
+        fallbackEligible: @escaping @Sendable () -> Bool = { true },
+        claimRetrySlice: (@Sendable () -> Bool)? = nil,
+        discard: @escaping @Sendable (T) async -> Void = { _ in },
+        attempt: @escaping @Sendable (SSHFallbackEndpoint, TimeInterval, [HostKeyPin]?) async throws -> T
+    ) async throws -> (value: T, endpoint: SSHFallbackEndpoint) {
+        let primary = try SSHFallbackEndpoint(hostname: primaryHostname, port: primaryPort)
+        try SSHFallbackEndpoint.validate(fallbacks, primaryHostname: primaryHostname, primaryPort: primaryPort)
+        let budget = totalBudget.isFinite
+            ? (totalBudget > 0 ? min(totalBudget, 9_000_000_000_000_000) : 0)
+            : 15
+        let routes = [primary]
+            + (fallbackEnabled && budget > 0 && !fallbackPins.isEmpty ? fallbacks : [])
+        let deadline = ProcessInfo.processInfo.systemUptime + budget
+        let canClaimRetrySlice = claimRetrySlice ?? fallbackEligible
+        var lastError: Error = TransportError.timeout
+        for (index, route) in routes.enumerated() {
+            if Task.isCancelled { throw TransportError.cancelled }
+            let remaining = budget > 0 ? deadline - ProcessInfo.processInfo.systemUptime : 0
+            if budget > 0, remaining <= 0 { throw TransportError.timeout }
+            let attemptBudget = budget > 0 ? remaining / Double(routes.count - index) : 0
+            do {
+                let expectedPin = index == 0 ? nil : fallbackPins
+                let value: T
+                if attemptBudget > 0 {
+                    let outcome: SSHRouteAttemptRace<T> = await withTaskGroup(
+                        of: SSHRouteAttemptRace<T>.self
+                    ) { group in
+                        group.addTask {
+                            do { return .result(.success(try await attempt(route, remaining, expectedPin))) }
+                            catch { return .result(.failure(error)) }
+                        }
+                        group.addTask {
+                            try? await Task.sleep(nanoseconds: Self.nanoseconds(attemptBudget))
+                            if !canClaimRetrySlice() {
+                                try? await Task.sleep(
+                                    nanoseconds: Self.nanoseconds(max(0, remaining - attemptBudget)))
+                            }
+                            return .timedOut
+                        }
+                        guard let first = await group.next() else { return .timedOut }
+                        if case .result(.failure(let error)) = first,
+                            error is CancellationError
+                                || (error as? TransportError) == .cancelled
+                        {
+                            guard let timerResult = await group.next() else { return .timedOut }
+                            return timerResult
+                        }
+                        if case .result = first {
+                            group.cancelAll()
+                            return first
+                        }
+                        if !fallbackEligible() {
+                            group.cancelAll()
+                            guard let result = await group.next() else { return .timedOut }
+                            if case .result(.failure(let error)) = result,
+                                error is CancellationError
+                                    || (error as? TransportError) == .cancelled
+                            {
+                                return .timedOut
+                            }
+                            return result
+                        }
+                        group.cancelAll()
+                        guard let completed = await group.next() else { return .timedOut }
+                        if case .result(.success) = completed { return completed }
+                        if case .result(.failure(let error)) = completed {
+                            if error is CancellationError { return .timedOut }
+                            if let transportError = error as? TransportError,
+                                transportError == .cancelled { return .timedOut }
+                            if !shouldRetry(error) { return completed }
+                        }
+                        return .timedOut
+                    }
+                    switch outcome {
+                    case .result(let result): value = try result.get()
+                    case .timedOut: throw TransportError.timeout
+                    }
+                } else {
+                    value = try await attempt(route, 0, expectedPin)
+                }
+                if Task.isCancelled
+                    || (budget > 0 && ProcessInfo.processInfo.systemUptime >= deadline)
+                {
+                    await discard(value)
+                    throw Task.isCancelled ? TransportError.cancelled : TransportError.timeout
+                }
+                return (value, route)
+            } catch {
+                if Task.isCancelled || error is CancellationError {
+                    throw TransportError.cancelled
+                }
+                lastError = error
+                guard index + 1 < routes.count, shouldRetry(error) else { throw error }
+            }
+        }
+        throw lastError
+    }
+
+    private static func nanoseconds(_ seconds: TimeInterval) -> UInt64 {
+        UInt64(min(max(0, seconds) * 1_000_000_000, 9_000_000_000_000_000_000))
+    }
 }
 public enum TerminalEvent: Sendable, Equatable { case bytes(Data); case closed; case error(TransportError) }
 /// A terminal transport with linearized admission and shutdown semantics.
@@ -122,6 +270,7 @@ public enum TerminalEvent: Sendable, Equatable { case bytes(Data); case closed; 
 /// its finite shutdown deadline; callers must not treat that path as proof that
 /// the peer or an in-flight NIO operation stopped immediately.
 public protocol SSHConnection: Sendable {
+    var activeRoute: SSHFallbackEndpoint? { get }
     /// Returns a stream whose terminal event is `.closed` or `.error` exactly
     /// once. Calling this after shutdown returns an already-finished stream.
     func events() async -> AsyncThrowingStream<TerminalEvent, Error>
@@ -138,6 +287,7 @@ public protocol SSHConnection: Sendable {
 }
 
 public extension SSHConnection {
+    var activeRoute: SSHFallbackEndpoint? { nil }
     func testResponsiveness(timeout: TimeInterval = 3.0) async -> Bool {
         return true
     }
@@ -685,6 +835,18 @@ public actor InMemoryTrustStore: HostTrustEvaluator {
             records[record.lookupKey] = record
         }
     }
+    public func permanentPin(hostname: String, port: UInt16) async -> HostKeyPin? {
+        await permanentPins(hostname: hostname, port: port).first
+    }
+    public func permanentPins(hostname: String, port: UInt16) async -> [HostKeyPin] {
+        let canonical = TrustRecord.canonicalHost(hostname)
+        return records.values.compactMap { record in
+            guard record.decision == .trustedPermanently,
+                TrustRecord.canonicalHost(record.hostname) == canonical, record.port == port
+            else { return nil }
+            return HostKeyPin(algorithm: record.keyAlgorithm, fingerprint: record.sha256Fingerprint)
+        }
+    }
     public func evaluate(_ challenge: HostKeyChallenge) async -> TrustDecision {
         switch status(for: challenge) {
         case .trusted: return .trustPermanently
@@ -768,7 +930,10 @@ public actor InMemoryCatalog: CatalogRepository {
         for snippet in snapshot.snippets { snippetValues[snippet.id] = snippet }
     }
     public func listHosts() async throws -> [Host] { hostValues.values.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending } }
-    public func save(_ host: Host) async throws { hostValues[host.id] = host }
+    public func save(_ host: Host) async throws {
+        try host.validateFallbackEndpoints()
+        hostValues[host.id] = host
+    }
     public func delete(id: UUID) async throws { hostValues.removeValue(forKey: id) }
     public func groups() async throws -> [Group] { groupValues.values.sorted { $0.sortOrder < $1.sortOrder } }
     public func tags() async throws -> [Tag] { tagValues.values.sorted { $0.name < $1.name } }

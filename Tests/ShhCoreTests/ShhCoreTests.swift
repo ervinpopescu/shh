@@ -10,6 +10,239 @@ final class ShhCoreTests: XCTestCase {
             try Host(name: "Example", hostname: "example.com", port: 0, username: "root"))
     }
 
+    func testHostFallbackEndpointsValidateAndRoundTripWithoutChangingPrimary() throws {
+        let fallback = try SSHFallbackEndpoint(hostname: "backup.example.com", port: 2222)
+        let host = try Host(name: "Example", hostname: "example.com", username: "root", fallbackEndpoints: [fallback])
+        let decoded = try JSONDecoder().decode(Host.self, from: JSONEncoder().encode(host))
+        XCTAssertEqual(decoded.id, host.id)
+        XCTAssertEqual(decoded.hostname, "example.com")
+        XCTAssertEqual(decoded.port, 22)
+        XCTAssertEqual(decoded.fallbackEndpoints, [fallback])
+        XCTAssertThrowsError(try SSHFallbackEndpoint(hostname: "  ", port: 22))
+        XCTAssertThrowsError(try SSHFallbackEndpoint(hostname: "backup.example.com", port: 0))
+        XCTAssertThrowsError(try Host(name: "Duplicate", hostname: "EXAMPLE.com.", username: "root", fallbackEndpoints: [try SSHFallbackEndpoint(hostname: "example.COM", port: 22)]))
+        XCTAssertThrowsError(try Host(name: "Duplicate", hostname: "example.com", username: "root", fallbackEndpoints: [fallback, try SSHFallbackEndpoint(hostname: "BACKUP.example.com.", port: 2222)]))
+        XCTAssertThrowsError(try Host(name: "Mosh", hostname: "example.com", username: "root", connection: .mosh(MoshOptions()), fallbackEndpoints: [fallback]))
+    }
+
+    func testLegacyHostDecodesWithNoFallbackEndpoints() throws {
+        let host = try Host(name: "Legacy", hostname: "example.com", username: "root")
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(host)) as? [String: Any])
+        object.removeValue(forKey: "fallbackEndpoints")
+        let decoded = try JSONDecoder().decode(Host.self, from: JSONSerialization.data(withJSONObject: object))
+        XCTAssertEqual(decoded.fallbackEndpoints, [])
+    }
+
+    func testSSHRoutePolicyClassifiesOnlyTypedReachabilityFailures() {
+        XCTAssertTrue(SSHRouteAttemptPolicy.mayRetry(TransportError.dnsFailure("host")))
+        XCTAssertTrue(SSHRouteAttemptPolicy.mayRetry(TransportError.connectionRefused))
+        XCTAssertTrue(SSHRouteAttemptPolicy.mayRetry(TransportError.networkUnavailable))
+        XCTAssertTrue(SSHRouteAttemptPolicy.mayRetry(TransportError.timeout))
+        XCTAssertFalse(SSHRouteAttemptPolicy.mayRetry(TransportError.authenticationRequired))
+        XCTAssertFalse(SSHRouteAttemptPolicy.mayRetry(TransportError.hostKeyApprovalRequired(
+            HostKeyChallenge(hostname: "host", port: 22, algorithm: "ed25519", fingerprint: "pin"))))
+        XCTAssertFalse(SSHRouteAttemptPolicy.mayRetry(TransportError.fallbackHostKeyMismatch))
+        XCTAssertFalse(SSHRouteAttemptPolicy.mayRetry(CancellationError()))
+    }
+
+    func testSSHRoutePolicyUsesFullRemainingDeadlineAfterAlternateAuthentication() async throws {
+        let first = try SSHFallbackEndpoint(hostname: "first.example.com", port: 22)
+        let second = try SSHFallbackEndpoint(hostname: "second.example.com", port: 22)
+        let eligibility = RouteFallbackEligibility()
+        let result = try await SSHRouteAttemptPolicy.connect(
+            primaryHostname: "primary.example.com", primaryPort: 22,
+            fallbacks: [first, second],
+            fallbackPins: [HostKeyPin(algorithm: "ssh-ed25519", fingerprint: "pin")],
+            totalBudget: 0.8,
+            fallbackEligible: { eligibility.isEligible }
+        ) { endpoint, _, _ in
+            if endpoint.hostname == "primary.example.com" {
+                throw TransportError.connectionRefused
+            }
+            eligibility.disable()
+            try await Task.sleep(nanoseconds: 500_000_000)
+            return endpoint.hostname
+        }
+        XCTAssertEqual(result.endpoint, first)
+    }
+
+    func testSSHRoutePolicyUsesFullDeadlineAfterFallbackBecomesIneligible() async throws {
+        let fallback = try SSHFallbackEndpoint(hostname: "backup.example.com", port: 22)
+        let result = try await SSHRouteAttemptPolicy.connect(
+            primaryHostname: "primary.example.com",
+            primaryPort: 22,
+            fallbacks: [fallback],
+            fallbackPins: [HostKeyPin(algorithm: "ssh-ed25519", fingerprint: "SHA256:pin")],
+            totalBudget: 0.6,
+            fallbackEligible: { false }
+        ) { endpoint, _, _ in
+            try await Task.sleep(nanoseconds: 360_000_000)
+            return endpoint.hostname
+        }
+        XCTAssertEqual(result.value, "primary.example.com")
+    }
+
+    func testSSHRoutePolicyUsesOrderedRoutesAndOneBudgetOnlyWithPrimaryPin() async throws {
+        let fallback = try SSHFallbackEndpoint(hostname: "backup.example.com", port: 2222)
+        let pin = HostKeyPin(algorithm: "ssh-ed25519", fingerprint: "SHA256:pin")
+        let seen = RouteAttemptRecorder()
+        let result = try await SSHRouteAttemptPolicy.connect(
+            primaryHostname: "primary.example.com", primaryPort: 22,
+            fallbacks: [fallback], fallbackPins: [pin], totalBudget: 1.0
+        ) { endpoint, remaining, expectedPins in
+            await seen.append(endpoint.id, remaining, expectedPins)
+            if endpoint.hostname == "primary.example.com" { throw TransportError.connectionRefused }
+            return "connected"
+        }
+        XCTAssertEqual(result.value, "connected")
+        let routes = await seen.routes
+        XCTAssertEqual(routes, ["primary.example.com:22", fallback.id])
+        let values = await seen.values
+        XCTAssertNil(values.first?.pin)
+        XCTAssertEqual(values.last?.pin, [pin])
+        XCTAssertTrue(values.allSatisfy { $0.remaining < 1.0 })
+
+        let primaryOnly = RouteAttemptRecorder()
+        do {
+            _ = try await SSHRouteAttemptPolicy.connect(
+                primaryHostname: "primary.example.com", primaryPort: 22,
+                fallbacks: [fallback], fallbackPins: [], totalBudget: 1.0
+            ) { endpoint, _, _ in
+                await primaryOnly.append(endpoint.id, 0, nil)
+                throw TransportError.connectionRefused
+            } as (value: String, endpoint: SSHFallbackEndpoint)
+            XCTFail("Expected primary failure")
+        } catch { XCTAssertEqual(error as? TransportError, .connectionRefused) }
+        let primaryRoutes = await primaryOnly.routes
+        XCTAssertEqual(primaryRoutes, ["primary.example.com:22"])
+    }
+
+    func testSSHRoutePolicyNonpositiveBudgetAttemptsOnlyPrimaryWithoutTimer() async throws {
+        let fallback = try SSHFallbackEndpoint(hostname: "backup.example.com", port: 2222)
+        let pin = HostKeyPin(algorithm: "ssh-ed25519", fingerprint: "SHA256:pin")
+        for budget: TimeInterval in [0, -1] {
+            let seen = RouteAttemptRecorder()
+            let result = try await SSHRouteAttemptPolicy.connect(
+                primaryHostname: "primary.example.com", primaryPort: 22,
+                fallbacks: [fallback], fallbackPins: [pin], totalBudget: budget
+            ) { endpoint, attemptBudget, _ in
+                await seen.append(endpoint.id, attemptBudget, nil)
+                return "primary"
+            }
+            XCTAssertEqual(result.endpoint.hostname, "primary.example.com")
+            let routes = await seen.routes
+            XCTAssertEqual(routes, ["primary.example.com:22"])
+        }
+    }
+
+    func testSSHRoutePolicyDiscardsSuccessThatLosesToTotalDeadline() async throws {
+        let discarded = RouteAttemptRecorder()
+        do {
+            _ = try await SSHRouteAttemptPolicy.connect(
+                primaryHostname: "primary.example.com", primaryPort: 22,
+                fallbacks: [], fallbackPins: [], totalBudget: 0.02,
+                discard: { _ in await discarded.markDiscarded() }
+            ) { _, _, _ in
+                await withCheckedContinuation { continuation in
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 0.04) {
+                        continuation.resume(returning: "late")
+                    }
+                }
+            } as (value: String, endpoint: SSHFallbackEndpoint)
+            XCTFail("Late success must not escape the total deadline")
+        } catch { XCTAssertEqual(error as? TransportError, .timeout) }
+        let wasDiscarded = await discarded.wasDiscarded
+        XCTAssertTrue(wasDiscarded)
+    }
+
+    func testSSHRoutePolicyKeepsPrimaryOnlyWhenFallbackDisabled() async throws {
+        let fallback = try SSHFallbackEndpoint(hostname: "backup.example.com", port: 22)
+        let attempts = RouteAttemptRecorder()
+        do {
+            _ = try await SSHRouteAttemptPolicy.connect(
+                primaryHostname: "primary.example.com", primaryPort: 22,
+                fallbacks: [fallback],
+                fallbackPins: [HostKeyPin(algorithm: "ssh-ed25519", fingerprint: "pin")],
+                totalBudget: 1, fallbackEnabled: false
+            ) { endpoint, _, _ in
+                await attempts.append(endpoint.id, 0, nil)
+                throw TransportError.connectionRefused
+            } as (value: String, endpoint: SSHFallbackEndpoint)
+            XCTFail("Expected primary failure")
+        } catch { XCTAssertEqual(error as? TransportError, .connectionRefused) }
+        let routes = await attempts.routes
+        XCTAssertEqual(routes, ["primary.example.com:22"])
+    }
+
+    func testSSHRoutePolicyUsesFiniteDeadlineForNonfiniteBudget() async throws {
+        for budget in [Double.infinity, Double.nan] {
+            let result = try await SSHRouteAttemptPolicy.connect(
+                primaryHostname: "primary.example.com", primaryPort: 22,
+                fallbacks: [], fallbackPins: [], totalBudget: budget
+            ) { _, attemptBudget, _ in
+                XCTAssertTrue(attemptBudget.isFinite && attemptBudget > 0)
+                return "primary"
+            }
+            XCTAssertEqual(result.value, "primary")
+        }
+    }
+
+    func testSSHRoutePolicyPreservesHardFailureNearAttemptDeadline() async throws {
+        let fallback = try SSHFallbackEndpoint(hostname: "backup.example.com", port: 22)
+        let attempts = RouteAttemptRecorder()
+        do {
+            _ = try await SSHRouteAttemptPolicy.connect(
+                primaryHostname: "primary.example.com", primaryPort: 22,
+                fallbacks: [fallback],
+                fallbackPins: [HostKeyPin(algorithm: "ssh-ed25519", fingerprint: "pin")],
+                totalBudget: 0.08
+            ) { endpoint, _, _ in
+                await attempts.append(endpoint.id, 0, nil)
+                if endpoint.hostname == "primary.example.com" {
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    throw TransportError.fallbackHostKeyMismatch
+                }
+                return "unexpected"
+            } as (value: String, endpoint: SSHFallbackEndpoint)
+            XCTFail("Expected host-key failure")
+        } catch { XCTAssertEqual(error as? TransportError, .fallbackHostKeyMismatch) }
+        let routes = await attempts.routes
+        XCTAssertEqual(routes, ["primary.example.com:22"])
+    }
+
+    func testSSHRoutePolicyBoundsTotalAttemptTime() async throws {
+        let started = Date()
+        do {
+            _ = try await SSHRouteAttemptPolicy.connect(
+                primaryHostname: "primary.example.com", primaryPort: 22,
+                fallbacks: [], fallbackPins: [], totalBudget: 0.02
+            ) { _, _, _ in
+                try await Task.sleep(nanoseconds: 200_000_000)
+                return "late"
+            } as (value: String, endpoint: SSHFallbackEndpoint)
+            XCTFail("Expected timeout")
+        } catch { XCTAssertEqual(error as? TransportError, .timeout) }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 0.15)
+    }
+
+    func testPermanentTrustPinsIncludeEveryStoredPrimaryAlgorithm() async {
+        let store = InMemoryTrustStore(records: [
+            TrustRecord(hostname: "primary.example.com.", port: 22,
+                keyAlgorithm: "SSH-ED25519", sha256Fingerprint: "SHA256:primary"),
+            TrustRecord(hostname: "primary.example.com", port: 22,
+                keyAlgorithm: "SSH-RSA", sha256Fingerprint: "SHA256:rsa")
+        ])
+        let pins = await store.permanentPins(hostname: "PRIMARY.example.com", port: 22)
+        XCTAssertEqual(pins.count, 2)
+        XCTAssertTrue(pins.contains(HostKeyPin(
+            algorithm: "ssh-ed25519", fingerprint: "SHA256:primary")))
+        XCTAssertTrue(pins.contains(HostKeyPin(
+            algorithm: "ssh-rsa", fingerprint: "SHA256:rsa")))
+        let emptyStore = InMemoryTrustStore()
+        let missingPin = await emptyStore.permanentPin(hostname: "primary.example.com", port: 22)
+        XCTAssertNil(missingPin)
+    }
+
     func testTrustLookupCanonicalizesHostAndAlgorithm() {
         let record = TrustRecord(
             hostname: " EXAMPLE.COM ", port: 22, keyAlgorithm: "ED25519",
@@ -347,5 +580,27 @@ final class ShhCoreTests: XCTestCase {
         try await store.deleteIdentity(id: identity2.id)
         current = try await store.identities()
         XCTAssertTrue(current.isEmpty)
+    }
+}
+
+private final class RouteFallbackEligibility: @unchecked Sendable {
+    private let lock = NSLock()
+    private var eligible = true
+    var isEligible: Bool { lock.withLock { eligible } }
+    func disable() { lock.withLock { eligible = false } }
+}
+
+private actor RouteAttemptRecorder {
+    struct Value: Sendable {
+        let remaining: TimeInterval
+        let pin: [HostKeyPin]?
+    }
+    private(set) var routes: [String] = []
+    private(set) var values: [Value] = []
+    private(set) var wasDiscarded = false
+    func markDiscarded() { wasDiscarded = true }
+    func append(_ route: String, _ remaining: TimeInterval, _ pin: [HostKeyPin]?) {
+        routes.append(route)
+        values.append(Value(remaining: remaining, pin: pin))
     }
 }

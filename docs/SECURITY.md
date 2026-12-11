@@ -38,12 +38,33 @@ Relevant implementation and tests include `Sources/ShhCore/Services.swift`,
 - Host-key verification uses canonical hostname, port, algorithm, and SHA-256
   fingerprint data. Unknown keys require an explicit trust decision. Changed
   host keys are rejected rather than silently replaced.
+- Standard SSH hosts may have ordered alternate endpoints. They are attempted
+  only when the primary hostname and port have a permanent trust record. Before
+  requesting credentials for an alternate, its host-key algorithm and SHA-256
+  fingerprint must exactly match that permanent primary pin. Alternates are
+  never prompted for trust and never create or update trust records. A missing
+  permanent primary pin disables alternates; an unexpected alternate key fails
+  closed.
+- Route attempts share one bounded connect budget and advance only for typed
+  DNS, connection-refused, network-unreachable, or pre-auth connect-timeout
+  failures. Authentication, host-key, cancellation, configuration, and
+  post-auth failures stop immediately. Commands and file operations are not
+  replayed; fallback applies only while creating a fresh SSH connection.
 - The trust check runs before credential resolution for direct, ProxyJump, and
   exec flows. Temporary trust approvals apply only to the active connection;
   persistent trust records are written through the trust/catalog path.
 - ProxyJump validates each hop and the target through the same trust boundary.
-- `LiveSFTPRepository` uses Citadel only for the SFTP subsystem. Citadel does
-  not own the primary terminal SSH handshake or PTY channel pipeline.
+- `LiveSFTPRepository` uses Citadel only for the SFTP subsystem. Each routed
+  attempt includes SSH connect and SFTP startup in the shared deadline; timeout
+  cancellation closes the available SSH client and its owned event loop group.
+  Citadel exposes no pending-channel handle during login, so each attempt uses a
+  private one-thread event loop group that cancellation can shut down; the
+  caller-supplied group is retained for API compatibility but is not used.
+  Citadel's `openSFTP()` still has a fixed 15-second internal timer, so it can
+  fail an attempt earlier than a longer configured deadline. This bounded
+  limitation remains until Citadel exposes cancellation for SFTP startup.
+  Citadel does not own the primary terminal SSH handshake or PTY channel
+  pipeline.
 - Tailscale profiles resolve a configured hostname and use the normal prompt
   policy by default; `checkHostKey` selects trusted-only mode. A network
   overlay does not itself establish host identity.

@@ -108,6 +108,14 @@ struct FilesView: View {
             }
         } else {
             VStack(spacing: 0) {
+                if let route = container.sftpRepository?.activeRoute {
+                    Text("SSH route: \(route.hostname):\(route.port)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal)
+                        .accessibilityIdentifier("active-sftp-route")
+                }
                 BreadcrumbsBarView()
                 Divider()
 

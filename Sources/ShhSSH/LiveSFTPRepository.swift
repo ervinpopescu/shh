@@ -5,6 +5,138 @@ import NIOPosix
 import Citadel
 import ShhCore
 
+private final class SFTPCancellationRace<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Value, Error>?
+    private var result: Result<Value, Error>?
+
+    func install(_ continuation: CheckedContinuation<Value, Error>) {
+        let result = lock.withLock { () -> Result<Value, Error>? in
+            if let result { return result }
+            self.continuation = continuation
+            return nil
+        }
+        if let result { continuation.resume(with: result) }
+    }
+
+    @discardableResult
+    func resolve(_ result: Result<Value, Error>) -> Bool {
+        let continuation = lock.withLock { () -> CheckedContinuation<Value, Error>? in
+            guard self.result == nil else { return nil }
+            self.result = result
+            let continuation = self.continuation
+            self.continuation = nil
+            return continuation
+        }
+        continuation?.resume(with: result)
+        return continuation != nil
+    }
+}
+
+private func openSFTPWithCancellation(on client: SSHClient) async throws -> SFTPClient {
+    let race = SFTPCancellationRace<SFTPClient>()
+    return try await withTaskCancellationHandler {
+        try await withCheckedThrowingContinuation { continuation in
+            race.install(continuation)
+            Task.detached {
+                do {
+                    let sftpClient = try await client.openSFTP()
+                    if !race.resolve(.success(sftpClient)) {
+                        try? await sftpClient.close()
+                    }
+                } catch {
+                    race.resolve(.failure(error))
+                }
+            }
+        }
+    } onCancel: {
+        race.resolve(.failure(CancellationError()))
+    }
+}
+
+final class SFTPDialCancellationState: @unchecked Sendable {
+    private let lock = NSLock()
+    private var client: SSHClient?
+    private var ownedGroup: MultiThreadedEventLoopGroup?
+    private var cleanupStarted = false
+
+    @discardableResult
+    func set(ownedGroup: MultiThreadedEventLoopGroup?) -> Task<Void, Never>? {
+        let dispose = lock.withLock { () -> Bool in
+            guard !cleanupStarted else { return true }
+            self.ownedGroup = ownedGroup
+            return false
+        }
+        guard dispose, let ownedGroup else { return nil }
+        return Task { try? await ownedGroup.shutdownGracefully() }
+    }
+
+    func set(client: SSHClient, ownedGroup: MultiThreadedEventLoopGroup?) {
+        let dispose = lock.withLock { () -> Bool in
+            guard !cleanupStarted else { return true }
+            self.client = client
+            self.ownedGroup = ownedGroup
+            return false
+        }
+        if dispose {
+            Task {
+                try? await client.close()
+                if let ownedGroup { try? await ownedGroup.shutdownGracefully() }
+            }
+        }
+    }
+
+    func cancel() { cleanup() }
+
+    func cleanup() {
+        let resources = lock.withLock { () -> (SSHClient?, MultiThreadedEventLoopGroup?)? in
+            guard !cleanupStarted else { return nil }
+            cleanupStarted = true
+            return (client, ownedGroup)
+        }
+        guard let (client, group) = resources else { return }
+        Task {
+            if let client { try? await client.close() }
+            if let group { try? await group.shutdownGracefully() }
+        }
+    }
+}
+
+private func connectCitadelWithCancellation(
+    host: String,
+    port: Int,
+    authenticationMethod: SSHAuthenticationMethod,
+    hostKeyValidator: SSHHostKeyValidator,
+    group: MultiThreadedEventLoopGroup,
+    connectTimeout: TimeAmount,
+    cancellationState: SFTPDialCancellationState
+) async throws -> SSHClient {
+    let race = SFTPCancellationRace<SSHClient>()
+    return try await withTaskCancellationHandler {
+        try await withCheckedThrowingContinuation { continuation in
+            race.install(continuation)
+            Task.detached {
+                do {
+                    let client = try await Citadel.SSHClient.connect(
+                        host: host, port: port,
+                        authenticationMethod: authenticationMethod,
+                        hostKeyValidator: hostKeyValidator,
+                        reconnect: .never,
+                        group: group,
+                        connectTimeout: connectTimeout
+                    )
+                    cancellationState.set(client: client, ownedGroup: group)
+                    if !race.resolve(.success(client)) { try? await client.close() }
+                } catch {
+                    race.resolve(.failure(error))
+                }
+            }
+        }
+    } onCancel: {
+        race.resolve(.failure(CancellationError()))
+    }
+}
+
 // swiftlint:disable:next type_body_length
 public final class LiveSFTPRepository: SFTPRepository, SFTPRestrictedUploader, RemoteFileRepository,
     @unchecked Sendable
@@ -12,6 +144,7 @@ public final class LiveSFTPRepository: SFTPRepository, SFTPRestrictedUploader, R
     private var sftpClient: SFTPClient?
     private var sshClient: SSHClient?
     private let customGroup: MultiThreadedEventLoopGroup?
+    public let activeRoute: SSHFallbackEndpoint?
     private let lock = NSLock()
     private var _isClosed = false
 
@@ -35,11 +168,13 @@ public final class LiveSFTPRepository: SFTPRepository, SFTPRestrictedUploader, R
     public init(
         sftpClient: SFTPClient,
         sshClient: SSHClient? = nil,
-        customGroup: MultiThreadedEventLoopGroup? = nil
+        customGroup: MultiThreadedEventLoopGroup? = nil,
+        activeRoute: SSHFallbackEndpoint? = nil
     ) {
         self.sftpClient = sftpClient
         self.sshClient = sshClient
         self.customGroup = customGroup
+        self.activeRoute = activeRoute
     }
 
     public convenience init(sshClient: SSHClient) async throws {
@@ -52,24 +187,103 @@ public final class LiveSFTPRepository: SFTPRepository, SFTPRestrictedUploader, R
         identity: IdentityDescriptor?,
         trustEvaluator: any HostTrustEvaluator,
         credentialStore: any CredentialStore,
-        options: SSHOptions = SSHOptions(),
+        options: SSHOptions? = nil,
         group: MultiThreadedEventLoopGroup? = nil
+    ) async throws -> LiveSFTPRepository {
+        try host.validateFallbackEndpoints()
+        let hostOptions: SSHOptions = {
+            if case .ssh(let hostOptions) = host.connection { return hostOptions }
+            return SSHOptions()
+        }()
+        let options = options ?? hostOptions
+        let configuredBudget = options.connectTimeoutSeconds.isFinite
+            && options.connectTimeoutSeconds > 0
+            ? options.connectTimeoutSeconds
+            : 15
+        let allowFallback = hostOptions.connectTimeoutSeconds.isFinite
+            && hostOptions.connectTimeoutSeconds > 0
+            && options.connectTimeoutSeconds.isFinite
+            && options.connectTimeoutSeconds > 0
+        let pins = await trustEvaluator.permanentPins(hostname: host.hostname, port: host.port)
+        let authState = SSHAttemptAuthenticationState()
+        let result = try await SSHRouteAttemptPolicy.connect(
+            primaryHostname: host.hostname,
+            primaryPort: host.port,
+            fallbacks: host.fallbackEndpoints,
+            fallbackPins: pins,
+            totalBudget: configuredBudget,
+            fallbackEnabled: allowFallback,
+            shouldRetry: { error in
+                !authState.hasStarted && SSHRouteAttemptPolicy.mayRetry(error)
+            },
+            fallbackEligible: { !authState.hasStarted },
+            claimRetrySlice: { authState.claimRetrySlice() },
+            discard: { await $0.close() }
+        ) { endpoint, remaining, expectedPins in
+            authState.beginAttempt()
+            let target: ShhCore.Host = {
+                var copy = host
+                copy.hostname = endpoint.hostname
+                copy.port = endpoint.port
+                return copy
+            }()
+            let connectOptions: SSHOptions = {
+                var copy = options
+                copy.connectTimeoutSeconds = remaining
+                return copy
+            }()
+            let cancellationState = SFTPDialCancellationState()
+            return try await withTaskCancellationHandler {
+                try await Self.connectAttempt(
+                    host: target,
+                    identity: identity,
+                    trustEvaluator: trustEvaluator,
+                    credentialStore: credentialStore,
+                    options: connectOptions,
+                    group: group,
+                    expectedPins: expectedPins ?? [],
+                    cancellationState: cancellationState,
+                    onAuthenticationStart: {
+                        guard authState.markStarted() else { throw CancellationError() }
+                    }
+                )
+            } onCancel: {
+                cancellationState.cancel()
+            }
+        }
+        return result.value
+    }
+
+    private static func connectAttempt(
+        host: ShhCore.Host,
+        identity: IdentityDescriptor?,
+        trustEvaluator: any HostTrustEvaluator,
+        credentialStore: any CredentialStore,
+        options: SSHOptions,
+        group: MultiThreadedEventLoopGroup?,
+        expectedPins: [HostKeyPin],
+        cancellationState: SFTPDialCancellationState,
+        onAuthenticationStart: @escaping @Sendable () throws -> Void
     ) async throws -> LiveSFTPRepository {
         if Task.isCancelled { throw TransportError.cancelled }
 
-        let ownsGroup = (group == nil)
-        let eventLoopGroup = group ?? MultiThreadedEventLoopGroup(numberOfThreads: 1)
+        // shortcut: use a private group per attempt because Citadel exposes no pending channel
+        // handle; revisit when Citadel supports cancellation-aware SFTP startup.
+        let eventLoopGroup = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+        cancellationState.set(ownedGroup: eventLoopGroup)
 
         let validator = HostKeyValidatorDelegate(
             hostname: host.hostname,
             port: host.port,
             strictChecking: options.strictHostKeyChecking,
-            trustEvaluator: trustEvaluator
+            trustEvaluator: trustEvaluator,
+            expectedPins: expectedPins
         )
 
         let authMethod = SSHAuthenticationMethod.custom(
             LiveSSHUserAuthDelegate(username: host.username) {
-                try await LiveSSHTransport.resolveAuthenticationCredential(
+                try onAuthenticationStart()
+                return try await LiveSSHTransport.resolveAuthenticationCredential(
                     identity: identity,
                     credentialStore: credentialStore
                 )
@@ -80,18 +294,20 @@ public final class LiveSFTPRepository: SFTPRepository, SFTPRestrictedUploader, R
 
         let client: SSHClient
         do {
-            client = try await Citadel.SSHClient.connect(
+            client = try await connectCitadelWithCancellation(
                 host: host.hostname,
                 port: Int(host.port),
                 authenticationMethod: authMethod,
                 hostKeyValidator: hostKeyValidator,
-                reconnect: .never,
-                group: eventLoopGroup
+                group: eventLoopGroup,
+                connectTimeout: .milliseconds(
+                    options.connectTimeoutSeconds > 0
+                        ? LiveSSHTransport.connectTimeoutMilliseconds(options.connectTimeoutSeconds)
+                        : 30_000),
+                cancellationState: cancellationState
             )
         } catch {
-            if ownsGroup {
-                try? await eventLoopGroup.shutdownGracefully()
-            }
+            cancellationState.cleanup()
             if let captured = validator.capturedError {
                 throw captured
             }
@@ -104,22 +320,25 @@ public final class LiveSFTPRepository: SFTPRepository, SFTPRestrictedUploader, R
             throw LiveSSHTransport.mapError(error)
         }
 
+        cancellationState.set(client: client, ownedGroup: eventLoopGroup)
+
+        if Task.isCancelled {
+            cancellationState.cleanup()
+            throw TransportError.cancelled
+        }
+
         if let captured = validator.capturedError {
-            try? await client.close()
-            if ownsGroup {
-                try? await eventLoopGroup.shutdownGracefully()
-            }
+            cancellationState.cleanup()
             throw captured
         }
 
         let sftp: SFTPClient
         do {
-            sftp = try await client.openSFTP()
+            // shortcut: Citadel's 15-second timer bounds SFTP startup; revisit when Citadel
+            // supports cancellation-aware SFTP startup.
+            sftp = try await openSFTPWithCancellation(on: client)
         } catch {
-            try? await client.close()
-            if ownsGroup {
-                try? await eventLoopGroup.shutdownGracefully()
-            }
+            cancellationState.cleanup()
             if Task.isCancelled || error is CancellationError {
                 throw TransportError.cancelled
             }
@@ -129,10 +348,17 @@ public final class LiveSFTPRepository: SFTPRepository, SFTPRestrictedUploader, R
             throw LiveSSHTransport.mapError(error)
         }
 
+        if Task.isCancelled {
+            try? await sftp.close()
+            cancellationState.cleanup()
+            throw TransportError.cancelled
+        }
+
         return LiveSFTPRepository(
             sftpClient: sftp,
             sshClient: client,
-            customGroup: ownsGroup ? eventLoopGroup : nil
+            customGroup: eventLoopGroup,
+            activeRoute: try? SSHFallbackEndpoint(hostname: host.hostname, port: host.port)
         )
     }
 

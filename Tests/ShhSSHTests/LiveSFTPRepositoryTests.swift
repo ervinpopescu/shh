@@ -23,15 +23,17 @@ final class LiveSFTPRepositoryTests: XCTestCase {
         return "-----BEGIN \(label)-----\n\(der.base64EncodedString())\n-----END \(label)-----"
     }
     private var group: MultiThreadedEventLoopGroup?
+    private var alternateGroup: MultiThreadedEventLoopGroup?
+    private var alternateServer: SSHServer?
 
     override func tearDown() async throws {
         if let server {
             try? await server.close()
             try? await Task.sleep(nanoseconds: 20_000_000)
         }
-        if let group {
-            try? await group.shutdownGracefully()
-        }
+        if let alternateServer { try? await alternateServer.close() }
+        if let group { try? await group.shutdownGracefully() }
+        if let alternateGroup { try? await alternateGroup.shutdownGracefully() }
     }
 
     // MARK: - Test Box Helper
@@ -373,13 +375,13 @@ final class LiveSFTPRepositoryTests: XCTestCase {
 
     private func startServer(
         delegate: MockSFTPDelegate,
-        authDelegate: (any NIOSSHServerUserAuthenticationDelegate)? = nil
+        authDelegate: (any NIOSSHServerUserAuthenticationDelegate)? = nil,
+        hostKey: Curve25519.Signing.PrivateKey = Curve25519.Signing.PrivateKey()
     ) async throws -> (UInt16, Curve25519.Signing.PublicKey) {
         let elg = MultiThreadedEventLoopGroup(numberOfThreads: 1)
         self.group = elg
 
         let port = try findAvailablePort()
-        let hostKey = Curve25519.Signing.PrivateKey()
         let nioKey = NIOSSHPrivateKey(ed25519Key: hostKey)
 
         let sftpServer = try await SSHServer.host(
@@ -393,6 +395,29 @@ final class LiveSFTPRepositoryTests: XCTestCase {
         self.server = sftpServer
 
         return (UInt16(port), hostKey.publicKey)
+    }
+
+    private func hostFingerprint(_ hostPubKey: Curve25519.Signing.PublicKey) -> String {
+        var buffer = ByteBufferAllocator().buffer(capacity: 64)
+        let prefix = "ssh-ed25519"
+        buffer.writeInteger(UInt32(prefix.utf8.count))
+        buffer.writeBytes(prefix.utf8)
+        let keyBytes = Array(hostPubKey.rawRepresentation)
+        buffer.writeInteger(UInt32(keyBytes.count))
+        buffer.writeBytes(keyBytes)
+        return "SHA256:" + Data(SHA256.hash(data: Data(buffer.readableBytesView)))
+            .base64EncodedString().trimmingCharacters(in: CharacterSet(charactersIn: "="))
+    }
+
+    private actor CredentialLoadCounter: CredentialStore {
+        private var loads = 0
+        func save(_ secret: Data, reference: String) async throws {}
+        func load(reference: String) async throws -> Data {
+            loads += 1
+            return Data("testpassword".utf8)
+        }
+        func delete(reference: String) async throws {}
+        func loadCount() -> Int { loads }
     }
 
     private func connectRepoWithIdentity(
@@ -466,6 +491,236 @@ final class LiveSFTPRepositoryTests: XCTestCase {
     }
 
     // MARK: - Tests
+
+    func testLiveSFTPFallsBackFromDeadPrimaryToSamePinnedServer() async throws {
+        let delegate = MockSFTPDelegate()
+        let (alternatePort, hostKey) = try await startServer(delegate: delegate)
+        let primaryPort = try findAvailablePort()
+        let pin = TrustRecord(
+            hostname: "127.0.0.1", port: UInt16(primaryPort),
+            keyAlgorithm: "ssh-ed25519", sha256Fingerprint: hostFingerprint(hostKey))
+        let trustStore = InMemoryTrustStore(records: [pin])
+        let credentialStore = InMemoryCredentialStore()
+        try await credentialStore.save(Data("password".utf8), reference: "route-password")
+        let identity = try IdentityDescriptor(
+            name: "Route password", kind: .password, keychainReference: "route-password")
+        let alternate = try SSHFallbackEndpoint(hostname: "127.0.0.1", port: alternatePort)
+        let host = try Host(
+            name: "Route SFTP", hostname: "127.0.0.1", port: UInt16(primaryPort),
+            username: "testuser", identityID: identity.id,
+            connection: .ssh(SSHOptions(connectTimeoutSeconds: 2)),
+            fallbackEndpoints: [alternate])
+
+        let repository = try await LiveSFTPRepository.connect(
+            host: host, identity: identity, trustEvaluator: trustStore,
+            credentialStore: credentialStore)
+        addTeardownBlock { await repository.close() }
+        let entries = try await repository.listDirectory(at: .root)
+        XCTAssertTrue(entries.contains { $0.name == "hello.txt" })
+    }
+
+    func testLiveSFTPMismatchedFallbackPinFailsBeforeCredentialLoad() async throws {
+        let delegate = MockSFTPDelegate()
+        let (alternatePort, _) = try await startServer(delegate: delegate)
+        let primaryPort = try findAvailablePort()
+        let differentKey = Curve25519.Signing.PrivateKey()
+        let trustStore = InMemoryTrustStore(records: [TrustRecord(
+            hostname: "127.0.0.1", port: UInt16(primaryPort),
+            keyAlgorithm: "ssh-ed25519", sha256Fingerprint: hostFingerprint(differentKey.publicKey))])
+        let credentialStore = CredentialLoadCounter()
+        let identity = try IdentityDescriptor(
+            name: "Must not load", kind: .password, keychainReference: "never-load")
+        let host = try Host(
+            name: "Mismatched route", hostname: "127.0.0.1", port: UInt16(primaryPort),
+            username: "testuser", identityID: identity.id,
+            connection: .ssh(SSHOptions(connectTimeoutSeconds: 2)),
+            fallbackEndpoints: [try SSHFallbackEndpoint(hostname: "127.0.0.1", port: alternatePort)])
+
+        do {
+            _ = try await LiveSFTPRepository.connect(
+                host: host, identity: identity, trustEvaluator: trustStore,
+                credentialStore: credentialStore)
+            XCTFail("Expected mismatch to fail closed")
+        } catch {
+            XCTAssertEqual(error as? TransportError, .fallbackHostKeyMismatch)
+        }
+        let credentialLoads = await credentialStore.loadCount()
+        XCTAssertEqual(credentialLoads, 0)
+    }
+
+    func testSFTPAuthenticationAndRetrySliceAreLinearized() {
+        let retryWins = SSHAttemptAuthenticationState()
+        XCTAssertTrue(retryWins.claimRetrySlice())
+        XCTAssertFalse(retryWins.markStarted())
+        retryWins.beginAttempt()
+        XCTAssertTrue(retryWins.markStarted())
+
+        let authenticationWins = SSHAttemptAuthenticationState()
+        XCTAssertTrue(authenticationWins.markStarted())
+        XCTAssertFalse(authenticationWins.claimRetrySlice())
+    }
+
+    func testLiveSFTPDoesNotEnableFallbackWhenHostTimeoutIsNonpositive() async throws {
+        let server = SSHTestServer()
+        let alternatePort = try await server.start()
+        addTeardownBlock { try await server.stop() }
+        let credentials = InMemoryCredentialStore()
+        let identity = try IdentityDescriptor(
+            name: "Route password", kind: .password, keychainReference: "unused-route-password")
+        let host = try Host(
+            name: "Primary only", hostname: "127.0.0.1", port: UInt16.max,
+            username: "testuser", identityID: identity.id,
+            connection: .ssh(SSHOptions(connectTimeoutSeconds: 0)),
+            fallbackEndpoints: [try SSHFallbackEndpoint(
+                hostname: "127.0.0.1", port: alternatePort)])
+        let trustStore = InMemoryTrustStore(records: [TrustRecord(
+            hostname: host.hostname, port: host.port,
+            keyAlgorithm: "ssh-ed25519", sha256Fingerprint: server.fingerprint)])
+
+        do {
+            _ = try await LiveSFTPRepository.connect(
+                host: host, identity: identity, trustEvaluator: trustStore,
+                credentialStore: credentials, options: SSHOptions(connectTimeoutSeconds: 2))
+            XCTFail("A positive operation timeout must not enable stored-disabled fallback")
+        } catch {
+            XCTAssertEqual(error as? TransportError, .connectionRefused)
+        }
+        XCTAssertEqual(server.activeChannelCount, 0, "Primary-only host must not dial the alternate")
+    }
+
+    func testLiveSFTPDoesNotUseAlternateWithoutPermanentPrimaryPin() async throws {
+        let server = SSHTestServer()
+        let alternatePort = try await server.start()
+        addTeardownBlock { try await server.stop() }
+        let credentialStore = InMemoryCredentialStore()
+        try await credentialStore.save(Data("password".utf8), reference: "route-password")
+        let identity = try IdentityDescriptor(
+            name: "Route password", kind: .password, keychainReference: "route-password")
+        let host = try Host(
+            name: "Unpinned route", hostname: "127.0.0.1", port: UInt16.max,
+            username: "testuser", identityID: identity.id,
+            connection: .ssh(SSHOptions(connectTimeoutSeconds: 2)),
+            fallbackEndpoints: [try SSHFallbackEndpoint(
+                hostname: "127.0.0.1", port: alternatePort)])
+
+        do {
+            _ = try await LiveSFTPRepository.connect(
+                host: host, identity: identity, trustEvaluator: InMemoryTrustStore(),
+                credentialStore: credentialStore,
+                options: SSHOptions(connectTimeoutSeconds: 2))
+            XCTFail("Expected unpinned route to remain primary-only")
+        } catch {
+            XCTAssertEqual(error as? TransportError, .connectionRefused)
+        }
+        XCTAssertEqual(server.activeChannelCount, 0, "Unpinned alternate must not be dialed")
+    }
+
+    func testLiveSFTPDeadlineCancelsSilentLoginWithSuppliedGroupAndUsesAlternate() async throws {
+        let silentGroup = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+        let silentConnections = AtomicBox(0)
+        let silentListener = try await ServerBootstrap(group: silentGroup)
+            .childChannelInitializer { channel in
+                silentConnections.mutate { $0 += 1 }
+                channel.closeFuture.whenComplete { _ in silentConnections.mutate { $0 -= 1 } }
+                return channel.eventLoop.makeSucceededVoidFuture()
+            }
+            .bind(host: "127.0.0.1", port: 0)
+            .get()
+        let silentPort = UInt16(try XCTUnwrap(silentListener.localAddress?.port))
+        addTeardownBlock {
+            _ = try? await silentListener.close().get()
+            try? await silentGroup.shutdownGracefully()
+        }
+
+        let hostKey = Curve25519.Signing.PrivateKey()
+        let (alternatePort, _) = try await startServer(
+            delegate: MockSFTPDelegate(), hostKey: hostKey)
+        let trustStore = InMemoryTrustStore(records: [TrustRecord(
+            hostname: "127.0.0.1", port: silentPort,
+            keyAlgorithm: "ssh-ed25519", sha256Fingerprint: hostFingerprint(hostKey.publicKey))])
+        let credentials = InMemoryCredentialStore()
+        try await credentials.save(Data("password".utf8), reference: "silent-login-password")
+        let identity = try IdentityDescriptor(
+            name: "Route password", kind: .password,
+            keychainReference: "silent-login-password")
+        let host = try Host(
+            name: "Silent login", hostname: "127.0.0.1", port: silentPort,
+            username: "testuser", identityID: identity.id,
+            connection: .ssh(SSHOptions(connectTimeoutSeconds: 2)),
+            fallbackEndpoints: [try SSHFallbackEndpoint(
+                hostname: "127.0.0.1", port: alternatePort)])
+
+        let started = Date()
+        let repository = try await LiveSFTPRepository.connect(
+            host: host, identity: identity, trustEvaluator: trustStore,
+            credentialStore: credentials, group: silentGroup)
+        addTeardownBlock { await repository.close() }
+        XCTAssertEqual(repository.activeRoute?.port, alternatePort)
+        let closeDeadline = Date().addingTimeInterval(1)
+        while silentConnections.get() > 0 && Date() < closeDeadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(silentConnections.get(), 0, "Timed-out primary socket must close")
+        XCTAssertTrue(silentListener.isActive, "Caller-owned group remains available")
+        XCTAssertLessThan(Date().timeIntervalSince(started), 4)
+    }
+
+    func testSFTPDialCancellationBeforeGroupRegistrationDisposesGroup() async throws {
+        let state = SFTPDialCancellationState()
+        let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+        state.cancel()
+        let shutdown = try XCTUnwrap(state.set(ownedGroup: group))
+        await shutdown.value
+    }
+
+    func testLiveSFTPTimeoutClosesStalledSFTPStartupWithoutReplayingConnection() async throws {
+        let hostKey = Curve25519.Signing.PrivateKey()
+        let stalledPrimary = SSHTestServer(hostKey: hostKey)
+        stalledPrimary.authDelegate.expectedPassword = "password"
+        stalledPrimary.suppressSFTPVersion = true
+        let primaryPort = try await stalledPrimary.start()
+        addTeardownBlock { try await stalledPrimary.stop() }
+
+        let trustStore = InMemoryTrustStore(records: [TrustRecord(
+            hostname: "127.0.0.1", port: primaryPort,
+            keyAlgorithm: "ssh-ed25519", sha256Fingerprint: stalledPrimary.fingerprint)])
+        let credentialStore = InMemoryCredentialStore()
+        try await credentialStore.save(Data("password".utf8), reference: "route-password")
+        let alternateGroup = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+        self.alternateGroup = alternateGroup
+        let alternatePort = try findAvailablePort()
+        let alternate = try await SSHServer.host(
+            host: "127.0.0.1", port: alternatePort,
+            hostKeys: [NIOSSHPrivateKey(ed25519Key: hostKey)],
+            authenticationDelegate: MockAuthDelegate(), group: alternateGroup)
+        alternate.enableSFTP(withDelegate: MockSFTPDelegate())
+        self.alternateServer = alternate
+        let identity = try IdentityDescriptor(
+            name: "Route password", kind: .password, keychainReference: "route-password")
+        let host = try Host(
+            name: "Stalled route SFTP", hostname: "127.0.0.1", port: primaryPort,
+            username: "testuser", identityID: identity.id,
+            connection: .ssh(SSHOptions(connectTimeoutSeconds: 2)),
+            fallbackEndpoints: [try SSHFallbackEndpoint(
+                hostname: "127.0.0.1", port: UInt16(alternatePort))])
+
+        let started = Date()
+        do {
+            _ = try await LiveSFTPRepository.connect(
+                host: host, identity: identity, trustEvaluator: trustStore,
+                credentialStore: credentialStore,
+                options: SSHOptions(connectTimeoutSeconds: 2))
+            XCTFail("Expected the stalled SFTP startup to hit the shared deadline")
+        } catch {
+            XCTAssertEqual(error as? TransportError, .timeout)
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 4)
+        let deadline = Date().addingTimeInterval(1)
+        while stalledPrimary.activeChannelCount > 0 && Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertEqual(stalledPrimary.activeChannelCount, 0, "Timed-out primary sockets must close")
+    }
 
     func testLiveSFTPRepositoryEndToEndWithCitadelServer() async throws {
         let delegate = MockSFTPDelegate()

@@ -7,6 +7,14 @@ import XCTest
 
 final class LiveSSHTransportTests: XCTestCase {
 
+    func testErrorTextNeverMakesProtocolErrorsRetryableAndHugeTimeoutIsClamped() {
+        let protocolError = NSError(
+            domain: "SSHProtocol", code: 1,
+            userInfo: [NSLocalizedDescriptionKey: "peer sent unsupported banner: timeout"])
+        XCTAssertEqual(LiveSSHTransport.mapError(protocolError), .remoteFailure("SSH connection failed."))
+        XCTAssertEqual(LiveSSHTransport.connectTimeoutMilliseconds(1e16), 9_000_000_000_000_000_000)
+    }
+
     func testConnectToUnreachableHostThrowsTransportErrorWithoutCrashing() async throws {
         let credStore = InMemoryCredentialStore()
         let trustStore = InMemoryTrustStore()
