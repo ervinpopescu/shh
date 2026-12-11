@@ -2753,28 +2753,44 @@ final class HerdrAppTests: XCTestCase {
             if command.contains("pane list") {
                 let panes =
                     paneRead.increment() == 1
-                    ? #"[{"pane_id":"older","workspace_id":"ws","label":"Older","agent_status":"blocked"}]"#
-                    : #"[{"pane_id":"older","workspace_id":"ws","label":"Older","agent_status":"blocked"},{"pane_id":"newer","workspace_id":"ws","label":"Newer","#
-                        + #"agent_status":"blocked"}]"#
+                    ? """
+                        [{"pane_id":"older","workspace_id":"ws","label":"Older","agent_status":"blocked"},
+                         {"pane_id":"transition","workspace_id":"ws","label":"Transition","agent_status":"working"}]
+                        """
+                    : """
+                        [{"pane_id":"older","workspace_id":"ws","label":"Older","agent_status":"blocked"},
+                         {"pane_id":"transition","workspace_id":"ws","label":"Transition","agent_status":"blocked"},
+                         {"pane_id":"newer","workspace_id":"ws","label":"Newer","agent_status":"blocked"},
+                         {"pane_id":"peer","workspace_id":"ws","label":"Peer","agent_status":"blocked"}]
+                        """
                 return SSHCommandResult(exitCode: 0, stdout: panes)
             }
             return SSHCommandResult(exitCode: 0, stdout: "")
         }
-        let container = AppContainer(transport: transport)
+        let defaultsName = "HerdrInboxFirstSeen-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: defaultsName)!
+        defer { defaults.removePersistentDomain(forName: defaultsName) }
+        defaults.set(false, forKey: AppContainer.herdrNotificationsPreferenceKey)
+        let container = AppContainer(transport: transport, preferenceDefaults: defaults)
         await container.connect(
             to: try Host(name: "Inbox Host", hostname: "inbox.test", username: "dev"))
         await container.refreshHerdrState()
-        try await Task.sleep(for: .milliseconds(5))
         await container.refreshHerdrState()
 
         let items = container.herdrInboxItems
-        guard items.count == 2 else {
-            XCTFail("Expected both first-seen blocked panes, got \(items.map(\.key.paneID))")
+        guard items.count == 4 else {
+            XCTFail("Expected four actionable panes, got \(items.map(\.key.paneID))")
             return
         }
-        XCTAssertEqual(items.map(\.key.paneID), ["newer", "older"])
-        XCTAssertGreaterThan(items[0].timestamp, items[1].timestamp)
-        XCTAssertFalse(items.contains(where: \.isUnread))
+        XCTAssertEqual(items.last?.key.paneID, "older")
+        XCTAssertEqual(
+            items.prefix(3).map(\.key.stableIdentifier),
+            items.prefix(3).map(\.key.stableIdentifier).sorted())
+        XCTAssertTrue(items.prefix(3).allSatisfy { $0.timestamp == items[0].timestamp })
+        XCTAssertGreaterThan(items[0].timestamp, items[3].timestamp)
+        XCTAssertTrue(items.first(where: { $0.key.paneID == "transition" })?.isUnread ?? false)
+        XCTAssertFalse(items.first(where: { $0.key.paneID == "newer" })?.isUnread ?? true)
+        XCTAssertFalse(items.first(where: { $0.key.paneID == "peer" })?.isUnread ?? true)
     }
 
     func testHerdrInboxGroupsOrdersDeduplicatesAndExcludesClosedRuntimes() async throws {

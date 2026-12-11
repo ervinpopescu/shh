@@ -6532,7 +6532,7 @@ final class AppContainer: ObservableObject {
             else { return false }
             runtime.herdr.availability = resolution.availability
             guard resolution.isAvailable, let executable = resolution.executable else {
-                runtime.herdr.error = "Could not refresh this Herdr target."
+                runtime.herdr.error = nil
                 stopHerdrPolling(for: runtime)
                 if selectedSessionID == sessionID { projectHerdrState(from: runtime) }
                 return false
@@ -7468,7 +7468,7 @@ final class AppContainer: ObservableObject {
                 || currentKeys.contains(key)
         }
 
-        let observedAt = Date()
+        let observedAt = nextHerdrActionableTimestamp()
         for workspace in workspaces {
             for pane in workspace.panes
             where HerdrNotificationKind(agentState: pane.agentState) != nil
@@ -7480,7 +7480,9 @@ final class AppContainer: ObservableObject {
                     workspaceID: workspace.id,
                     paneID: pane.id
                 )
-                herdrActionableTimestamps[key, default: observedAt] = observedAt
+                if herdrActionableTimestamps[key] == nil {
+                    herdrActionableTimestamps[key] = observedAt
+                }
             }
         }
 
@@ -7504,9 +7506,15 @@ final class AppContainer: ObservableObject {
             hostName: runtime.host.name,
             herdrSessionName: context.herdrSessionName,
             workspaces: workspaces,
-            redactor: runtime.redactor
+            redactor: runtime.redactor,
+            timestamp: observedAt
         )
         await handleEmittedHerdrNotifications(events)
+    }
+
+    private func nextHerdrActionableTimestamp() -> Date {
+        let latest = herdrActionableTimestamps.values.max() ?? .distantPast
+        return max(Date(), latest.addingTimeInterval(0.001))
     }
 
     private func processHerdrPaneStateUpdate(
@@ -7541,7 +7549,8 @@ final class AppContainer: ObservableObject {
             workspaceID: workspace.id,
             workspaceLabel: workspace.label,
             pane: updatedPane,
-            redactor: runtime.redactor
+            redactor: runtime.redactor,
+            timestamp: nextHerdrActionableTimestamp()
         ) {
             await handleEmittedHerdrNotifications([event])
         }
