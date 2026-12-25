@@ -65,7 +65,7 @@ final class PortForwardingTests: XCTestCase {
         let client = TestTCPClient()
         try await client.connect(host: "127.0.0.1", port: Int(port))
         try await client.send(Data([0x05, 0x01, 0x00]))
-        let greetingReply = try await client.receiveNext()
+        let greetingReply = try await client.receiveExactly(2)
         XCTAssertEqual(greetingReply, Data([0x05, 0x00]), file: file, line: line)
         return client
     }
@@ -150,20 +150,19 @@ final class PortForwardingTests: XCTestCase {
         connectPacket.append(pendingPayload)
         try await client.send(connectPacket)
 
-        let connectReply = try await client.receiveNext()
-        XCTAssertGreaterThanOrEqual(connectReply.count, 2)
+        let connectReply = try await client.receiveExactly(10)
         XCTAssertEqual(connectReply[0], 0x05)  // VER
         XCTAssertEqual(connectReply[1], 0x00)  // SUCCESS
 
         // Data that arrived with CONNECT must be forwarded after the success reply.
-        let receivedPendingPayload = try await client.receiveNext()
+        let receivedPendingPayload = try await client.receiveExactly(pendingPayload.count)
         XCTAssertEqual(receivedPendingPayload, pendingPayload)
 
         // Step 3: Application Data duplex forwarding
         let payload = Data("socks5-tunnelled-data-stream\n".utf8)
         try await client.send(payload)
 
-        let receivedPayload = try await client.receiveNext()
+        let receivedPayload = try await client.receiveExactly(payload.count)
         XCTAssertEqual(receivedPayload, payload)
 
         // Verify active connections counter is 1 during active SOCKS5 session (Security Finding P2)
@@ -176,6 +175,48 @@ final class PortForwardingTests: XCTestCase {
         XCTAssertEqual(activeAfterClose.first?.activeConnectionsCount, 0)
 
         try await forwardingManager.stopForwarding(ruleID: rule.id)
+    }
+
+    func testTestTCPClientReceiveExactlyHandlesCoalescedAndFragmentedReads() async throws {
+        let reply = Data([0x05, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+        let pendingPayload = Data("socks5-pending-data\n".utf8)
+        let client = TestTCPClient()
+        addTeardownBlock { await client.close() }
+
+        // Coalesced single chunk containing both SOCKS5 reply and echoed payload.
+        client.handleData(reply + pendingPayload)
+        let receivedReply = try await client.receiveExactly(reply.count)
+        XCTAssertEqual(receivedReply, reply)
+        let receivedPayload = try await client.receiveExactly(pendingPayload.count)
+        XCTAssertEqual(receivedPayload, pendingPayload)
+
+        // Fragmented multi-chunk read assembled in FIFO order without bypassing.
+        client.handleData(Data("012345".utf8))
+        let firstRead = Task { try await client.receiveExactly(10) }
+        defer { firstRead.cancel() }
+        try await waitForPendingWaiters(on: client, count: 1)
+
+        let secondRead = Task { try await client.receiveExactly(2) }
+        defer { secondRead.cancel() }
+        try await waitForPendingWaiters(on: client, count: 2)
+
+        client.handleData(Data("6789ab".utf8))
+
+        let firstResult = try await firstRead.value
+        let secondResult = try await secondRead.value
+        XCTAssertEqual(firstResult, Data("0123456789".utf8))
+        XCTAssertEqual(secondResult, Data("ab".utf8))
+    }
+
+    private func waitForPendingWaiters(on client: TestTCPClient, count: Int) async throws {
+        let deadline = ContinuousClock.now + .seconds(1)
+        while client.pendingWaiterCountForTesting < count {
+            if ContinuousClock.now >= deadline {
+                XCTFail("Timed out waiting for \(count) queued reader(s)")
+                throw CancellationError()
+            }
+            await Task.yield()
+        }
     }
 
     func testDynamicSOCKS5HandshakeAndRoutingIPv6() async throws {

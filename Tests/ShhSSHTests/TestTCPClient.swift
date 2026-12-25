@@ -37,8 +37,9 @@ final class TestTCPClient: @unchecked Sendable {
     private let group: MultiThreadedEventLoopGroup
     private var channel: Channel?
     private let lock = NSLock()
-    private var receivedData: [Data] = []
-    private var waiters: [(id: UUID, continuation: CheckedContinuation<Data, Error>)] = []
+    private var bufferedData = Data()
+    private var waiters:
+        [(id: UUID, minBytes: Int, continuation: CheckedContinuation<Data, Error>)] = []
     private var isClosed = false
     private var disconnectError: Error?
 
@@ -67,42 +68,49 @@ final class TestTCPClient: @unchecked Sendable {
         self.channel = try await bootstrap.connect(host: host, port: port).get()
     }
 
-    private func handleData(_ data: Data) {
-        let waiter: CheckedContinuation<Data, Error>? = lock.withLock {
-            guard !isClosed else { return nil }
-            if !waiters.isEmpty {
-                return waiters.removeFirst().continuation
-            } else {
-                receivedData.append(data)
-                return nil
-            }
+    func handleData(_ data: Data) {
+        let resolutions = lock.withLock {
+            () -> [(CheckedContinuation<Data, Error>, Result<Data, Error>)] in
+            guard !isClosed else { return [] }
+            bufferedData.append(data)
+            return drainWaitersLocked()
         }
-        waiter?.resume(returning: data)
+        for (continuation, result) in resolutions {
+            continuation.resume(with: result)
+        }
     }
 
     private func handleDisconnect(error: Error?) {
-        let pendingWaiters: [CheckedContinuation<Data, Error>] = lock.withLock {
+        let resolutions = lock.withLock {
+            () -> [(CheckedContinuation<Data, Error>, Result<Data, Error>)] in
             guard !isClosed else { return [] }
             isClosed = true
             disconnectError = error
-            let continuations = waiters.map(\.continuation)
-            waiters.removeAll()
-            return continuations
+            return drainWaitersLocked()
         }
-        let failure = error ?? POSIXError(.ECONNRESET)
-        for continuation in pendingWaiters {
-            continuation.resume(throwing: failure)
+        for (continuation, result) in resolutions {
+            continuation.resume(with: result)
         }
     }
 
     private func cancelWaiter(id: UUID) {
-        let continuation: CheckedContinuation<Data, Error>? = lock.withLock {
+        let (cancelled, resolutions) = lock.withLock {
+            () -> (
+                CheckedContinuation<Data, Error>?,
+                [(CheckedContinuation<Data, Error>, Result<Data, Error>)]
+            ) in
+            let removed: CheckedContinuation<Data, Error>?
             if let index = waiters.firstIndex(where: { $0.id == id }) {
-                return waiters.remove(at: index).continuation
+                removed = waiters.remove(at: index).continuation
+            } else {
+                removed = nil
             }
-            return nil
+            return (removed, drainWaitersLocked())
         }
-        continuation?.resume(throwing: CancellationError())
+        cancelled?.resume(throwing: CancellationError())
+        for (continuation, result) in resolutions {
+            continuation.resume(with: result)
+        }
     }
 
     func send(_ data: Data) async throws {
@@ -118,9 +126,22 @@ final class TestTCPClient: @unchecked Sendable {
         try await currentChannel.writeAndFlush(buffer).get()
     }
 
-    private func nextBufferedResultLocked() -> Result<Data, Error>? {
-        if !receivedData.isEmpty {
-            return .success(receivedData.removeFirst())
+    private func consumeBufferedLocked(minBytes: Int) -> Data? {
+        if minBytes == 0 {
+            guard !bufferedData.isEmpty else { return nil }
+            let chunk = Data(bufferedData)
+            bufferedData = Data()
+            return chunk
+        }
+        guard bufferedData.count >= minBytes else { return nil }
+        let chunk = Data(bufferedData.prefix(minBytes))
+        bufferedData = Data(bufferedData.dropFirst(minBytes))
+        return chunk
+    }
+
+    private func nextBufferedResultLocked(minBytes: Int) -> Result<Data, Error>? {
+        if let chunk = consumeBufferedLocked(minBytes: minBytes) {
+            return .success(chunk)
         }
         if let error = disconnectError {
             return .failure(error)
@@ -131,8 +152,33 @@ final class TestTCPClient: @unchecked Sendable {
         return nil
     }
 
+    private func drainWaitersLocked() -> [(CheckedContinuation<Data, Error>, Result<Data, Error>)] {
+        var resolutions: [(CheckedContinuation<Data, Error>, Result<Data, Error>)] = []
+        while let first = waiters.first {
+            guard let result = nextBufferedResultLocked(minBytes: first.minBytes) else { break }
+            waiters.removeFirst()
+            resolutions.append((first.continuation, result))
+        }
+        return resolutions
+    }
+
+    var pendingWaiterCountForTesting: Int {
+        lock.withLock { waiters.count }
+    }
+
     func receiveNext(timeout: TimeInterval = 3.0) async throws -> Data {
-        if let immediate = lock.withLock({ nextBufferedResultLocked() }) {
+        try await receive(minBytes: 0, timeout: timeout)
+    }
+
+    func receiveExactly(_ count: Int, timeout: TimeInterval = 3.0) async throws -> Data {
+        guard count > 0 else { return Data() }
+        return try await receive(minBytes: count, timeout: timeout)
+    }
+
+    private func receive(minBytes: Int, timeout: TimeInterval) async throws -> Data {
+        if let immediate = lock.withLock({
+            waiters.isEmpty ? nextBufferedResultLocked(minBytes: minBytes) : nil
+        }) {
             return try immediate.get()
         }
 
@@ -143,11 +189,18 @@ final class TestTCPClient: @unchecked Sendable {
                 try await withTaskCancellationHandler {
                     try await withCheckedThrowingContinuation { continuation in
                         self.lock.withLock {
-                            if let buffered = self.nextBufferedResultLocked() {
+                            if Task.isCancelled {
+                                continuation.resume(throwing: CancellationError())
+                                return
+                            }
+                            if self.waiters.isEmpty,
+                                let buffered = self.nextBufferedResultLocked(minBytes: minBytes)
+                            {
                                 continuation.resume(with: buffered)
                                 return
                             }
-                            self.waiters.append((id: waiterID, continuation: continuation))
+                            self.waiters.append(
+                                (id: waiterID, minBytes: minBytes, continuation: continuation))
                         }
                     }
                 } onCancel: {
