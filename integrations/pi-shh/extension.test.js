@@ -271,6 +271,49 @@ test("runtime roots reject intermediate symlinks", async (t) => {
   await rm(parent, { recursive: true, force: true });
 });
 
+test("runtime roots reject symlinks hidden by dot-dot segments", async (t) => {
+  const parent = await mkdtemp(path.join(tempRoot, "p-"));
+  t.after(() => rm(parent, { recursive: true, force: true }));
+  await chmod(parent, 0o700);
+  const safeRuntime = path.join(parent, "r");
+  await mkdir(safeRuntime, { mode: 0o700 });
+  const sockDir = path.join(safeRuntime, "shh-pi");
+  await mkdir(sockDir, { mode: 0o700 });
+  const instance = "cccccccccccccccc";
+  const socketPathname = path.join(sockDir, `${instance}.sock`);
+  const server = net.createServer((socket) => {
+    socket.once("data", () => {
+      socket.end(JSON.stringify({ v: 1, instance, request: null }) + "\n");
+    });
+  });
+  t.after(() => new Promise((resolve) => {
+    server.closeAllConnections?.();
+    server.close(() => resolve());
+  }));
+  await new Promise((resolve) => server.listen(socketPathname, resolve));
+  await chmod(socketPathname, 0o600);
+
+  const direct = await run(["status", instance], {
+    ...process.env,
+    XDG_RUNTIME_DIR: safeRuntime,
+  });
+  assert.equal(direct.code, 0);
+  assert.equal(JSON.parse(direct.stdout).request, null);
+
+  const sibling = path.join(parent, "s");
+  await mkdir(sibling, { mode: 0o700 });
+  const alias = path.join(parent, "a");
+  await symlink(sibling, alias);
+
+  const disguised = `${alias}${path.sep}..${path.sep}r`;
+  const { code, stdout } = await run(["status", instance], {
+    ...process.env,
+    XDG_RUNTIME_DIR: disguised,
+  });
+  assert.equal(code, 1);
+  assert.equal(stdout, "");
+});
+
 test("unsafe fallback parents are rejected before creating state directories", async (t) => {
   const { commands, notifications, runtime } = await createExtension(t, null, false);
   const local = path.join(runtime, ".local");

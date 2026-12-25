@@ -23,6 +23,12 @@ struct PiQuestionTests {
         #expect(throws: PiQuestionError.invalidRequest) {
             try PiQuestionRequest(id: request, question: "Q", options: ["only"])
         }
+        #expect(throws: PiQuestionError.invalidRequest) {
+            try PiQuestionRequest(id: request, question: "Q", options: ["\u{200D}", "Two"])
+        }
+        #expect(throws: PiQuestionError.invalidRequest) {
+            try PiQuestionRequest(id: request, question: "\u{200B} ", options: ["One", "Two"])
+        }
     }
 
     @Test func stripsTerminalControlSequencesFromUntrustedText() throws {
@@ -35,6 +41,17 @@ struct PiQuestionTests {
             options: ["\u{001B}[2JFirst", "Second\u{0007}"])
         #expect(request.question == "Choose linked label")
         #expect(request.options == ["First", "Second"])
+    }
+
+    @Test func preservesZeroWidthJoinerSoDistinctEmojiChoicesStayDistinct() throws {
+        let joined = "👩\u{200D}💻"
+        let unjoined = "👩💻"
+        let request = try PiQuestionRequest(
+            id: String(repeating: "z", count: 16),
+            question: "Pick \(joined)",
+            options: [joined, unjoined])
+        #expect(request.options == [joined, unjoined])
+        #expect(request.options[0] != request.options[1])
     }
 
     @Test func commandsValidateIdentifiersAndContainNoQuestionText() throws {

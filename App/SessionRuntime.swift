@@ -52,6 +52,20 @@ final class HerdrRuntimeState {
         piLinkErrorsByPane.removeAll()
     }
 
+    @discardableResult
+    func prunePiQuestions(keepingPaneIDs livePaneIDs: Set<String>) -> Bool {
+        let staleQuestionIDs = piQuestionsByPane.keys.filter { !livePaneIDs.contains($0) }
+        let staleErrorIDs = piLinkErrorsByPane.keys.filter { !livePaneIDs.contains($0) }
+        guard !staleQuestionIDs.isEmpty || !staleErrorIDs.isEmpty else { return false }
+        for paneID in staleQuestionIDs {
+            piQuestionsByPane.removeValue(forKey: paneID)
+        }
+        for paneID in staleErrorIDs {
+            piLinkErrorsByPane.removeValue(forKey: paneID)
+        }
+        return true
+    }
+
     init(sessionName: String? = nil) {
         self.sessionName = sessionName
     }
@@ -64,6 +78,8 @@ struct PiQuestionPaneState {
     var request: PiQuestionRequest?
     var submittingRequestID: String?
     var error: String?
+    var answerFeedback: String?
+    var isRecoveringAnswer: Bool = false
 }
 
 /// State owned by one SSH runtime for its file transfers. The queue records are

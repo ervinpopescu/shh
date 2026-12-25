@@ -10,7 +10,7 @@ pi --no-session -e /path/to/integrations/pi-shh/extension.js
 
 Run `/shh-link` and copy the opaque ID shown in the terminal. The socket starts on `/shh-link` or the first `shh_ask` call; it lives in `$XDG_RUNTIME_DIR/shh-pi/` or `~/.local/state/shh-pi/`, with a private directory and 0600 socket. Keep the extension loaded only in Pi instances you trust.
 
-The executable is named `shh-pi-bridge` (without a `.js` suffix). Shh runs it through the noninteractive SSH shell, so both `shh-pi-bridge` and `node` must be on that shell's `PATH`. Add the integration directory and Node's bin directory to the remote shell startup configuration, or install the helper in an existing `PATH` directory:
+The executable is named `shh-pi-bridge` (without a `.js` suffix) and imports the sibling `runtime-path.js`. Shh runs it through the noninteractive SSH shell, so both `shh-pi-bridge` and `node` must be on that shell's `PATH`. Add the `integrations/pi-shh` directory and Node's bin directory to the remote shell startup configuration, or copy both `shh-pi-bridge` and `runtime-path.js` together into an existing `PATH` directory:
 
 ```sh
 /path/to/integrations/pi-shh/shh-pi-bridge status INSTANCE_ID

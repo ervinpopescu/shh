@@ -361,6 +361,7 @@ final class AppContainer: ObservableObject {
         else { return nil }
         return state.piLinkErrorsByPane[target.pane.id]
             ?? state.piQuestionsByPane[target.pane.id]?.error
+            ?? state.piQuestionsByPane[target.pane.id]?.answerFeedback
     }
 
     func piQuestionLinkGeneration(for target: HerdrPaneTarget) -> UInt64 {
@@ -397,6 +398,9 @@ final class AppContainer: ObservableObject {
         if runtime.herdr.piQuestionsByPane[target.pane.id]?.instance != instance {
             runtime.herdr.piQuestionsByPane[target.pane.id] =
                 runtime.herdr.makePiQuestionState(instance: instance)
+        } else {
+            runtime.herdr.piQuestionsByPane[target.pane.id]?.answerFeedback = nil
+            runtime.herdr.piQuestionsByPane[target.pane.id]?.isRecoveringAnswer = false
         }
         runtime.herdr.piLinkErrorsByPane.removeValue(forKey: target.pane.id)
         publishPiQuestionChange()
@@ -442,15 +446,20 @@ final class AppContainer: ObservableObject {
                 case .idle:
                     var updated = current
                     updated.request = nil
-                    updated.error =
-                        terminalFallbackWhenIdle
-                        ? "The Pi question is no longer pending. Use Pi's terminal for other prompts."
-                        : nil
+                    updated.error = nil
+                    let shouldShowFallback = terminalFallbackWhenIdle || current.isRecoveringAnswer
+                    updated.isRecoveringAnswer = false
+                    if shouldShowFallback {
+                        updated.answerFeedback =
+                            "The Pi question is no longer pending. Use Pi's terminal for other prompts."
+                    }
                     runtime.herdr.piQuestionsByPane[target.pane.id] = updated
                 case .pending(let request):
                     var updated = current
                     updated.request = request
                     updated.error = nil
+                    updated.answerFeedback = nil
+                    updated.isRecoveringAnswer = false
                     runtime.herdr.piQuestionsByPane[target.pane.id] = updated
                 case .versionMismatch:
                     updatePiStatusError(
@@ -489,6 +498,8 @@ final class AppContainer: ObservableObject {
             state.submittingRequestID == nil
         else { return false }
         guard state.request?.id == request.id else {
+            state.isRecoveringAnswer = true
+            runtime.herdr.piQuestionsByPane[target.pane.id] = state
             await refreshPiQuestion(for: target, terminalFallbackWhenIdle: true)
             return false
         }
@@ -502,6 +513,8 @@ final class AppContainer: ObservableObject {
         state.statusGeneration &+= 1
         state.submittingRequestID = request.id
         state.error = nil
+        state.answerFeedback = nil
+        state.isRecoveringAnswer = false
         runtime.herdr.piQuestionsByPane[target.pane.id] = state
         publishPiQuestionChange()
         do {
@@ -520,6 +533,8 @@ final class AppContainer: ObservableObject {
                 current.request = nil
                 current.submittingRequestID = nil
                 current.error = nil
+                current.answerFeedback = nil
+                current.isRecoveringAnswer = false
                 current.statusGeneration &+= 1
                 runtime.herdr.piQuestionsByPane[target.pane.id] = current
                 publishPiQuestionChange()
@@ -527,6 +542,7 @@ final class AppContainer: ObservableObject {
             }
             current.request = nil
             current.submittingRequestID = nil
+            current.isRecoveringAnswer = true
             current.statusGeneration &+= 1
             runtime.herdr.piQuestionsByPane[target.pane.id] = current
             publishPiQuestionChange()
@@ -540,6 +556,7 @@ final class AppContainer: ObservableObject {
             else { return false }
             current.request = nil
             current.submittingRequestID = nil
+            current.isRecoveringAnswer = true
             current.statusGeneration &+= 1
             runtime.herdr.piQuestionsByPane[target.pane.id] = current
             publishPiQuestionChange()
@@ -581,6 +598,7 @@ final class AppContainer: ObservableObject {
         var updated = state
         updated.request = nil
         updated.error = message
+        updated.isRecoveringAnswer = state.isRecoveringAnswer
         runtime.herdr.piQuestionsByPane[target.pane.id] = updated
     }
 
@@ -7434,6 +7452,11 @@ final class AppContainer: ObservableObject {
         context: HerdrOperationContext
     ) async {
         guard isCurrentHerdrOperation(context, requireSelected: false) else { return }
+
+        let livePaneIDs = Set(workspaces.flatMap { $0.panes.map(\.id) })
+        if runtime.herdr.prunePiQuestions(keepingPaneIDs: livePaneIDs) {
+            publishPiQuestionChange()
+        }
 
         // Clear unread indicators for panes that have returned to idle or working.
         for workspace in workspaces {

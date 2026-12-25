@@ -12,7 +12,18 @@ function checkDirectory(directory, { privateMode = false, owner = process.getuid
   }
 }
 
+function assertNoDotSegments(directory, label) {
+  if (!path.isAbsolute(directory)) {
+    throw new Error(`${label} must be absolute`);
+  }
+  const segments = directory.split(path.sep);
+  if (segments.some((segment) => segment === "." || segment === "..")) {
+    throw new Error("Unsafe relative segment in Shh Pi runtime path");
+  }
+}
+
 function checkAncestors(directory) {
+  assertNoDotSegments(directory, "Shh Pi runtime path");
   const absolute = path.resolve(directory);
   const parts = absolute.split(path.sep).filter(Boolean);
   let current = path.parse(absolute).root;
@@ -51,13 +62,14 @@ function ensureFallbackDirectory(directory, parent) {
 function runtimeRoot() {
   if (process.env.XDG_RUNTIME_DIR) {
     const root = process.env.XDG_RUNTIME_DIR;
-    if (!path.isAbsolute(root)) throw new Error("XDG_RUNTIME_DIR must be absolute");
+    assertNoDotSegments(root, "XDG_RUNTIME_DIR");
     checkAncestors(root);
     checkDirectory(root, { privateMode: true });
     return fs.realpathSync(root);
   }
 
   const home = os.homedir();
+  assertNoDotSegments(home, "HOME");
   checkAncestors(home);
   checkDirectory(home);
   const local = path.join(home, ".local");

@@ -9,13 +9,20 @@ public struct PiQuestionRequest: Equatable, Sendable {
         let question = Self.plainText(question)
         let options = options.map(Self.plainText)
         guard Self.isValidID(id), question.count <= 1_000,
-            !question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            Self.hasVisibleContent(question),
             options.count >= 2, options.count <= 4,
-            options.allSatisfy({ !$0.isEmpty && $0.count <= 200 })
+            options.allSatisfy({ $0.count <= 200 && Self.hasVisibleContent($0) })
         else { throw PiQuestionError.invalidRequest }
         self.id = id
         self.question = question
         self.options = options
+    }
+
+    private static func hasVisibleContent(_ value: String) -> Bool {
+        value.unicodeScalars.contains { scalar in
+            !CharacterSet.whitespacesAndNewlines.contains(scalar)
+                && scalar.properties.generalCategory != .format
+        }
     }
 
     private static func plainText(_ value: String) -> String {
@@ -27,7 +34,9 @@ public struct PiQuestionRequest: Equatable, Sendable {
             options: .regularExpression
         )
         .unicodeScalars
-        .filter { !CharacterSet.controlCharacters.contains($0) }
+        .filter { scalar in
+            !(scalar.value <= 0x1F || (scalar.value >= 0x7F && scalar.value <= 0x9F))
+        }
         .map(String.init)
         .joined()
     }
