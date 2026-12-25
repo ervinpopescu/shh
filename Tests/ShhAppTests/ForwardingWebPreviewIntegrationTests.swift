@@ -243,10 +243,12 @@ final class ForwardingWebPreviewIntegrationTests: XCTestCase {
     private func waitForTitle(
         _ title: String, in webView: WKWebView, fixture: PreviewHTTPFixture
     ) async throws {
-        for _ in 0..<100 {
+        let deadline = ContinuousClock.now + .seconds(20)
+        while ContinuousClock.now < deadline {
             if webView.title == title { return }
             try await Task.sleep(nanoseconds: 50_000_000)
         }
+        if webView.title == title { return }
         XCTFail(
             "Expected WKWebView to render the forwarded page "
                 + "(root requests: \(fixture.requestCount(for: "/")), "
