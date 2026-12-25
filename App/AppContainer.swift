@@ -437,7 +437,12 @@ final class AppContainer: ObservableObject {
 
     // MARK: - SFTP & File Management
     public let customSFTPRepository: (any SFTPRepository)?
-    private let sftpConnector: (@Sendable (Host, IdentityDescriptor?, any HostTrustEvaluator, any CredentialStore, SSHOptions) async throws -> any SFTPRepository)?
+    private let sftpConnector:
+        (
+            @Sendable (
+                Host, IdentityDescriptor?, any HostTrustEvaluator, any CredentialStore, SSHOptions
+            ) async throws -> any SFTPRepository
+        )?
     @Published public var sftpRepository: (any SFTPRepository)?
     private(set) var sftpHostID: UUID?
     @Published public var currentPath: RemotePath = RemotePath("/home/dev")
@@ -1293,6 +1298,7 @@ final class AppContainer: ObservableObject {
         }
         clearNetworkRecovery(for: id)
         guard let runtime = sessionRuntimes.removeValue(forKey: id) else { return }
+        stopHerdrPolling(for: runtime, preserveSelectedPollingFlag: selectedSessionID == id)
         sessionOrder.removeAll { $0 == id }
         // Closing one runtime clears only its own transfers; other runtimes keep theirs.
         cancelTransferWork(of: runtime.transfers)
@@ -1336,6 +1342,7 @@ final class AppContainer: ObservableObject {
                 reconnectState = .idle
                 redactor = Redactor()
                 fallbackExplicitDisconnect = false
+                clearSelectedHerdrProjection()
                 liveActivityManager.endAll()
                 await clearRestorationMetadata()
                 await teardownAuxiliaryResources()
@@ -1349,6 +1356,7 @@ final class AppContainer: ObservableObject {
             reconnectState = .idle
             redactor = Redactor()
             fallbackExplicitDisconnect = false
+            clearSelectedHerdrProjection()
             liveActivityManager.endAll()
             await clearRestorationMetadata()
             await teardownAuxiliaryResources()
@@ -1540,7 +1548,11 @@ final class AppContainer: ObservableObject {
         reachabilityMonitor: (any ReachabilityMonitoring)? = nil,
         reconnectCoordinator: ReconnectCoordinator? = nil,
         sftpRepository: (any SFTPRepository)? = nil,
-        sftpConnector: (@Sendable (Host, IdentityDescriptor?, any HostTrustEvaluator, any CredentialStore, SSHOptions) async throws -> any SFTPRepository)? = nil,
+        sftpConnector: (
+            @Sendable (
+                Host, IdentityDescriptor?, any HostTrustEvaluator, any CredentialStore, SSHOptions
+            ) async throws -> any SFTPRepository
+        )? = nil,
         portForwardingManager: (any PortForwardingManaging)? = nil,
         hostResolver: LiveSSHTransport.HostResolver? = nil,
         fileProviderHelper: FileProviderManagerHelper = .shared,
@@ -1885,7 +1897,8 @@ final class AppContainer: ObservableObject {
             portForwardingManager: portForwardingManager,
             fileProviderHelper: resolvedFileProviderHelper,
             bonjourDiscovery: bonjourDiscovery,
-            herdrNotificationDeliverer: herdrNotificationDeliverer ?? NoopHerdrNotificationDeliverer()
+            herdrNotificationDeliverer: herdrNotificationDeliverer
+                ?? NoopHerdrNotificationDeliverer()
         )
     }
 
@@ -2642,7 +2655,8 @@ final class AppContainer: ObservableObject {
         beginNetworkRecovery(for: recoverySessionID)
         Task { @MainActor [weak self] in
             guard let self else { return }
-            guard self.sessionLifecycleGeneration(for: recoverySessionID)
+            guard
+                self.sessionLifecycleGeneration(for: recoverySessionID)
                     == recoveryLifecycleGeneration,
                 self.recoverySessionIDs.contains(recoverySessionID),
                 !self.isExplicitDisconnect(for: recoverySessionID),
@@ -2966,7 +2980,8 @@ final class AppContainer: ObservableObject {
         }
 
         let persistedMetadata = try? await restorationStore.load()
-        let runtimePersistedMetadata: SessionRestorationMetadata? = persistedMetadata.flatMap { metadata in
+        let runtimePersistedMetadata: SessionRestorationMetadata? = persistedMetadata.flatMap {
+            metadata in
             guard metadata.hostID == host.id,
                 metadata.sessionID == session.id || initialRestoredSessionID == session.id
             else { return nil }
@@ -3629,7 +3644,9 @@ final class AppContainer: ObservableObject {
                         guard self.sessionRuntimes[ownerID] == nil,
                             let session = self.pendingConnectingSessions[ownerID],
                             !self.isExplicitDisconnect(for: ownerID),
-                            let host = pendingAdmissionHosts.first(where: { $0.id == session.hostID })
+                            let host = pendingAdmissionHosts.first(where: {
+                                $0.id == session.hostID
+                            })
                         else { return nil }
                         return (ownerID, host)
                     }
@@ -3666,8 +3683,10 @@ final class AppContainer: ObservableObject {
                                 let targetSessionID = runtime.session.id
                                 let targetConnection = runtime.connection
                                 let targetHost = runtime.host
-                                let probeConnectionID = ObjectIdentifier(targetConnection as AnyObject)
-                                let probeRecoveryEpoch = self.transportRecoveryEpochs[targetSessionID] ?? 0
+                                let probeConnectionID = ObjectIdentifier(
+                                    targetConnection as AnyObject)
+                                let probeRecoveryEpoch =
+                                    self.transportRecoveryEpochs[targetSessionID] ?? 0
                                 group.addTask { @MainActor [weak self] in
                                     guard let self else { return }
                                     let isResponsive = await targetConnection.testResponsiveness(
@@ -3676,7 +3695,8 @@ final class AppContainer: ObservableObject {
 
                                     // Stale-generation guards: ensure state was not superseded
                                     guard self.lifecycleGeneration == generation,
-                                        self.transportRecoveryEpochs[targetSessionID, default: 0] == probeRecoveryEpoch,
+                                        self.transportRecoveryEpochs[targetSessionID, default: 0]
+                                            == probeRecoveryEpoch,
                                         !self.explicitlyDisconnectedSessionIDs.contains(
                                             targetSessionID),
                                         let currentRuntime = self.sessionRuntimes[targetSessionID],
@@ -4261,7 +4281,8 @@ final class AppContainer: ObservableObject {
         _ states: [ForwardingSessionState], sessionID: UUID
     ) -> [ForwardingSessionState] {
         guard let host = sessionRuntimes[sessionID]?.host else { return [] }
-        let ruleIDs = forwardingRuleIDsBySessionID[sessionID]
+        let ruleIDs =
+            forwardingRuleIDsBySessionID[sessionID]
             ?? Set(host.forwardingRules.map(\.id))
         return states.filter { ruleIDs.contains($0.ruleID) }
     }
@@ -4490,8 +4511,10 @@ final class AppContainer: ObservableObject {
         // this generation after an await, because a new connection may advance
         // it while voice cancellation is suspended.
         if let ownerSessionID {
-            let currentGeneration = ownerLifecycleGeneration ?? sessionLifecycleGeneration(
-                for: ownerSessionID)
+            let currentGeneration =
+                ownerLifecycleGeneration
+                ?? sessionLifecycleGeneration(
+                    for: ownerSessionID)
             sessionLifecycleGenerations[ownerSessionID] = currentGeneration + 1
         }
         isSceneInBackground = false
@@ -5039,7 +5062,8 @@ final class AppContainer: ObservableObject {
 
     private func tmuxProbeFailure(_ error: Error) -> String {
         if let transportError = error as? TransportError, transportError == .timeout {
-            return "Tmux probe timed out after 5 seconds. Check the remote shell startup and try again."
+            return
+                "Tmux probe timed out after 5 seconds. Check the remote shell startup and try again."
         }
         return "Could not execute the tmux probe over SSH: \(error.localizedDescription)"
     }
@@ -5058,7 +5082,8 @@ final class AppContainer: ObservableObject {
             }
         }
         guard isCurrentConnection() else {
-            return TmuxResolution(availability: .unavailable(reason: "Session disconnected"), executable: nil)
+            return TmuxResolution(
+                availability: .unavailable(reason: "Session disconnected"), executable: nil)
         }
 
         // Mosh already has a live command-capable session and historically
@@ -5070,7 +5095,10 @@ final class AppContainer: ObservableObject {
             if let configured, !configured.isEmpty {
                 guard (try? TmuxControl(executable: configured)) != nil else {
                     return TmuxResolution(
-                        availability: .unavailable(reason: "Configured tmux executable path is invalid. Use an absolute path without whitespace or shell characters."),
+                        availability: .unavailable(
+                            reason:
+                                "Configured tmux executable path is invalid. Use an absolute path without whitespace or shell characters."
+                        ),
                         executable: nil
                     )
                 }
@@ -5086,10 +5114,14 @@ final class AppContainer: ObservableObject {
         }
 
         if let configured = host.tmuxPreferences.executablePath,
-           !configured.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            !configured.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
             guard (try? TmuxControl(executable: configured)) != nil else {
                 return TmuxResolution(
-                    availability: .unavailable(reason: "Configured tmux executable path is invalid. Use an absolute path without whitespace or shell characters."),
+                    availability: .unavailable(
+                        reason:
+                            "Configured tmux executable path is invalid. Use an absolute path without whitespace or shell characters."
+                    ),
                     executable: nil
                 )
             }
@@ -5098,13 +5130,17 @@ final class AppContainer: ObservableObject {
                     TmuxCommand.probe(executable: configured), timeout: 5.0
                 )
                 guard isCurrentConnection() else {
-                    return TmuxResolution(availability: .unavailable(reason: "Session disconnected"), executable: nil)
+                    return TmuxResolution(
+                        availability: .unavailable(reason: "Session disconnected"), executable: nil)
                 }
                 guard result.isSuccess else {
                     let detail = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
                     let suffix = detail.isEmpty ? "exit code \(result.exitCode)" : detail
                     return TmuxResolution(
-                        availability: .unavailable(reason: "Configured tmux executable \(configured) could not be run (\(suffix)). Verify the path and permissions."),
+                        availability: .unavailable(
+                            reason:
+                                "Configured tmux executable \(configured) could not be run (\(suffix)). Verify the path and permissions."
+                        ),
                         executable: nil
                     )
                 }
@@ -5125,7 +5161,8 @@ final class AppContainer: ObservableObject {
                 TmuxCommand.probe(), timeout: 5.0
             )
             guard isCurrentConnection() else {
-                return TmuxResolution(availability: .unavailable(reason: "Session disconnected"), executable: nil)
+                return TmuxResolution(
+                    availability: .unavailable(reason: "Session disconnected"), executable: nil)
             }
             if direct.isSuccess {
                 let availability = TmuxAvailability.parse(result: direct)
@@ -5138,12 +5175,14 @@ final class AppContainer: ObservableObject {
                 let availability = TmuxAvailability.parse(result: direct)
                 if case .unavailable(let reason) = availability {
                     return TmuxResolution(
-                        availability: .unavailable(reason: "Tmux probe failed (exit code \(direct.exitCode)): \(reason)"),
+                        availability: .unavailable(
+                            reason: "Tmux probe failed (exit code \(direct.exitCode)): \(reason)"),
                         executable: nil
                     )
                 }
                 return TmuxResolution(
-                    availability: .unavailable(reason: "Tmux probe failed with exit code \(direct.exitCode)."),
+                    availability: .unavailable(
+                        reason: "Tmux probe failed with exit code \(direct.exitCode)."),
                     executable: nil
                 )
             }
@@ -5158,21 +5197,28 @@ final class AppContainer: ObservableObject {
                 TmuxExecutableDiscovery.loginPathCommand, timeout: 5.0
             )
             guard isCurrentConnection() else {
-                return TmuxResolution(availability: .unavailable(reason: "Session disconnected"), executable: nil)
+                return TmuxResolution(
+                    availability: .unavailable(reason: "Session disconnected"), executable: nil)
             }
-            guard let discoveredPath = TmuxExecutableDiscovery.parseExecutablePath(
-                result: discovery
-            ) else {
+            guard
+                let discoveredPath = TmuxExecutableDiscovery.parseExecutablePath(
+                    result: discovery
+                )
+            else {
                 return TmuxResolution(
                     availability: .unavailable(
-                        reason: "Tmux was not found in the SSH command PATH or the remote login PATH. Install tmux or configure its absolute executable path in host settings."
+                        reason:
+                            "Tmux was not found in the SSH command PATH or the remote login PATH. Install tmux or configure its absolute executable path in host settings."
                     ),
                     executable: nil
                 )
             }
             guard (try? TmuxControl(executable: discoveredPath)) != nil else {
                 return TmuxResolution(
-                    availability: .unavailable(reason: "The remote login shell reported an unsafe tmux path. Configure a trusted absolute executable path in host settings."),
+                    availability: .unavailable(
+                        reason:
+                            "The remote login shell reported an unsafe tmux path. Configure a trusted absolute executable path in host settings."
+                    ),
                     executable: nil
                 )
             }
@@ -5180,13 +5226,17 @@ final class AppContainer: ObservableObject {
                 TmuxCommand.probe(executable: discoveredPath), timeout: 5.0
             )
             guard isCurrentConnection() else {
-                return TmuxResolution(availability: .unavailable(reason: "Session disconnected"), executable: nil)
+                return TmuxResolution(
+                    availability: .unavailable(reason: "Session disconnected"), executable: nil)
             }
             guard result.isSuccess else {
                 let detail = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
                 let suffix = detail.isEmpty ? "exit code \(result.exitCode)" : detail
                 return TmuxResolution(
-                    availability: .unavailable(reason: "Tmux was found at \(discoveredPath), but its version probe failed (\(suffix)). Check executable permissions."),
+                    availability: .unavailable(
+                        reason:
+                            "Tmux was found at \(discoveredPath), but its version probe failed (\(suffix)). Check executable permissions."
+                    ),
                     executable: nil
                 )
             }
@@ -5201,7 +5251,6 @@ final class AppContainer: ObservableObject {
             )
         }
     }
-
 
     @discardableResult
     private func handleTmuxTarget(
@@ -5221,8 +5270,9 @@ final class AppContainer: ObservableObject {
         let resolution = await resolveTmuxExecutable(
             using: executor, host: host, connection: connectionObject
         )
-        guard isCurrentRuntimeConnection(
-            sessionID: session.id, runtime: runtime, connection: connection)
+        guard
+            isCurrentRuntimeConnection(
+                sessionID: session.id, runtime: runtime, connection: connection)
         else { return false }
         guard resolution.isAvailable, let executable = resolution.executable else {
             if selectedSessionID == session.id {
@@ -5238,8 +5288,9 @@ final class AppContainer: ObservableObject {
             do {
                 let check = try await executor.executeCommand(
                     TmuxCommand.hasSession(id: trimmed, executable: executable), timeout: 5.0)
-                guard isCurrentRuntimeConnection(
-                    sessionID: session.id, runtime: runtime, connection: connection)
+                guard
+                    isCurrentRuntimeConnection(
+                        sessionID: session.id, runtime: runtime, connection: connection)
                 else { return false }
                 guard check.isSuccess else {
                     tmuxTargetsBySessionID[session.id] = nil
@@ -5251,8 +5302,9 @@ final class AppContainer: ObservableObject {
                     return false
                 }
             } catch {
-                guard isCurrentRuntimeConnection(
-                    sessionID: session.id, runtime: runtime, connection: connection)
+                guard
+                    isCurrentRuntimeConnection(
+                        sessionID: session.id, runtime: runtime, connection: connection)
                 else { return false }
                 tmuxTargetsBySessionID[session.id] = nil
                 if selectedSessionID == session.id {
@@ -5267,9 +5319,11 @@ final class AppContainer: ObservableObject {
             // A remembered name may be attached only if it already exists. Never
             // create a session during restoration.
             guard let executor = connection as? SSHCommandExecuting else { return false }
-            let result = try? await executor.executeCommand(TmuxCommand.listSessions(executable: executable), timeout: 5.0)
-            guard isCurrentRuntimeConnection(
-                sessionID: session.id, runtime: runtime, connection: connection),
+            let result = try? await executor.executeCommand(
+                TmuxCommand.listSessions(executable: executable), timeout: 5.0)
+            guard
+                isCurrentRuntimeConnection(
+                    sessionID: session.id, runtime: runtime, connection: connection),
                 let result,
                 result.isSuccess,
                 let match = try? TmuxListSessionsParser.parse(result.stdout).first(where: {
@@ -5289,7 +5343,8 @@ final class AppContainer: ObservableObject {
         let command: String
         do {
             let validatedID = try TmuxSessionID(targetID)
-            command = try TmuxControl(executable: executable).command(for: .tmux(.attachSession(validatedID)))
+            command = try TmuxControl(executable: executable).command(
+                for: .tmux(.attachSession(validatedID)))
         } catch {
             if selectedSessionID == session.id { tmuxError = error.localizedDescription }
             return false
@@ -5331,7 +5386,8 @@ final class AppContainer: ObservableObject {
             return tmuxAvailability
         }
         guard let currentSession = activeSession, currentSession.state == .connected,
-              let executor = connection as? SSHCommandExecuting else {
+            let executor = connection as? SSHCommandExecuting
+        else {
             let avail = TmuxAvailability.unavailable(reason: "Not connected")
             if activeSession == nil || activeSession?.state != .connected {
                 tmuxAvailability = avail
@@ -5349,9 +5405,10 @@ final class AppContainer: ObservableObject {
             using: executor, host: host, connection: connObj
         )
         guard activeSession?.id == sessionID,
-              activeSession?.state == .connected,
-              !isExplicitDisconnect,
-              (connection as AnyObject) === connObj else {
+            activeSession?.state == .connected,
+            !isExplicitDisconnect,
+            (connection as AnyObject) === connObj
+        else {
             return .unavailable(reason: "Session disconnected")
         }
         tmuxAvailability = resolution.availability
@@ -5737,7 +5794,8 @@ final class AppContainer: ObservableObject {
 
         let cmd: String
         do {
-            cmd = try TmuxControl(executable: executable).command(for: .tmux(.attachSession(validatedID)))
+            cmd = try TmuxControl(executable: executable).command(
+                for: .tmux(.attachSession(validatedID)))
         } catch {
             tmuxError = error.localizedDescription
             return false
@@ -6167,7 +6225,8 @@ final class AppContainer: ObservableObject {
         runtime.herdr.error = nil
         runtime.herdr.actionError = nil
         runtime.herdr.splittingPaneIDs = []
-        herdrNotificationDetector.reset(sessionID: runtime.session.id, herdrSessionName: selectedName)
+        herdrNotificationDetector.reset(
+            sessionID: runtime.session.id, herdrSessionName: selectedName)
         projectHerdrState(from: runtime)
         let preservedTarget: LastUsedMultiplexerTarget? = {
             if let existing = restorationTarget(for: runtime) {
@@ -6549,7 +6608,10 @@ final class AppContainer: ObservableObject {
         if selectedSessionID == sessionID { projectHerdrState(from: runtime) }
     }
 
-    private func stopHerdrPolling(for runtime: SessionRuntime) {
+    private func stopHerdrPolling(
+        for runtime: SessionRuntime,
+        preserveSelectedPollingFlag: Bool = false
+    ) {
         runtime.herdr.pollingGeneration += 1
         runtime.herdr.pollingTask?.cancel()
         runtime.herdr.pollingTask = nil
@@ -6558,13 +6620,33 @@ final class AppContainer: ObservableObject {
             herdrPollingGeneration += 1
             herdrPollingTask?.cancel()
             herdrPollingTask = nil
-            isPollingHerdr = false
+            if !preserveSelectedPollingFlag {
+                isPollingHerdr = false
+            }
         }
+    }
+
+    private func clearSelectedHerdrProjection() {
+        stopHerdrPolling()
+        herdrRefreshGeneration += 1
+        isProbingHerdr = false
+        herdrSessions = []
+        activeHerdrSessionName = nil
+        herdrAvailability = .unavailable(reason: "Not connected")
+        herdrWorkspaces = []
+        activeHerdrWorkspaceID = nil
+        herdrError = nil
+        splittingHerdrPaneIDs = []
     }
 
     func startHerdrPolling(interval: TimeInterval = 3.0, refreshImmediately: Bool = true) {
         stopHerdrPolling()
-        guard let runtime = selectedSessionRuntime else { return }
+        guard let runtime = selectedSessionRuntime,
+            runtime.session.state == .connected,
+            !isExplicitDisconnect(for: runtime.session.id),
+            runtime.connection is SSHCommandExecuting,
+            !(runtime.connection is any MoshSessionControlling)
+        else { return }
         runtime.herdr.isPolling = true
         runtime.herdr.pollingGeneration += 1
         let generation = runtime.herdr.pollingGeneration
@@ -7177,7 +7259,8 @@ final class AppContainer: ObservableObject {
 
         // Clear unread indicators for panes that have returned to idle or working.
         for workspace in workspaces {
-            for pane in workspace.panes where HerdrNotificationKind(agentState: pane.agentState) == nil {
+            for pane in workspace.panes
+            where HerdrNotificationKind(agentState: pane.agentState) == nil {
                 let key = HerdrNotificationKey(
                     sessionID: runtime.session.id,
                     herdrSessionName: context.herdrSessionName,
@@ -7205,9 +7288,10 @@ final class AppContainer: ObservableObject {
         context: HerdrOperationContext
     ) async {
         guard isCurrentHerdrOperation(context, requireSelected: false) else { return }
-        guard let workspace = runtime.herdr.workspaces.first(where: { ws in
-            ws.panes.contains(where: { $0.id == paneID })
-        }),
+        guard
+            let workspace = runtime.herdr.workspaces.first(where: { ws in
+                ws.panes.contains(where: { $0.id == paneID })
+            }),
             let existingPane = workspace.panes.first(where: { $0.id == paneID })
         else { return }
 
@@ -7248,7 +7332,8 @@ final class AppContainer: ObservableObject {
         for event in events {
             await herdrNotificationDeliverer.deliver(event)
         }
-        herdrNotificationAuthorizationStatus = await herdrNotificationDeliverer.authorizationStatus()
+        herdrNotificationAuthorizationStatus =
+            await herdrNotificationDeliverer.authorizationStatus()
     }
 
     private func clearHerdrNotificationState(for sessionID: UUID) {
@@ -7601,7 +7686,8 @@ final class AppContainer: ObservableObject {
         if let ownerID = selectedSessionID,
             let previous,
             let ownerRepository = sftpRepositories[ownerID],
-            ObjectIdentifier(ownerRepository as AnyObject) == ObjectIdentifier(previous as AnyObject)
+            ObjectIdentifier(ownerRepository as AnyObject)
+                == ObjectIdentifier(previous as AnyObject)
         {
             sftpRepositories.removeValue(forKey: ownerID)
         }
@@ -9389,13 +9475,13 @@ final class AppContainer: ObservableObject {
                 continue
             }
             do {
-            let gate = forwardingManagerGate(for: manager)
-            guard
-                let session = try await gate.run(
-                    generation: managerGeneration,
-                    operation: { try await manager.startForwarding(rule: rule) }
-                )
-            else { break }
+                let gate = forwardingManagerGate(for: manager)
+                guard
+                    let session = try await gate.run(
+                        generation: managerGeneration,
+                        operation: { try await manager.startForwarding(rule: rule) }
+                    )
+                else { break }
 
                 guard isCurrentForwardingOperation(ownerContext, manager: manager) else {
                     // A non-cooperative manager may complete after selection
@@ -9920,7 +10006,9 @@ final class AppContainer: ObservableObject {
                 loadAverage: (0.21, 0.15, 0.10),
                 uptimeSeconds: 388800
             )
-            latestTelemetry[(selectedSessionRuntime?.host.id == host.id ? selectedSessionID : nil) ?? host.id] = demo
+            latestTelemetry[
+                (selectedSessionRuntime?.host.id == host.id ? selectedSessionID : nil) ?? host.id] =
+                demo
             return
         }
 
@@ -9948,7 +10036,9 @@ final class AppContainer: ObservableObject {
                 loadAverage: (0.21, 0.15, 0.10),
                 uptimeSeconds: 388800
             )
-            latestTelemetry[(selectedSessionRuntime?.host.id == host.id ? selectedSessionID : nil) ?? host.id] = demo
+            latestTelemetry[
+                (selectedSessionRuntime?.host.id == host.id ? selectedSessionID : nil) ?? host.id] =
+                demo
             return
         }
 
