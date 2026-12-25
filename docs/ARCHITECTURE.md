@@ -88,7 +88,9 @@ extensions.
   standard UIKit background tasks (`BackgroundTaskManaging`),
   preserving active SSH, Mosh, and port forwarding sessions without
   background audio modes, and probes transport responsiveness on
-  foreground return before reconnecting. Forwards Bonjour discovery
+  foreground return before reconnecting. Hosts an origin-restricted,
+  nonpersistent `WKWebView` preview for active loopback local forwards.
+  Forwards Bonjour discovery
   state invalidations to drive reactive status and retry banners in
   host views.
 - **Command Dial UI:** `CommandDialSurface` and `CommandDialTrigger`

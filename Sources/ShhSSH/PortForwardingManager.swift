@@ -15,10 +15,15 @@ public actor PortForwardingManager: PortForwardingManaging, ForwardingService {
     private var streamContinuations: [UUID: AsyncStream<[ForwardingSessionState]>.Continuation] =
         [:]
     private var isRemoteHandlerRegistered = false
+    var stopCleanupBarrier: (@Sendable () async -> Void)?
 
     public init(connection: LiveSSHConnection, group: EventLoopGroup? = nil) {
         self.connection = connection
         self.group = group ?? connection.group
+    }
+
+    func setStopCleanupBarrier(_ barrier: (@Sendable () async -> Void)?) {
+        stopCleanupBarrier = barrier
     }
 
     private func bindLocalListener(
@@ -32,12 +37,18 @@ public actor PortForwardingManager: PortForwardingManaging, ForwardingService {
         let boundChannel = try await bootstrap.bind(host: rule.localHost, port: Int(rule.localPort))
             .get()
         listenerChannels[rule.id] = boundChannel
+        boundChannel.closeFuture.whenComplete { [weak self] _ in
+            Task { [weak self] in
+                await self?.listenerDidClose(boundChannel, ruleID: rule.id)
+            }
+        }
         return UInt16(boundChannel.localAddress?.port ?? Int(rule.localPort))
     }
 
     public func startForwarding(rule: PortForwardingRule) async throws -> ForwardingSessionState {
-        if let existing = sessions[rule.id], existing.status == .active {
-            return existing
+        if let existing = sessions[rule.id] {
+            if existing.status == .active { return existing }
+            if existing.status == .stopping { throw TransportError.cancelled }
         }
 
         let counter = ForwardingTrafficCounter { [weak self] in
@@ -170,6 +181,12 @@ public actor PortForwardingManager: PortForwardingManaging, ForwardingService {
 
     public func stopForwarding(ruleID: UUID) async throws {
         guard var state = sessions[ruleID] else { return }
+        guard state.status != .stopped && state.status != .stopping else { return }
+
+        state.status = .stopping
+        sessions[ruleID] = state
+        broadcast()
+        await stopCleanupBarrier?()
 
         if let listener = listenerChannels.removeValue(forKey: ruleID) {
             _ = try? await listener.close().get()
@@ -211,6 +228,10 @@ public actor PortForwardingManager: PortForwardingManaging, ForwardingService {
         return sessions[ruleID]
     }
 
+    func closeListener(ruleID: UUID) async {
+        _ = try? await listenerChannels[ruleID]?.close().get()
+    }
+
     public func sessionStatesStream() async -> AsyncStream<[ForwardingSessionState]> {
         let id = UUID()
         return AsyncStream { continuation in
@@ -250,6 +271,18 @@ public actor PortForwardingManager: PortForwardingManaging, ForwardingService {
 
     private func removeBridgedChannel(ruleID: UUID, channel: Channel) {
         activeBridgedChannels[ruleID]?.removeAll(where: { $0 === channel })
+    }
+
+    private func listenerDidClose(_ listener: Channel, ruleID: UUID) {
+        guard listenerChannels[ruleID] === listener else { return }
+        listenerChannels.removeValue(forKey: ruleID)
+        guard var state = sessions[ruleID], state.status == .active || state.status == .starting
+        else { return }
+        state.status = .failed(reason: "Forwarding listener closed unexpectedly")
+        state.errorDescription = "Forwarding listener closed unexpectedly"
+        state.activeConnectionsCount = 0
+        sessions[ruleID] = state
+        broadcast()
     }
 
     private func handleInboundForwarded(
