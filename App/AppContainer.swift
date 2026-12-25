@@ -293,6 +293,7 @@ final class AppContainer: ObservableObject {
     @Published public var herdrWorkspaces: [HerdrWorkspace] = []
     @Published public var isProbingHerdr: Bool = false
     @Published public var isPollingHerdr: Bool = false
+    @Published public private(set) var piQuestionRefreshGeneration = 0
     @Published public var herdrError: String? = nil
     @Published public var activeHerdrWorkspaceID: String? = nil
     @Published public var splittingHerdrPaneIDs: Set<String> = []
@@ -334,6 +335,275 @@ final class AppContainer: ObservableObject {
     func herdrPaneTarget(for pane: HerdrPane) -> HerdrPaneTarget? {
         guard let context = selectedHerdrOperationContext else { return nil }
         return HerdrPaneTarget(pane: pane, context: context)
+    }
+
+    private func isCurrentHerdrPane(_ target: HerdrPaneTarget) -> Bool {
+        guard isCurrentHerdrOperation(target.context),
+            let runtime = sessionRuntimes[target.context.sessionID]
+        else { return false }
+        return runtime.herdr.workspaces.contains { workspace in
+            workspace.panes.contains {
+                $0.id == target.pane.id && $0.workspaceID == target.pane.workspaceID
+            }
+        }
+    }
+
+    func piQuestion(for target: HerdrPaneTarget) -> PiQuestionRequest? {
+        guard isCurrentHerdrPane(target) else { return nil }
+        let state = sessionRuntimes[target.context.sessionID]?.herdr.piQuestionsByPane[
+            target.pane.id]
+        return state?.request
+    }
+
+    func piQuestionError(for target: HerdrPaneTarget) -> String? {
+        guard isCurrentHerdrPane(target),
+            let state = sessionRuntimes[target.context.sessionID]?.herdr
+        else { return nil }
+        return state.piLinkErrorsByPane[target.pane.id]
+            ?? state.piQuestionsByPane[target.pane.id]?.error
+            ?? state.piQuestionsByPane[target.pane.id]?.answerFeedback
+    }
+
+    func piQuestionLinkGeneration(for target: HerdrPaneTarget) -> UInt64 {
+        let state = sessionRuntimes[target.context.sessionID]?.herdr.piQuestionsByPane[
+            target.pane.id]
+        return state?.linkGeneration ?? 0
+    }
+
+    func isPiQuestionSubmitting(for target: HerdrPaneTarget, requestID: String) -> Bool {
+        guard isCurrentHerdrPane(target) else { return false }
+        let state = sessionRuntimes[target.context.sessionID]?.herdr.piQuestionsByPane[
+            target.pane.id]
+        return state?.submittingRequestID == requestID
+    }
+
+    func isPiLinked(for target: HerdrPaneTarget) -> Bool {
+        guard isCurrentHerdrPane(target) else { return false }
+        return sessionRuntimes[target.context.sessionID]?.herdr.piQuestionsByPane[target.pane.id]
+            != nil
+    }
+
+    func setPiQuestionLinkError(_ message: String, for target: HerdrPaneTarget) {
+        guard isCurrentHerdrPane(target),
+            let runtime = sessionRuntimes[target.context.sessionID]
+        else { return }
+        runtime.herdr.piLinkErrorsByPane[target.pane.id] = message
+        publishPiQuestionChange()
+    }
+
+    func linkPi(instance: String, to target: HerdrPaneTarget) -> Bool {
+        guard PiQuestionRequest.isValidID(instance), isCurrentHerdrPane(target),
+            let runtime = sessionRuntimes[target.context.sessionID]
+        else { return false }
+        if runtime.herdr.piQuestionsByPane[target.pane.id]?.instance != instance {
+            runtime.herdr.piQuestionsByPane[target.pane.id] =
+                runtime.herdr.makePiQuestionState(instance: instance)
+        } else {
+            runtime.herdr.piQuestionsByPane[target.pane.id]?.answerFeedback = nil
+            runtime.herdr.piQuestionsByPane[target.pane.id]?.isRecoveringAnswer = false
+        }
+        runtime.herdr.piLinkErrorsByPane.removeValue(forKey: target.pane.id)
+        publishPiQuestionChange()
+        return true
+    }
+
+    func refreshPiQuestion(
+        for target: HerdrPaneTarget, terminalFallbackWhenIdle: Bool = false
+    ) async {
+        guard !Task.isCancelled, isCurrentHerdrPane(target),
+            let runtime = sessionRuntimes[target.context.sessionID],
+            var state = runtime.herdr.piQuestionsByPane[target.pane.id],
+            state.submittingRequestID == nil,
+            let executor = runtime.connection as? SSHCommandExecuting,
+            let command = try? PiQuestionStatus.statusCommand(instance: state.instance),
+            CommandPolicy().canSend(command, approved: true)
+        else { return }
+        state.statusGeneration &+= 1
+        let statusGeneration = state.statusGeneration
+        let linkGeneration = state.linkGeneration
+        let instance = state.instance
+        runtime.herdr.piQuestionsByPane[target.pane.id] = state
+
+        do {
+            let result = try await executor.executeCommand(
+                command, timeout: 5, maxOutputBytes: 16_384)
+            guard !Task.isCancelled,
+                let current = currentPiStatusState(
+                    target, runtime: runtime, linkGeneration: linkGeneration,
+                    statusGeneration: statusGeneration)
+            else { return }
+            guard result.isSuccess, result.stdout.utf8.count <= 16_384 else {
+                updatePiStatusError(
+                    "Pi bridge unavailable or incompatible. The terminal question remains available.",
+                    for: target, runtime: runtime, state: current)
+                publishPiQuestionChange()
+                return
+            }
+            do {
+                switch try PiQuestionStatus.parse(
+                    Data(result.stdout.utf8), expectedInstance: instance)
+                {
+                case .idle:
+                    var updated = current
+                    updated.request = nil
+                    updated.error = nil
+                    let shouldShowFallback = terminalFallbackWhenIdle || current.isRecoveringAnswer
+                    updated.isRecoveringAnswer = false
+                    if shouldShowFallback {
+                        updated.answerFeedback =
+                            "The Pi question is no longer pending. Use Pi's terminal for other prompts."
+                    }
+                    runtime.herdr.piQuestionsByPane[target.pane.id] = updated
+                case .pending(let request):
+                    var updated = current
+                    updated.request = request
+                    updated.error = nil
+                    updated.answerFeedback = nil
+                    updated.isRecoveringAnswer = false
+                    runtime.herdr.piQuestionsByPane[target.pane.id] = updated
+                case .versionMismatch:
+                    updatePiStatusError(
+                        "Pi bridge version mismatch. The terminal question remains available.",
+                        for: target, runtime: runtime, state: current)
+                case .unavailable:
+                    updatePiStatusError(
+                        "Pi bridge unavailable. The terminal question remains available.",
+                        for: target, runtime: runtime, state: current)
+                }
+            } catch {
+                updatePiStatusError(
+                    "Pi bridge response was invalid. The terminal question remains available.",
+                    for: target, runtime: runtime, state: current)
+            }
+            publishPiQuestionChange()
+        } catch {
+            guard !Task.isCancelled,
+                let current = currentPiStatusState(
+                    target, runtime: runtime, linkGeneration: linkGeneration,
+                    statusGeneration: statusGeneration)
+            else { return }
+            updatePiStatusError(
+                "Pi bridge unavailable. The terminal question remains available.",
+                for: target, runtime: runtime, state: current)
+            publishPiQuestionChange()
+        }
+    }
+
+    func answerPiQuestion(for target: HerdrPaneTarget, request: PiQuestionRequest, index: Int) async
+        -> Bool
+    {
+        guard index >= 0, index < request.options.count, isCurrentHerdrPane(target),
+            let runtime = sessionRuntimes[target.context.sessionID],
+            var state = runtime.herdr.piQuestionsByPane[target.pane.id],
+            state.submittingRequestID == nil
+        else { return false }
+        guard state.request?.id == request.id else {
+            state.isRecoveringAnswer = true
+            runtime.herdr.piQuestionsByPane[target.pane.id] = state
+            await refreshPiQuestion(for: target, terminalFallbackWhenIdle: true)
+            return false
+        }
+        guard let executor = runtime.connection as? SSHCommandExecuting,
+            let command = try? PiQuestionStatus.answerCommand(
+                instance: state.instance, request: request.id, index: index),
+            CommandPolicy().canSend(command, approved: true)
+        else { return false }
+
+        let linkGeneration = state.linkGeneration
+        state.statusGeneration &+= 1
+        state.submittingRequestID = request.id
+        state.error = nil
+        state.answerFeedback = nil
+        state.isRecoveringAnswer = false
+        runtime.herdr.piQuestionsByPane[target.pane.id] = state
+        publishPiQuestionChange()
+        do {
+            let result = try await executor.executeCommand(
+                command, timeout: 5, maxOutputBytes: 16_384)
+            guard !Task.isCancelled,
+                var current = currentPiSubmissionState(
+                    target, runtime: runtime, linkGeneration: linkGeneration,
+                    requestID: request.id)
+            else { return false }
+            let outcome =
+                result.isSuccess
+                ? try? PiQuestionAnswer.parse(Data(result.stdout.utf8))
+                : nil
+            if outcome == .accepted {
+                current.request = nil
+                current.submittingRequestID = nil
+                current.error = nil
+                current.answerFeedback = nil
+                current.isRecoveringAnswer = false
+                current.statusGeneration &+= 1
+                runtime.herdr.piQuestionsByPane[target.pane.id] = current
+                publishPiQuestionChange()
+                return true
+            }
+            current.request = nil
+            current.submittingRequestID = nil
+            current.isRecoveringAnswer = true
+            current.statusGeneration &+= 1
+            runtime.herdr.piQuestionsByPane[target.pane.id] = current
+            publishPiQuestionChange()
+            await refreshPiQuestion(for: target, terminalFallbackWhenIdle: true)
+            return false
+        } catch {
+            guard !Task.isCancelled,
+                var current = currentPiSubmissionState(
+                    target, runtime: runtime, linkGeneration: linkGeneration,
+                    requestID: request.id)
+            else { return false }
+            current.request = nil
+            current.submittingRequestID = nil
+            current.isRecoveringAnswer = true
+            current.statusGeneration &+= 1
+            runtime.herdr.piQuestionsByPane[target.pane.id] = current
+            publishPiQuestionChange()
+            await refreshPiQuestion(for: target, terminalFallbackWhenIdle: true)
+            return false
+        }
+    }
+
+    private func currentPiStatusState(
+        _ target: HerdrPaneTarget, runtime: SessionRuntime, linkGeneration: UInt64,
+        statusGeneration: UInt64
+    ) -> PiQuestionPaneState? {
+        guard isCurrentHerdrPane(target),
+            sessionRuntimes[target.context.sessionID] === runtime,
+            let state = runtime.herdr.piQuestionsByPane[target.pane.id],
+            state.linkGeneration == linkGeneration,
+            state.statusGeneration == statusGeneration,
+            state.submittingRequestID == nil
+        else { return nil }
+        return state
+    }
+
+    private func currentPiSubmissionState(
+        _ target: HerdrPaneTarget, runtime: SessionRuntime, linkGeneration: UInt64,
+        requestID: String
+    ) -> PiQuestionPaneState? {
+        guard sessionRuntimes[target.context.sessionID] === runtime,
+            let state = runtime.herdr.piQuestionsByPane[target.pane.id],
+            state.linkGeneration == linkGeneration,
+            state.submittingRequestID == requestID
+        else { return nil }
+        return state
+    }
+
+    private func updatePiStatusError(
+        _ message: String, for target: HerdrPaneTarget, runtime: SessionRuntime,
+        state: PiQuestionPaneState
+    ) {
+        var updated = state
+        updated.request = nil
+        updated.error = message
+        updated.isRecoveringAnswer = state.isRecoveringAnswer
+        runtime.herdr.piQuestionsByPane[target.pane.id] = updated
+    }
+
+    private func publishPiQuestionChange() {
+        piQuestionRefreshGeneration &+= 1
     }
 
     private func captureHerdrOperationContext(for runtime: SessionRuntime) -> HerdrOperationContext
@@ -1050,9 +1320,13 @@ final class AppContainer: ObservableObject {
         herdrPollingGeneration = state.pollingGeneration
     }
 
-    private func advanceHerdrContext(for runtime: SessionRuntime) {
+    private func advanceHerdrContext(for runtime: SessionRuntime, clearPiLinks: Bool = true) {
         runtime.herdr.contextGeneration &+= 1
         runtime.herdr.splittingPaneIDs = []
+        if clearPiLinks {
+            runtime.herdr.clearPiQuestions()
+            publishPiQuestionChange()
+        }
         projectHerdrState(from: runtime)
     }
 
@@ -1237,7 +1511,7 @@ final class AppContainer: ObservableObject {
             self.transferQueueState = await self.transferCoordinator.snapshot(ownerSessionID: id)
         }
         if isSelectionChange {
-            advanceHerdrContext(for: runtime)
+            advanceHerdrContext(for: runtime, clearPiLinks: false)
         } else {
             projectHerdrState(from: runtime)
         }
@@ -2518,6 +2792,9 @@ final class AppContainer: ObservableObject {
                 host: host
             )
         }
+        runtime.onPiStateReset = { [weak self] in
+            self?.publishPiQuestionChange()
+        }
     }
 
     private func handleSessionRuntimeTermination(
@@ -2643,7 +2920,7 @@ final class AppContainer: ObservableObject {
         Task { @MainActor [weak self] in
             guard let self else { return }
             guard self.sessionLifecycleGeneration(for: recoverySessionID)
-                    == recoveryLifecycleGeneration,
+                == recoveryLifecycleGeneration,
                 self.recoverySessionIDs.contains(recoverySessionID),
                 !self.isExplicitDisconnect(for: recoverySessionID),
                 !self.isSceneInBackground,
@@ -6167,7 +6444,8 @@ final class AppContainer: ObservableObject {
         runtime.herdr.error = nil
         runtime.herdr.actionError = nil
         runtime.herdr.splittingPaneIDs = []
-        herdrNotificationDetector.reset(sessionID: runtime.session.id, herdrSessionName: selectedName)
+        herdrNotificationDetector.reset(
+            sessionID: runtime.session.id, herdrSessionName: selectedName)
         projectHerdrState(from: runtime)
         let preservedTarget: LastUsedMultiplexerTarget? = {
             if let existing = restorationTarget(for: runtime) {
@@ -7175,9 +7453,15 @@ final class AppContainer: ObservableObject {
     ) async {
         guard isCurrentHerdrOperation(context, requireSelected: false) else { return }
 
+        let livePaneIDs = Set(workspaces.flatMap { $0.panes.map(\.id) })
+        if runtime.herdr.prunePiQuestions(keepingPaneIDs: livePaneIDs) {
+            publishPiQuestionChange()
+        }
+
         // Clear unread indicators for panes that have returned to idle or working.
         for workspace in workspaces {
-            for pane in workspace.panes where HerdrNotificationKind(agentState: pane.agentState) == nil {
+            for pane in workspace.panes
+            where HerdrNotificationKind(agentState: pane.agentState) == nil {
                 let key = HerdrNotificationKey(
                     sessionID: runtime.session.id,
                     herdrSessionName: context.herdrSessionName,
@@ -7205,9 +7489,10 @@ final class AppContainer: ObservableObject {
         context: HerdrOperationContext
     ) async {
         guard isCurrentHerdrOperation(context, requireSelected: false) else { return }
-        guard let workspace = runtime.herdr.workspaces.first(where: { ws in
-            ws.panes.contains(where: { $0.id == paneID })
-        }),
+        guard
+            let workspace = runtime.herdr.workspaces.first(where: { ws in
+                ws.panes.contains(where: { $0.id == paneID })
+            }),
             let existingPane = workspace.panes.first(where: { $0.id == paneID })
         else { return }
 
@@ -7248,7 +7533,8 @@ final class AppContainer: ObservableObject {
         for event in events {
             await herdrNotificationDeliverer.deliver(event)
         }
-        herdrNotificationAuthorizationStatus = await herdrNotificationDeliverer.authorizationStatus()
+        herdrNotificationAuthorizationStatus =
+            await herdrNotificationDeliverer.authorizationStatus()
     }
 
     private func clearHerdrNotificationState(for sessionID: UUID) {

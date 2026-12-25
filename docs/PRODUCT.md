@@ -55,9 +55,14 @@ its simulator App Group snapshot and credentials are available.
   pane splitting, command dispatch, polling, state parsing, output inspection,
   and remembered workspace targets. Tapping a workspace focuses it in the
   selected remote Herdr session. If its terminal UI is not already open, use
-  **Open Herdr in Terminal** from an SSH shell prompt. The default Herdr
-  context omits `--session`; named contexts use the root-level `--session`
-  selector and retain opaque workspace/pane IDs per SSH runtime.
+  **Open Herdr in Terminal** from an SSH shell prompt. Herdr pane cards can
+  optionally link a remote Pi instance by pasting the ID shown by `/shh-link`;
+  only the explicit `shh_ask` single-choice tool appears as a native card. Pi's
+  existing prompts and approvals are not intercepted. The link lives only in
+  the current SSH runtime and Herdr context, and question text is not persisted
+  or sent in notifications. The default Herdr context omits `--session`; named
+  contexts use the root-level `--session` selector and retain opaque
+  workspace/pane IDs per SSH runtime.
 - **Deferred multiplexers:** Zellij, Byobu, and Screen are represented as
   unavailable UI choices and do not have live adapters in this repository.
 
