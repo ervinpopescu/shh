@@ -1,13 +1,11 @@
-import ShhCore
-import ShhTerminal
 import SwiftUI
 import UserNotifications
 import XCTest
-
 @testable import Shh
+import ShhCore
+import ShhTerminal
 
-private final class SpyHerdrNotificationDeliverer: HerdrNotificationDelivering, @unchecked Sendable
-{
+private final class SpyHerdrNotificationDeliverer: HerdrNotificationDelivering, @unchecked Sendable {
     private let lock = NSLock()
     var status: HerdrNotificationAuthorizationStatus = .authorized
     var requestAuthorizationCount = 0
@@ -66,31 +64,20 @@ private actor HerdrResponseGate {
     private var continuations: [CheckedContinuation<Void, Never>] = []
     private var entryWaiters: [CheckedContinuation<Void, Never>] = []
 
-    func delayNext() {
-        isOpen = false
-        hasEntered = false
-        delayNextResponse = true
-    }
+    func delayNext() { isOpen = false; hasEntered = false; delayNextResponse = true }
     func waitForEntry(timeoutNanoseconds: UInt64 = 1_000_000_000) async {
         let deadline = DispatchTime.now().uptimeNanoseconds + timeoutNanoseconds
         while !hasEntered && DispatchTime.now().uptimeNanoseconds < deadline { await Task.yield() }
-        if !hasEntered {
-            XCTFail("Herdr response gate did not receive the expected entry before timeout")
-        }
+        if !hasEntered { XCTFail("Herdr response gate did not receive the expected entry before timeout") }
     }
     func waitIfDelayed() async {
         guard delayNextResponse else { return }
-        delayNextResponse = false
-        if isOpen { return }
-        hasEntered = true
-        entryWaiters.forEach { $0.resume() }
-        entryWaiters.removeAll()
+        delayNextResponse = false; if isOpen { return }; hasEntered = true
+        entryWaiters.forEach { $0.resume() }; entryWaiters.removeAll()
         await withCheckedContinuation { continuations.append($0) }
     }
     func release() {
-        isOpen = true
-        continuations.forEach { $0.resume() }
-        continuations.removeAll()
+        isOpen = true; continuations.forEach { $0.resume() }; continuations.removeAll()
     }
 }
 @MainActor
@@ -104,8 +91,7 @@ final class HerdrAppTests: XCTestCase {
         let container = AppContainer(
             transport: transport,
             reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
-            reconnectCoordinator: ReconnectCoordinator(
-                clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
+            reconnectCoordinator: ReconnectCoordinator(clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
         )
 
         let host = try Host(name: "Herdr Host", hostname: "herdr.test", username: "user")
@@ -167,11 +153,9 @@ final class HerdrAppTests: XCTestCase {
             transport: transport,
             restorationStore: store,
             reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
-            reconnectCoordinator: ReconnectCoordinator(
-                clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
+            reconnectCoordinator: ReconnectCoordinator(clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
         )
-        let host = try Host(
-            name: "Named Herdr Host", hostname: "named-herdr.test", username: "user")
+        let host = try Host(name: "Named Herdr Host", hostname: "named-herdr.test", username: "user")
         await container.connect(to: host)
         let commands = HerdrCommandRecorder()
         mock.onExecuteCommand = { command in
@@ -179,8 +163,7 @@ final class HerdrAppTests: XCTestCase {
             if command == HerdrCommand.sessionList.renderedCommand {
                 return SSHCommandResult(
                     exitCode: 0,
-                    stdout:
-                        #"{"id":"cli:session:list","result":{"sessions":[{"name":"review","default":false,"running":true}]}}"#
+                    stdout: #"{"id":"cli:session:list","result":{"sessions":[{"name":"review","default":false,"running":true}]}}"#
                 )
             }
             if command == "herdr --version" {
@@ -189,15 +172,13 @@ final class HerdrAppTests: XCTestCase {
             if command == "herdr --session 'review' workspace list" {
                 return SSHCommandResult(
                     exitCode: 0,
-                    stdout:
-                        #"{"id":"cli:workspace:list","result":{"workspaces":[{"workspace_id":"wN","label":"review","pane_count":1},{"workspace_id":"stale","label":"Stale"},{"workspace_id":"kill-server","label":"Blocked"}]}}"#
+                    stdout: #"{"id":"cli:workspace:list","result":{"workspaces":[{"workspace_id":"wN","label":"review","pane_count":1},{"workspace_id":"stale","label":"Stale"},{"workspace_id":"kill-server","label":"Blocked"}]}}"#
                 )
             }
             if command == "herdr --session 'review' pane list" {
                 return SSHCommandResult(
                     exitCode: 0,
-                    stdout:
-                        #"{"id":"cli:pane:list","result":{"panes":[{"pane_id":"pN","workspace_id":"wN","label":"agent","agent_status":"idle"}]}}"#
+                    stdout: #"{"id":"cli:pane:list","result":{"panes":[{"pane_id":"pN","workspace_id":"wN","label":"agent","agent_status":"idle"}]}}"#
                 )
             }
             if command == "herdr --session 'review' workspace focus 'stale'" {
@@ -268,8 +249,7 @@ final class HerdrAppTests: XCTestCase {
         let container = AppContainer(
             transport: transport,
             reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
-            reconnectCoordinator: ReconnectCoordinator(
-                clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
+            reconnectCoordinator: ReconnectCoordinator(clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
         )
         let host = try Host(name: "A-B-A Herdr Host", hostname: "aba-herdr.test", username: "user")
         await container.connect(to: host)
@@ -277,8 +257,7 @@ final class HerdrAppTests: XCTestCase {
             if command == HerdrCommand.sessionList.renderedCommand {
                 return SSHCommandResult(
                     exitCode: 0,
-                    stdout:
-                        #"{"id":"cli:session:list","result":{"sessions":[{"name":"A","default":false,"running":true},{"name":"B","default":false,"running":true}]}}"#
+                    stdout: #"{"id":"cli:session:list","result":{"sessions":[{"name":"A","default":false,"running":true},{"name":"B","default":false,"running":true}]}}"#
                 )
             }
             if command.contains("--version") {
@@ -287,15 +266,13 @@ final class HerdrAppTests: XCTestCase {
             if command.contains("workspace list") {
                 return SSHCommandResult(
                     exitCode: 0,
-                    stdout:
-                        #"{"id":"cli:workspace:list","result":{"workspaces":[{"workspace_id":"same-workspace","label":"same","pane_count":1}]}}"#
+                    stdout: #"{"id":"cli:workspace:list","result":{"workspaces":[{"workspace_id":"same-workspace","label":"same","pane_count":1}]}}"#
                 )
             }
             if command.contains("pane list") {
                 return SSHCommandResult(
                     exitCode: 0,
-                    stdout:
-                        #"{"id":"cli:pane:list","result":{"panes":[{"pane_id":"same-pane","workspace_id":"same-workspace","label":"agent","agent_status":"working"}]}}"#
+                    stdout: #"{"id":"cli:pane:list","result":{"panes":[{"pane_id":"same-pane","workspace_id":"same-workspace","label":"agent","agent_status":"working"}]}}"#
                 )
             }
             if command.contains("pane read") {
@@ -372,16 +349,13 @@ final class HerdrAppTests: XCTestCase {
             if command.contains("workspace list") {
                 return SSHCommandResult(
                     exitCode: 0,
-                    stdout:
-                        #"{"id":"cli:workspace:list","result":{"workspaces":[{"workspace_id":"same-workspace","label":"LABEL","pane_count":1}]}}"#
-                        .replacingOccurrences(of: "LABEL", with: label)
+                    stdout: #"{"id":"cli:workspace:list","result":{"workspaces":[{"workspace_id":"same-workspace","label":"LABEL","pane_count":1}]}}"#.replacingOccurrences(of: "LABEL", with: label)
                 )
             }
             if command.contains("pane list") {
                 return SSHCommandResult(
                     exitCode: 0,
-                    stdout:
-                        #"{"id":"cli:pane:list","result":{"panes":[{"pane_id":"same-pane","workspace_id":"same-workspace","label":"agent","agent_status":"idle"}]}}"#
+                    stdout: #"{"id":"cli:pane:list","result":{"panes":[{"pane_id":"same-pane","workspace_id":"same-workspace","label":"agent","agent_status":"idle"}]}}"#
                 )
             }
             return SSHCommandResult(exitCode: 0, stdout: label)
@@ -400,9 +374,7 @@ final class HerdrAppTests: XCTestCase {
         let runtimeB = try XCTUnwrap(container.runtime(for: sessionB))
         XCTAssertEqual(runtimeA.herdr.workspaces.first?.id, "same-workspace")
         XCTAssertEqual(runtimeB.herdr.workspaces.first?.id, "same-workspace")
-        XCTAssertNotEqual(
-            ObjectIdentifier(runtimeA.connection as AnyObject),
-            ObjectIdentifier(runtimeB.connection as AnyObject))
+        XCTAssertNotEqual(ObjectIdentifier(runtimeA.connection as AnyObject), ObjectIdentifier(runtimeB.connection as AnyObject))
         container.selectSession(id: sessionA)
         XCTAssertEqual(container.herdrWorkspaces.first?.panes.first?.id, "same-pane")
         XCTAssertEqual(container.herdrWorkspaces.first?.label, "A")
@@ -416,8 +388,7 @@ final class HerdrAppTests: XCTestCase {
         let container = AppContainer(
             transport: transport,
             reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
-            reconnectCoordinator: ReconnectCoordinator(
-                clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
+            reconnectCoordinator: ReconnectCoordinator(clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
         )
 
         let host = try Host(name: "No Herdr Host", hostname: "noherdr.test", username: "user")
@@ -425,8 +396,7 @@ final class HerdrAppTests: XCTestCase {
 
         mock.onExecuteCommand = { cmd in
             if cmd == HerdrCommand.probe || cmd == "herdr --version" {
-                return SSHCommandResult(
-                    exitCode: 127, stdout: "", stderr: "bash: herdr: command not found\n")
+                return SSHCommandResult(exitCode: 127, stdout: "", stderr: "bash: herdr: command not found\n")
             }
             return SSHCommandResult(exitCode: 0, stdout: "")
         }
@@ -441,8 +411,7 @@ final class HerdrAppTests: XCTestCase {
         let container = AppContainer(
             transport: ControllableTransport(),
             reachabilityMonitor: MockReachabilityMonitor(isReachable: false),
-            reconnectCoordinator: ReconnectCoordinator(
-                clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
+            reconnectCoordinator: ReconnectCoordinator(clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
         )
 
         let availability = await container.probeHerdr()
@@ -461,52 +430,51 @@ final class HerdrAppTests: XCTestCase {
         let container = AppContainer(
             transport: transport,
             reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
-            reconnectCoordinator: ReconnectCoordinator(
-                clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
+            reconnectCoordinator: ReconnectCoordinator(clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
         )
 
         let host = try Host(name: "List Host", hostname: "list.test", username: "user")
         await container.connect(to: host)
 
         let workspacesJSON = """
-            [
+        [
+          {
+            "id": "ws-main",
+            "label": "Agent Swarm",
+            "cwd": "/home/dev/project",
+            "panes": [
               {
-                "id": "ws-main",
-                "label": "Agent Swarm",
-                "cwd": "/home/dev/project",
-                "panes": [
-                  {
-                    "id": "pane-idle",
-                    "label": "Idle Worker",
-                    "agentState": {"status": "idle"},
-                    "currentCommand": null,
-                    "lastActivity": "2026-09-12T12:00:00Z"
-                  },
-                  {
-                    "id": "pane-working",
-                    "label": "Build Worker",
-                    "agentState": {"status": "working"},
-                    "currentCommand": "npm run build",
-                    "lastActivity": "2026-09-12T12:05:00Z"
-                  },
-                  {
-                    "id": "pane-blocked",
-                    "label": "Migration Worker",
-                    "agentState": {"status": "blocked", "reason": "Requires database approval"},
-                    "currentCommand": "prisma migrate deploy",
-                    "lastActivity": "2026-09-12T12:08:00Z"
-                  },
-                  {
-                    "id": "pane-completed",
-                    "label": "Test Worker",
-                    "agentState": {"status": "completed", "summary": "All 50 unit tests passed"},
-                    "currentCommand": "swift test",
-                    "lastActivity": "2026-09-12T12:10:00Z"
-                  }
-                ]
+                "id": "pane-idle",
+                "label": "Idle Worker",
+                "agentState": {"status": "idle"},
+                "currentCommand": null,
+                "lastActivity": "2026-09-12T12:00:00Z"
+              },
+              {
+                "id": "pane-working",
+                "label": "Build Worker",
+                "agentState": {"status": "working"},
+                "currentCommand": "npm run build",
+                "lastActivity": "2026-09-12T12:05:00Z"
+              },
+              {
+                "id": "pane-blocked",
+                "label": "Migration Worker",
+                "agentState": {"status": "blocked", "reason": "Requires database approval"},
+                "currentCommand": "prisma migrate deploy",
+                "lastActivity": "2026-09-12T12:08:00Z"
+              },
+              {
+                "id": "pane-completed",
+                "label": "Test Worker",
+                "agentState": {"status": "completed", "summary": "All 50 unit tests passed"},
+                "currentCommand": "swift test",
+                "lastActivity": "2026-09-12T12:10:00Z"
               }
             ]
-            """
+          }
+        ]
+        """
 
         mock.onExecuteCommand = { cmd in
             if cmd == HerdrCommand.probe || cmd == "herdr --version" {
@@ -519,13 +487,13 @@ final class HerdrAppTests: XCTestCase {
                 return SSHCommandResult(
                     exitCode: 0,
                     stdout: #"""
-                        {"id":"cli:pane:list","result":{"panes":[
-                          {"pane_id":"pane-idle","workspace_id":"ws-main","label":"Idle Worker","agent_status":"idle"},
-                          {"pane_id":"pane-working","workspace_id":"ws-main","label":"Build Worker","agent_status":"working","current_command":"npm run build"},
-                          {"pane_id":"pane-blocked","workspace_id":"ws-main","label":"Migration Worker","agent_status":{"status":"blocked","reason":"Requires database approval"}},
-                          {"pane_id":"pane-completed","workspace_id":"ws-main","label":"Test Worker","agent_status":{"status":"completed","summary":"All 50 unit tests passed"}}
-                        ]}}
-                        """#
+                    {"id":"cli:pane:list","result":{"panes":[
+                      {"pane_id":"pane-idle","workspace_id":"ws-main","label":"Idle Worker","agent_status":"idle"},
+                      {"pane_id":"pane-working","workspace_id":"ws-main","label":"Build Worker","agent_status":"working","current_command":"npm run build"},
+                      {"pane_id":"pane-blocked","workspace_id":"ws-main","label":"Migration Worker","agent_status":{"status":"blocked","reason":"Requires database approval"}},
+                      {"pane_id":"pane-completed","workspace_id":"ws-main","label":"Test Worker","agent_status":{"status":"completed","summary":"All 50 unit tests passed"}}
+                    ]}}
+                    """#
                 )
             }
             return SSHCommandResult(exitCode: 0, stdout: "")
@@ -573,16 +541,15 @@ final class HerdrAppTests: XCTestCase {
         let container = AppContainer(
             transport: transport,
             reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
-            reconnectCoordinator: ReconnectCoordinator(
-                clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
+            reconnectCoordinator: ReconnectCoordinator(clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
         )
 
         let host = try Host(name: "Refresh Host", hostname: "refresh.test", username: "user")
         await container.connect(to: host)
 
         let workspacesJSON = """
-            [{"id":"ws-1","label":"Default","cwd":".","panes":[{"id":"p-1","label":"Worker","agentState":"idle"}]}]
-            """
+        [{"id":"ws-1","label":"Default","cwd":".","panes":[{"id":"p-1","label":"Worker","agentState":"idle"}]}]
+        """
 
         mock.onExecuteCommand = { cmd in
             if cmd == HerdrCommand.probe || cmd == "herdr --version" {
@@ -592,11 +559,7 @@ final class HerdrAppTests: XCTestCase {
                 return SSHCommandResult(exitCode: 0, stdout: workspacesJSON)
             }
             if cmd.contains("herdr pane list") {
-                return SSHCommandResult(
-                    exitCode: 0,
-                    stdout:
-                        #"{"id":"cli:pane:list","result":{"panes":[{"pane_id":"p-1","workspace_id":"ws-1","label":"Worker","agent_status":"idle"}]}}"#
-                )
+                return SSHCommandResult(exitCode: 0, stdout: #"{"id":"cli:pane:list","result":{"panes":[{"pane_id":"p-1","workspace_id":"ws-1","label":"Worker","agent_status":"idle"}]}}"#)
             }
             return SSHCommandResult(exitCode: 0, stdout: "")
         }
@@ -616,8 +579,7 @@ final class HerdrAppTests: XCTestCase {
         let container = AppContainer(
             transport: transport,
             reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
-            reconnectCoordinator: ReconnectCoordinator(
-                clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
+            reconnectCoordinator: ReconnectCoordinator(clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
         )
 
         let host = try Host(name: "Error Host", hostname: "error.test", username: "user")
@@ -643,9 +605,7 @@ final class HerdrAppTests: XCTestCase {
 
     func testHerdrAgentStatePollingStartsAndStops() async throws {
         let container = AppContainer.demo()
-        let demoChallenge = HostKeyChallenge(
-            hostname: "demo.local", port: 22, algorithm: "ssh-ed25519",
-            fingerprint: "SHA256:demo-fingerprint")
+        let demoChallenge = HostKeyChallenge(hostname: "demo.local", port: 22, algorithm: "ssh-ed25519", fingerprint: "SHA256:demo-fingerprint")
         await container.trustStore.save(demoChallenge)
 
         let host = try Host(name: "Polling Host", hostname: "demo.local", username: "dev")
@@ -666,9 +626,7 @@ final class HerdrAppTests: XCTestCase {
 
     func testHerdrAgentStatePollingPersistsAcrossMultipleCycles() async throws {
         let container = AppContainer.demo()
-        let demoChallenge = HostKeyChallenge(
-            hostname: "demo.local", port: 22, algorithm: "ssh-ed25519",
-            fingerprint: "SHA256:demo-fingerprint")
+        let demoChallenge = HostKeyChallenge(hostname: "demo.local", port: 22, algorithm: "ssh-ed25519", fingerprint: "SHA256:demo-fingerprint")
         await container.trustStore.save(demoChallenge)
 
         let host = try Host(name: "Polling Multi Host", hostname: "demo.local", username: "dev")
@@ -687,8 +645,7 @@ final class HerdrAppTests: XCTestCase {
         // Triggering an external single-shot refresh should NOT kill background polling
         await container.refreshHerdrState()
         try await Task.sleep(nanoseconds: 80_000_000)
-        XCTAssertTrue(
-            container.isPollingHerdr, "Polling must survive concurrent refreshHerdrState() calls")
+        XCTAssertTrue(container.isPollingHerdr, "Polling must survive concurrent refreshHerdrState() calls")
 
         container.stopHerdrPolling()
         XCTAssertFalse(container.isPollingHerdr)
@@ -696,9 +653,7 @@ final class HerdrAppTests: XCTestCase {
 
     func testHerdrPollingCancelledOnDisconnect() async throws {
         let container = AppContainer.demo()
-        let demoChallenge = HostKeyChallenge(
-            hostname: "demo.local", port: 22, algorithm: "ssh-ed25519",
-            fingerprint: "SHA256:demo-fingerprint")
+        let demoChallenge = HostKeyChallenge(hostname: "demo.local", port: 22, algorithm: "ssh-ed25519", fingerprint: "SHA256:demo-fingerprint")
         await container.trustStore.save(demoChallenge)
 
         let host = try Host(name: "Disconnect Host", hostname: "demo.local", username: "dev")
@@ -903,9 +858,7 @@ final class HerdrAppTests: XCTestCase {
 
     func testHerdrRunCommandAllowedForSafeCommands() async throws {
         let container = AppContainer.demo()
-        let demoChallenge = HostKeyChallenge(
-            hostname: "demo.local", port: 22, algorithm: "ssh-ed25519",
-            fingerprint: "SHA256:demo-fingerprint")
+        let demoChallenge = HostKeyChallenge(hostname: "demo.local", port: 22, algorithm: "ssh-ed25519", fingerprint: "SHA256:demo-fingerprint")
         await container.trustStore.save(demoChallenge)
 
         let host = try Host(name: "Run Host", hostname: "demo.local", username: "dev")
@@ -915,23 +868,18 @@ final class HerdrAppTests: XCTestCase {
         XCTAssertFalse(container.herdrWorkspaces.isEmpty)
 
         // Execute safe cargo test
-        let result = await container.runHerdrPaneCommand(
-            paneID: "pane-idle", command: "cargo test", approved: true)
+        let result = await container.runHerdrPaneCommand(paneID: "pane-idle", command: "cargo test", approved: true)
         XCTAssertTrue(result.success)
         XCTAssertNil(result.error)
 
         // Verify pane transitioned to working state in demo connection
-        let updatedIdlePane = container.herdrWorkspaces.flatMap(\.panes).first(where: {
-            $0.id == "pane-idle"
-        })
+        let updatedIdlePane = container.herdrWorkspaces.flatMap(\.panes).first(where: { $0.id == "pane-idle" })
         XCTAssertEqual(updatedIdlePane?.agentState, .working)
     }
 
     func testHerdrRunCommandRejectsEmptyOrWhitespace() async throws {
         let container = AppContainer.demo()
-        let demoChallenge = HostKeyChallenge(
-            hostname: "demo.local", port: 22, algorithm: "ssh-ed25519",
-            fingerprint: "SHA256:demo-fingerprint")
+        let demoChallenge = HostKeyChallenge(hostname: "demo.local", port: 22, algorithm: "ssh-ed25519", fingerprint: "SHA256:demo-fingerprint")
         await container.trustStore.save(demoChallenge)
 
         let host = try Host(name: "Run Host", hostname: "demo.local", username: "dev")
@@ -941,8 +889,7 @@ final class HerdrAppTests: XCTestCase {
         XCTAssertFalse(emptyResult.success)
         XCTAssertEqual(emptyResult.error, "Command cannot be empty.")
 
-        let whitespaceResult = await container.runHerdrPaneCommand(
-            paneID: "p1", command: "   \t\n  ")
+        let whitespaceResult = await container.runHerdrPaneCommand(paneID: "p1", command: "   \t\n  ")
         XCTAssertFalse(whitespaceResult.success)
         XCTAssertEqual(whitespaceResult.error, "Command cannot be empty.")
     }
@@ -955,8 +902,7 @@ final class HerdrAppTests: XCTestCase {
         let container = AppContainer(
             transport: transport,
             reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
-            reconnectCoordinator: ReconnectCoordinator(
-                clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
+            reconnectCoordinator: ReconnectCoordinator(clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
         )
 
         let host = try Host(name: "Blocked Host", hostname: "blocked.test", username: "user")
@@ -977,18 +923,15 @@ final class HerdrAppTests: XCTestCase {
             "rm -rf /",
             "rm -rf /*",
             "mkfs.ext4 /dev/sda",
-            ":(){ :|:& };:",
+            ":(){ :|:& };:"
         ]
 
         for destructive in destructiveCommands {
-            let result = await container.runHerdrPaneCommand(
-                paneID: "pane-1", command: destructive, approved: true)
+            let result = await container.runHerdrPaneCommand(paneID: "pane-1", command: destructive, approved: true)
             XCTAssertFalse(result.success)
             XCTAssertNotNil(result.error)
             XCTAssertTrue(result.error?.contains("Safety policy blocked") == true)
-            XCTAssertFalse(
-                tracker.commandExecuted,
-                "Destructive command '\(destructive)' should never reach SSH executor")
+            XCTAssertFalse(tracker.commandExecuted, "Destructive command '\(destructive)' should never reach SSH executor")
         }
     }
 
@@ -1000,8 +943,7 @@ final class HerdrAppTests: XCTestCase {
         let container = AppContainer(
             transport: transport,
             reachabilityMonitor: MockReachabilityMonitor(isReachable: true),
-            reconnectCoordinator: ReconnectCoordinator(
-                clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
+            reconnectCoordinator: ReconnectCoordinator(clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
         )
 
         let host = try Host(name: "Review Host", hostname: "review.test", username: "user")
@@ -1015,24 +957,20 @@ final class HerdrAppTests: XCTestCase {
         }
 
         // Without approval: rejected
-        let unapprovedResult = await container.runHerdrPaneCommand(
-            paneID: "pane-1", command: "npm start", approved: false)
+        let unapprovedResult = await container.runHerdrPaneCommand(paneID: "pane-1", command: "npm start", approved: false)
         XCTAssertFalse(unapprovedResult.success)
         XCTAssertNotNil(unapprovedResult.error)
         XCTAssertTrue(unapprovedResult.error?.contains("requires explicit approval") == true)
 
         // With approval: allowed
-        let approvedResult = await container.runHerdrPaneCommand(
-            paneID: "pane-1", command: "npm start", approved: true)
+        let approvedResult = await container.runHerdrPaneCommand(paneID: "pane-1", command: "npm start", approved: true)
         XCTAssertTrue(approvedResult.success)
         XCTAssertNil(approvedResult.error)
     }
 
     func testHerdrSplitPaneAction() async throws {
         let container = AppContainer.demo()
-        let demoChallenge = HostKeyChallenge(
-            hostname: "demo.local", port: 22, algorithm: "ssh-ed25519",
-            fingerprint: "SHA256:demo-fingerprint")
+        let demoChallenge = HostKeyChallenge(hostname: "demo.local", port: 22, algorithm: "ssh-ed25519", fingerprint: "SHA256:demo-fingerprint")
         await container.trustStore.save(demoChallenge)
 
         let host = try Host(name: "Split Host", hostname: "demo.local", username: "dev")
@@ -1051,9 +989,7 @@ final class HerdrAppTests: XCTestCase {
 
     func testHerdrReadPaneOutputUnwrapped() async throws {
         let container = AppContainer.demo()
-        let demoChallenge = HostKeyChallenge(
-            hostname: "demo.local", port: 22, algorithm: "ssh-ed25519",
-            fingerprint: "SHA256:demo-fingerprint")
+        let demoChallenge = HostKeyChallenge(hostname: "demo.local", port: 22, algorithm: "ssh-ed25519", fingerprint: "SHA256:demo-fingerprint")
         await container.trustStore.save(demoChallenge)
 
         let host = try Host(name: "Read Host", hostname: "demo.local", username: "dev")
@@ -1070,8 +1006,7 @@ final class HerdrAppTests: XCTestCase {
         let secret = "super-sensitive-api-token-xyz"
         let credStore = InMemoryCredentialStore()
         try await credStore.save(Data(secret.utf8), reference: "ref-token-xyz")
-        let identity = try IdentityDescriptor(
-            name: "TokenID", kind: .password, keychainReference: "ref-token-xyz")
+        let identity = try IdentityDescriptor(name: "TokenID", kind: .password, keychainReference: "ref-token-xyz")
 
         let mock = MockSSHConnection()
         let transport = ControllableTransport()
@@ -1079,9 +1014,7 @@ final class HerdrAppTests: XCTestCase {
 
         let container = AppContainer(credentialStore: credStore, transport: transport)
         try await container.catalog.save(identity)
-        let demoChallenge = HostKeyChallenge(
-            hostname: "secure.local", port: 22, algorithm: "ssh-ed25519",
-            fingerprint: "SHA256:fingerprint")
+        let demoChallenge = HostKeyChallenge(hostname: "secure.local", port: 22, algorithm: "ssh-ed25519", fingerprint: "SHA256:fingerprint")
         await container.trustStore.save(demoChallenge)
 
         mock.onExecuteCommand = { cmd in
@@ -1095,14 +1028,12 @@ final class HerdrAppTests: XCTestCase {
             return SSHCommandResult(exitCode: 0, stdout: "herdr 0.1.0\n", stderr: "")
         }
 
-        let host = try Host(
-            name: "Secure Host", hostname: "secure.local", username: "dev", identityID: identity.id)
+        let host = try Host(name: "Secure Host", hostname: "secure.local", username: "dev", identityID: identity.id)
         await container.connect(to: host)
         XCTAssertEqual(container.activeSession?.state, .connected)
 
         let output = try await container.readHerdrPaneOutput(paneID: "p1")
-        XCTAssertFalse(
-            output.contains(secret), "Active credentials must be redacted from pane output")
+        XCTAssertFalse(output.contains(secret), "Active credentials must be redacted from pane output")
         XCTAssertTrue(output.contains("[REDACTED]"), "Redacted placeholder must replace credential")
     }
 
@@ -1112,9 +1043,7 @@ final class HerdrAppTests: XCTestCase {
         transport.onConnect = { _ in mock }
 
         let container = AppContainer(transport: transport)
-        let demoChallenge = HostKeyChallenge(
-            hostname: "error.local", port: 22, algorithm: "ssh-ed25519",
-            fingerprint: "SHA256:fingerprint")
+        let demoChallenge = HostKeyChallenge(hostname: "error.local", port: 22, algorithm: "ssh-ed25519", fingerprint: "SHA256:fingerprint")
         await container.trustStore.save(demoChallenge)
 
         mock.onExecuteCommand = { cmd in
@@ -1122,8 +1051,7 @@ final class HerdrAppTests: XCTestCase {
                 return SSHCommandResult(exitCode: 1, stdout: "", stderr: "pane 999 not found\n")
             }
             if cmd.contains("herdr wait agent-status") {
-                return SSHCommandResult(
-                    exitCode: 2, stdout: "", stderr: "timeout waiting for status\n")
+                return SSHCommandResult(exitCode: 2, stdout: "", stderr: "timeout waiting for status\n")
             }
             return SSHCommandResult(exitCode: 0, stdout: "herdr 0.1.0\n", stderr: "")
         }
@@ -1152,24 +1080,19 @@ final class HerdrAppTests: XCTestCase {
 
     func testHerdrWaitAgentStatus() async throws {
         let container = AppContainer.demo()
-        let demoChallenge = HostKeyChallenge(
-            hostname: "demo.local", port: 22, algorithm: "ssh-ed25519",
-            fingerprint: "SHA256:demo-fingerprint")
+        let demoChallenge = HostKeyChallenge(hostname: "demo.local", port: 22, algorithm: "ssh-ed25519", fingerprint: "SHA256:demo-fingerprint")
         await container.trustStore.save(demoChallenge)
 
         let host = try Host(name: "Wait Host", hostname: "demo.local", username: "dev")
         await container.connect(to: host)
 
-        let state = try await container.waitHerdrAgentStatus(
-            paneID: "pane-completed", status: "completed")
+        let state = try await container.waitHerdrAgentStatus(paneID: "pane-completed", status: "completed")
         XCTAssertTrue(state.isCompleted)
     }
 
     func testHerdrCreateWorkspaceAction() async throws {
         let container = AppContainer.demo()
-        let demoChallenge = HostKeyChallenge(
-            hostname: "demo.local", port: 22, algorithm: "ssh-ed25519",
-            fingerprint: "SHA256:demo-fingerprint")
+        let demoChallenge = HostKeyChallenge(hostname: "demo.local", port: 22, algorithm: "ssh-ed25519", fingerprint: "SHA256:demo-fingerprint")
         await container.trustStore.save(demoChallenge)
 
         let host = try Host(name: "Create WS Host", hostname: "demo.local", username: "dev")
@@ -1184,8 +1107,7 @@ final class HerdrAppTests: XCTestCase {
         XCTAssertEqual(emptyResult.error, "Workspace label cannot be empty.")
 
         // Valid creation
-        let result = await container.createHerdrWorkspace(
-            label: "frontend-app", cwd: "/var/www/frontend")
+        let result = await container.createHerdrWorkspace(label: "frontend-app", cwd: "/var/www/frontend")
         XCTAssertTrue(result.success)
         XCTAssertNil(result.error)
 
@@ -1200,7 +1122,7 @@ final class HerdrAppTests: XCTestCase {
             .idle,
             .working,
             .blocked(reason: "Awaiting review"),
-            .completed(summary: "Success"),
+            .completed(summary: "Success")
         ]
 
         for state in states {
@@ -1281,9 +1203,7 @@ final class HerdrAppTests: XCTestCase {
 
     func testHerdrOutputSheetPresentation() async throws {
         let container = AppContainer.demo()
-        let demoChallenge = HostKeyChallenge(
-            hostname: "demo.local", port: 22, algorithm: "ssh-ed25519",
-            fingerprint: "SHA256:demo-fingerprint")
+        let demoChallenge = HostKeyChallenge(hostname: "demo.local", port: 22, algorithm: "ssh-ed25519", fingerprint: "SHA256:demo-fingerprint")
         await container.trustStore.save(demoChallenge)
 
         let host = try Host(name: "Output Sheet Host", hostname: "demo.local", username: "dev")
@@ -1329,9 +1249,7 @@ final class HerdrAppTests: XCTestCase {
 
     func testHerdrAgentCardsViewLayoutAcrossIPhoneAndIPad() async throws {
         let container = AppContainer.demo()
-        let demoChallenge = HostKeyChallenge(
-            hostname: "demo.local", port: 22, algorithm: "ssh-ed25519",
-            fingerprint: "SHA256:demo-fingerprint")
+        let demoChallenge = HostKeyChallenge(hostname: "demo.local", port: 22, algorithm: "ssh-ed25519", fingerprint: "SHA256:demo-fingerprint")
         await container.trustStore.save(demoChallenge)
 
         let host = try Host(name: "Layout Host", hostname: "demo.local", username: "dev")
@@ -1365,9 +1283,7 @@ final class HerdrAppTests: XCTestCase {
 
     func testMultiplexerPickerHerdrSelection() async throws {
         let container = AppContainer.demo()
-        let demoChallenge = HostKeyChallenge(
-            hostname: "demo.local", port: 22, algorithm: "ssh-ed25519",
-            fingerprint: "SHA256:demo-fingerprint")
+        let demoChallenge = HostKeyChallenge(hostname: "demo.local", port: 22, algorithm: "ssh-ed25519", fingerprint: "SHA256:demo-fingerprint")
         await container.trustStore.save(demoChallenge)
 
         let host = try Host(name: "Multiplexer Host", hostname: "demo.local", username: "dev")
@@ -1447,18 +1363,13 @@ final class HerdrAppTests: XCTestCase {
                         #"{"id":"cli:pane:list","result":{"panes":[{"pane_id":"p-1","workspace_id":"ws-1","label":"agent","agent_status":"idle"}]}}"#
                 )
             }
-            if command
-                == "'\(discoveredBinary)' --session 'review' pane read 'p-1' --source 'recent-unwrapped'"
-            {
+            if command == "'\(discoveredBinary)' --session 'review' pane read 'p-1' --source 'recent-unwrapped'" {
                 return SSHCommandResult(exitCode: 0, stdout: "discovered output\n")
             }
-            if command
-                == "'\(discoveredBinary)' --session 'review' pane split 'p-1' --direction 'right'"
-            {
+            if command == "'\(discoveredBinary)' --session 'review' pane split 'p-1' --direction 'right'" {
                 return SSHCommandResult(
                     exitCode: 0,
-                    stdout:
-                        #"{"pane_id":"p-2","workspace_id":"ws-1","label":"split","agent_status":"idle"}"#
+                    stdout: #"{"pane_id":"p-2","workspace_id":"ws-1","label":"split","agent_status":"idle"}"#
                 )
             }
             return SSHCommandResult(exitCode: 0, stdout: "")
@@ -1548,8 +1459,7 @@ final class HerdrAppTests: XCTestCase {
         XCTAssertEqual(container.activeHerdrWorkspaceID, "ws-main")
     }
 
-    func testSelectSameHerdrSessionIsNoOpAndSwitchClearsWorkspaceBeforeSavingMetadata() async throws
-    {
+    func testSelectSameHerdrSessionIsNoOpAndSwitchClearsWorkspaceBeforeSavingMetadata() async throws {
         let mock = MockSSHConnection()
         let transport = ControllableTransport()
         transport.onConnect = { _ in mock }
@@ -1704,8 +1614,7 @@ final class HerdrAppTests: XCTestCase {
             reconnectCoordinator: ReconnectCoordinator(
                 clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
         )
-        let host = try Host(
-            name: "Split Context Host", hostname: "split-context.test", username: "user")
+        let host = try Host(name: "Split Context Host", hostname: "split-context.test", username: "user")
         await container.connect(to: host)
         mock.onExecuteCommand = { command in
             if command == "herdr --version" {
@@ -1714,26 +1623,16 @@ final class HerdrAppTests: XCTestCase {
             if command == HerdrCommand.sessionList.renderedCommand {
                 return SSHCommandResult(
                     exitCode: 0,
-                    stdout:
-                        #"{"sessions":[{"name":"A","default":false,"running":true},{"name":"B","default":false,"running":true}]}"#
-                )
+                    stdout: #"{"sessions":[{"name":"A","default":false,"running":true},{"name":"B","default":false,"running":true}]}"#)
             }
             if command == "herdr --session 'A' workspace list" {
-                return SSHCommandResult(
-                    exitCode: 0,
-                    stdout: #"{"workspaces":[{"workspace_id":"ws-a","label":"A","pane_count":1}]}"#)
+                return SSHCommandResult(exitCode: 0, stdout: #"{"workspaces":[{"workspace_id":"ws-a","label":"A","pane_count":1}]}"#)
             }
             if command == "herdr --session 'A' pane list" {
-                return SSHCommandResult(
-                    exitCode: 0,
-                    stdout:
-                        #"{"panes":[{"pane_id":"p-a","workspace_id":"ws-a","label":"agent","agent_status":"idle"}]}"#
-                )
+                return SSHCommandResult(exitCode: 0, stdout: #"{"panes":[{"pane_id":"p-a","workspace_id":"ws-a","label":"agent","agent_status":"idle"}]}"#)
             }
             if command == "herdr --session 'B' workspace list" {
-                return SSHCommandResult(
-                    exitCode: 0,
-                    stdout: #"{"workspaces":[{"workspace_id":"ws-b","label":"B","pane_count":0}]}"#)
+                return SSHCommandResult(exitCode: 0, stdout: #"{"workspaces":[{"workspace_id":"ws-b","label":"B","pane_count":0}]}"#)
             }
             if command == "herdr --session 'B' pane list" {
                 return SSHCommandResult(exitCode: 0, stdout: #"{"panes":[]}"#)
@@ -1845,8 +1744,7 @@ final class HerdrAppTests: XCTestCase {
             reconnectCoordinator: ReconnectCoordinator(
                 clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
         )
-        let host = try Host(
-            name: "Cancelled Herdr Refresh", hostname: "cancel.test", username: "user")
+        let host = try Host(name: "Cancelled Herdr Refresh", hostname: "cancel.test", username: "user")
         await container.connect(to: host)
         mock.onExecuteCommand = { command in
             if command == "herdr --version" {
@@ -1856,8 +1754,7 @@ final class HerdrAppTests: XCTestCase {
                 if cancellation.shouldCancel { throw TransportError.cancelled }
                 return SSHCommandResult(
                     exitCode: 0,
-                    stdout:
-                        #"{"workspaces":[{"workspace_id":"ws-1","label":"main","pane_count":1}]}"#)
+                    stdout: #"{"workspaces":[{"workspace_id":"ws-1","label":"main","pane_count":1}]}"#)
             }
             if command == "herdr pane list" {
                 return SSHCommandResult(exitCode: 0, stdout: "[]")
@@ -1903,8 +1800,7 @@ final class HerdrAppTests: XCTestCase {
             if command == "herdr workspace list" {
                 return SSHCommandResult(
                     exitCode: 0,
-                    stdout:
-                        #"{"workspaces":[{"workspace_id":"ws-1","label":"main","pane_count":0}]}"#
+                    stdout: #"{"workspaces":[{"workspace_id":"ws-1","label":"main","pane_count":0}]}"#
                 )
             }
             if command == "herdr pane list" {
@@ -1946,22 +1842,19 @@ final class HerdrAppTests: XCTestCase {
             if command == HerdrCommand.sessionList.renderedCommand {
                 return SSHCommandResult(
                     exitCode: 0,
-                    stdout:
-                        #"{"sessions":[{"name":"default","default":true,"running":true},{"name":"bad\\session","default":false,"running":true},{"name":"bad'session","default":false,"running":true}]}"#
+                    stdout: #"{"sessions":[{"name":"default","default":true,"running":true},{"name":"bad\\session","default":false,"running":true},{"name":"bad'session","default":false,"running":true}]}"#
                 )
             }
             if command == "herdr workspace list" {
                 return SSHCommandResult(
                     exitCode: 0,
-                    stdout:
-                        #"{"workspaces":[{"workspace_id":"ws\\1","label":"bad-bs","pane_count":1},{"workspace_id":"ws'1","label":"bad-sq","pane_count":1}]}"#
+                    stdout: #"{"workspaces":[{"workspace_id":"ws\\1","label":"bad-bs","pane_count":1},{"workspace_id":"ws'1","label":"bad-sq","pane_count":1}]}"#
                 )
             }
             if command == "herdr pane list" {
                 return SSHCommandResult(
                     exitCode: 0,
-                    stdout:
-                        #"{"panes":[{"pane_id":"p\\1","workspace_id":"ws\\1","label":"bs","agent_status":"idle"},{"pane_id":"p'1","workspace_id":"ws'1","label":"sq","agent_status":"idle"}]}"#
+                    stdout: #"{"panes":[{"pane_id":"p\\1","workspace_id":"ws\\1","label":"bs","agent_status":"idle"},{"pane_id":"p'1","workspace_id":"ws'1","label":"sq","agent_status":"idle"}]}"#
                 )
             }
             return SSHCommandResult(exitCode: 0, stdout: "")
@@ -2016,12 +1909,10 @@ final class HerdrAppTests: XCTestCase {
         let afterCount = await recorder.all().count
         XCTAssertEqual(
             afterCount, beforeCount,
-            "Unsafe session/workspace/pane names must be refused locally without executing SSH commands"
-        )
+            "Unsafe session/workspace/pane names must be refused locally without executing SSH commands")
     }
 
-    func testHerdrDefaultSessionOptionRemainsReachableAfterNamedContextRefreshFailure() async throws
-    {
+    func testHerdrDefaultSessionOptionRemainsReachableAfterNamedContextRefreshFailure() async throws {
         final class FailureMode: @unchecked Sendable {
             var failReviewRefresh = false
             var transportError = false
@@ -2049,8 +1940,7 @@ final class HerdrAppTests: XCTestCase {
             if command == HerdrCommand.sessionList.renderedCommand {
                 return SSHCommandResult(
                     exitCode: 0,
-                    stdout:
-                        #"{"sessions":[{"name":"default","default":true,"running":true},{"name":"review","default":false,"running":true}]}"#
+                    stdout: #"{"sessions":[{"name":"default","default":true,"running":true},{"name":"review","default":false,"running":true}]}"#
                 )
             }
             if command == "herdr --session 'review' workspace list" {
@@ -2059,8 +1949,7 @@ final class HerdrAppTests: XCTestCase {
                 }
                 return SSHCommandResult(
                     exitCode: 0,
-                    stdout:
-                        #"{"workspaces":[{"workspace_id":"ws-r","label":"review","pane_count":0}]}"#
+                    stdout: #"{"workspaces":[{"workspace_id":"ws-r","label":"review","pane_count":0}]}"#
                 )
             }
             if command == "herdr --session 'review' pane list" {
@@ -2069,8 +1958,7 @@ final class HerdrAppTests: XCTestCase {
             if command == "herdr workspace list" {
                 return SSHCommandResult(
                     exitCode: 0,
-                    stdout:
-                        #"{"workspaces":[{"workspace_id":"ws-d","label":"default","pane_count":0}]}"#
+                    stdout: #"{"workspaces":[{"workspace_id":"ws-d","label":"default","pane_count":0}]}"#
                 )
             }
             if command == "herdr pane list" {
@@ -2132,8 +2020,7 @@ final class HerdrAppTests: XCTestCase {
             reconnectCoordinator: ReconnectCoordinator(
                 clock: { _ in }, jitter: ReconnectCoordinator.zeroJitter)
         )
-        let host = try Host(
-            name: "Stale Probe Host", hostname: "stale-probe.test", username: "user")
+        let host = try Host(name: "Stale Probe Host", hostname: "stale-probe.test", username: "user")
         await container.connect(to: host)
         let sessionID = try XCTUnwrap(container.selectedSessionID)
         let runtime = try XCTUnwrap(container.runtime(for: sessionID))
@@ -2170,15 +2057,13 @@ final class HerdrAppTests: XCTestCase {
             if command == "'\(discoveredBinary)' workspace list" {
                 return SSHCommandResult(
                     exitCode: 0,
-                    stdout:
-                        #"{"workspaces":[{"workspace_id":"ws-1","label":"main","pane_count":1}]}"#
+                    stdout: #"{"workspaces":[{"workspace_id":"ws-1","label":"main","pane_count":1}]}"#
                 )
             }
             if command == "'\(discoveredBinary)' pane list" {
                 return SSHCommandResult(
                     exitCode: 0,
-                    stdout:
-                        #"{"panes":[{"pane_id":"p-1","workspace_id":"ws-1","label":"agent","agent_status":"idle"}]}"#
+                    stdout: #"{"panes":[{"pane_id":"p-1","workspace_id":"ws-1","label":"agent","agent_status":"idle"}]}"#
                 )
             }
             if command == "'\(discoveredBinary)' pane split 'p-1' --direction 'right'" {
