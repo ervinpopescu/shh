@@ -60,7 +60,9 @@ Relevant implementation and tests include `Sources/ShhCore/Services.swift`,
   Citadel exposes no pending-channel handle during login, so each attempt uses a
   private one-thread event loop group that cancellation can shut down; the
   caller-supplied group is retained for API compatibility but is not used.
-  Citadel's `openSFTP()` still has a fixed 15-second internal timer, so it can
+  Citadel's `openSFTP()` has a fixed 15-second internal timer for early SSH
+  session-channel setup, while Shh's shared route deadline also covers SFTP
+  initialization and version exchange, so `openSFTP()` channel setup can still
   fail an attempt earlier than a longer configured deadline. This bounded
   limitation remains until Citadel exposes cancellation for SFTP startup.
   Citadel does not own the primary terminal SSH handshake or PTY channel

@@ -550,13 +550,27 @@ final class LiveSFTPRepositoryTests: XCTestCase {
 
     func testSFTPAuthenticationAndRetrySliceAreLinearized() {
         let retryWins = SSHAttemptAuthenticationState()
+        let firstAttempt = retryWins.beginAttempt()
         XCTAssertTrue(retryWins.claimRetrySlice())
-        XCTAssertFalse(retryWins.markStarted())
-        retryWins.beginAttempt()
-        XCTAssertTrue(retryWins.markStarted())
+        do {
+            try retryWins.beginAuthentication(attempt: firstAttempt)
+            XCTFail("Expected retry slice claim to block auth on the timed-out attempt")
+        } catch {
+            XCTAssertEqual(error as? TransportError, .timeout)
+        }
+
+        let secondAttempt = retryWins.beginAttempt()
+        // A retired attempt token arriving after the next attempt began cannot start auth or block fallback.
+        XCTAssertThrowsError(try retryWins.beginAuthentication(attempt: firstAttempt)) { error in
+            XCTAssertTrue(error is CancellationError)
+        }
+        XCTAssertFalse(retryWins.hasStarted)
+        XCTAssertNoThrow(try retryWins.beginAuthentication(attempt: secondAttempt))
+        XCTAssertTrue(retryWins.hasStarted)
 
         let authenticationWins = SSHAttemptAuthenticationState()
-        XCTAssertTrue(authenticationWins.markStarted())
+        let attempt = authenticationWins.beginAttempt()
+        XCTAssertNoThrow(try authenticationWins.beginAuthentication(attempt: attempt))
         XCTAssertFalse(authenticationWins.claimRetrySlice())
     }
 

@@ -12,7 +12,10 @@ final class ShhCoreTests: XCTestCase {
 
     func testHostFallbackEndpointsValidateAndRoundTripWithoutChangingPrimary() throws {
         let fallback = try SSHFallbackEndpoint(hostname: "backup.example.com", port: 2222)
-        let host = try Host(name: "Example", hostname: "example.com", username: "root", fallbackEndpoints: [fallback])
+        let paddedFallback = try SSHFallbackEndpoint(hostname: " backup.example.com \n", port: 2222)
+        XCTAssertEqual(paddedFallback, fallback)
+        XCTAssertEqual(paddedFallback.hostname, "backup.example.com")
+        let host = try Host(name: "Example", hostname: "example.com", username: "root", fallbackEndpoints: [paddedFallback])
         let decoded = try JSONDecoder().decode(Host.self, from: JSONEncoder().encode(host))
         XCTAssertEqual(decoded.id, host.id)
         XCTAssertEqual(decoded.hostname, "example.com")
@@ -208,6 +211,31 @@ final class ShhCoreTests: XCTestCase {
         } catch { XCTAssertEqual(error as? TransportError, .fallbackHostKeyMismatch) }
         let routes = await attempts.routes
         XCTAssertEqual(routes, ["primary.example.com:22"])
+    }
+
+    func testSSHRoutePolicyPreservesAttemptCancellationWithoutWaitingOrRetrying() async throws {
+        let fallback = try SSHFallbackEndpoint(hostname: "backup.example.com", port: 22)
+        for cancellationError in [TransportError.cancelled as Error, CancellationError() as Error] {
+            let attempts = RouteAttemptRecorder()
+            let started = Date()
+            do {
+                _ = try await SSHRouteAttemptPolicy.connect(
+                    primaryHostname: "primary.example.com", primaryPort: 22,
+                    fallbacks: [fallback],
+                    fallbackPins: [HostKeyPin(algorithm: "ssh-ed25519", fingerprint: "pin")],
+                    totalBudget: 2.0
+                ) { endpoint, _, _ in
+                    await attempts.append(endpoint.id, 0, nil)
+                    throw cancellationError
+                } as (value: String, endpoint: SSHFallbackEndpoint)
+                XCTFail("Expected cancellation")
+            } catch {
+                XCTAssertEqual(error as? TransportError, .cancelled)
+            }
+            XCTAssertLessThan(Date().timeIntervalSince(started), 0.5)
+            let routes = await attempts.routes
+            XCTAssertEqual(routes, ["primary.example.com:22"])
+        }
     }
 
     func testSSHRoutePolicyBoundsTotalAttemptTime() async throws {

@@ -159,6 +159,7 @@ public enum SSHRouteAttemptPolicy {
         shouldRetry: @Sendable (Error) -> Bool = { error in SSHRouteAttemptPolicy.mayRetry(error) },
         fallbackEligible: @escaping @Sendable () -> Bool = { true },
         claimRetrySlice: (@Sendable () -> Bool)? = nil,
+        willAttempt: @escaping @Sendable () -> Void = {},
         discard: @escaping @Sendable (T) async -> Void = { _ in },
         attempt: @escaping @Sendable (SSHFallbackEndpoint, TimeInterval, [HostKeyPin]?) async throws -> T
     ) async throws -> (value: T, endpoint: SSHFallbackEndpoint) {
@@ -177,6 +178,7 @@ public enum SSHRouteAttemptPolicy {
             let remaining = budget > 0 ? deadline - ProcessInfo.processInfo.systemUptime : 0
             if budget > 0, remaining <= 0 { throw TransportError.timeout }
             let attemptBudget = budget > 0 ? remaining / Double(routes.count - index) : 0
+            willAttempt()
             do {
                 let expectedPin = index == 0 ? nil : fallbackPins
                 let value: T
@@ -197,13 +199,6 @@ public enum SSHRouteAttemptPolicy {
                             return .timedOut
                         }
                         guard let first = await group.next() else { return .timedOut }
-                        if case .result(.failure(let error)) = first,
-                            error is CancellationError
-                                || (error as? TransportError) == .cancelled
-                        {
-                            guard let timerResult = await group.next() else { return .timedOut }
-                            return timerResult
-                        }
                         if case .result = first {
                             group.cancelAll()
                             return first

@@ -1,5 +1,6 @@
 import Crypto
 import NIOCore
+import NIOPosix
 @preconcurrency import NIOSSH
 import XCTest
 
@@ -586,6 +587,73 @@ final class ShhSSHTests: XCTestCase {
     func testShellCancellationClosesChannel() async throws {
         try await assertConnectCancellation(name: "Shell Suppressed Host") { server in
             server.sessionHandler.suppressShellReply = true
+        }
+    }
+
+    func testSuppressedPTYAndShellReplyMapRouteDeadlineToTimeoutWithoutFallback() async throws {
+        for suppressPTY in [true, false] {
+            let server = SSHTestServer()
+            server.authDelegate.expectedUsername = "testuser"
+            let primaryRequestObserved = AtomicBox(false)
+            if suppressPTY {
+                server.sessionHandler.suppressPTYReply = true
+                server.sessionHandler.onPTY = { _, _ in primaryRequestObserved.set(true) }
+            } else {
+                server.sessionHandler.suppressShellReply = true
+                server.sessionHandler.onShell = { primaryRequestObserved.set(true) }
+            }
+            let port = try await server.start()
+            addTeardownBlock { try await server.stop() }
+
+            let alternateGroup = MultiThreadedEventLoopGroup(numberOfThreads: 1)
+            let alternateAcceptCount = AtomicBox(0)
+            let alternateListener = try await ServerBootstrap(group: alternateGroup)
+                .childChannelInitializer { channel in
+                    alternateAcceptCount.mutate { $0 += 1 }
+                    return channel.close()
+                }
+                .bind(host: "127.0.0.1", port: 0)
+                .get()
+            let alternatePort = UInt16(try XCTUnwrap(alternateListener.localAddress?.port))
+            addTeardownBlock {
+                _ = try? await alternateListener.close().get()
+                try? await alternateGroup.shutdownGracefully()
+            }
+
+            let credStore = InMemoryCredentialStore()
+            try await credStore.save(Data("testpassword".utf8), reference: "ref-pass")
+            let identity = try IdentityDescriptor(
+                name: "Test Pass", kind: .password, keychainReference: "ref-pass")
+            let trustStore = InMemoryTrustStore(records: [
+                TrustRecord(
+                    hostname: "127.0.0.1", port: port, keyAlgorithm: "ssh-ed25519",
+                    sha256Fingerprint: server.fingerprint)
+            ])
+            let transport = LiveSSHTransport(credentialStore: credStore)
+            let fallback = try SSHFallbackEndpoint(hostname: "127.0.0.1", port: alternatePort)
+            let host = try ShhCore.Host(
+                name: suppressPTY ? "PTY Stall" : "Shell Stall",
+                hostname: "127.0.0.1",
+                port: port,
+                username: "testuser",
+                identityID: identity.id,
+                connection: .ssh(SSHOptions(connectTimeoutSeconds: 0.25)),
+                fallbackEndpoints: [fallback]
+            )
+
+            do {
+                _ = try await transport.connect(
+                    host: host, identity: identity, trustEvaluator: trustStore)
+                XCTFail("Expected stalled terminal setup to time out")
+            } catch {
+                XCTAssertEqual(error as? TransportError, .timeout)
+            }
+            XCTAssertTrue(
+                primaryRequestObserved.get(),
+                "Primary must have reached the suppressed PTY or shell stage")
+            XCTAssertEqual(
+                alternateAcceptCount.get(), 0,
+                "Post-auth terminal setup timeout must not dial fallback")
         }
     }
 }

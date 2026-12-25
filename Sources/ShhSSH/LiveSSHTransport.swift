@@ -12,25 +12,36 @@ import ShhCore
 final class SSHAttemptAuthenticationState: @unchecked Sendable {
     private let lock = NSLock()
     private var started = false
-    private var retryClaimed = false
+    private var currentAttempt: UInt64 = 0
+    private var retryClaimedAttempt: UInt64?
 
-    func markStarted() -> Bool {
+    @discardableResult
+    func beginAttempt() -> UInt64 {
         lock.withLock {
-            guard !retryClaimed else { return false }
-            started = true
-            return true
+            currentAttempt &+= 1
+            return currentAttempt
         }
+    }
+
+    var activeAttempt: UInt64 { lock.withLock { currentAttempt } }
+
+    func beginAuthentication(attempt: UInt64) throws {
+        let failure: Error? = lock.withLock {
+            guard attempt == currentAttempt else { return CancellationError() }
+            guard retryClaimedAttempt != attempt else { return TransportError.timeout }
+            started = true
+            return nil
+        }
+        if let failure { throw failure }
     }
 
     func claimRetrySlice() -> Bool {
         lock.withLock {
             guard !started else { return false }
-            retryClaimed = true
+            retryClaimedAttempt = currentAttempt
             return true
         }
     }
-
-    func beginAttempt() { lock.withLock { retryClaimed = false } }
 
     var hasStarted: Bool { lock.withLock { started } }
 }
@@ -336,9 +347,10 @@ public struct LiveSSHTransport: SSHTransport {
                 },
                 fallbackEligible: { !authState.hasStarted },
                 claimRetrySlice: { authState.claimRetrySlice() },
+                willAttempt: { _ = authState.beginAttempt() },
                 discard: { await $0.close() }
             ) { endpoint, remaining, expectedPins in
-                authState.beginAttempt()
+                let attempt = authState.activeAttempt
                 let attemptHost: ShhCore.Host = {
                     var copy = host
                     copy.hostname = endpoint.hostname
@@ -350,19 +362,17 @@ public struct LiveSSHTransport: SSHTransport {
                     copy.connectTimeoutSeconds = remaining
                     return copy
                 }()
-                return try await self.withConnectTimeout(seconds: remaining) {
-                    try await self.performConnect(
-                        host: attemptHost,
-                        identity: identity,
-                        trustEvaluator: trustEvaluator,
-                        initialSize: initialSize,
-                        options: attemptOptions,
-                        expectedPins: expectedPins ?? [],
-                        onAuthenticationStart: {
-                            guard authState.markStarted() else { throw CancellationError() }
-                        }
-                    )
-                }
+                return try await self.performConnect(
+                    host: attemptHost,
+                    identity: identity,
+                    trustEvaluator: trustEvaluator,
+                    initialSize: initialSize,
+                    options: attemptOptions,
+                    expectedPins: expectedPins ?? [],
+                    onAuthenticationStart: {
+                        try authState.beginAuthentication(attempt: attempt)
+                    }
+                )
             }
             return result.value
         case .proxyJump(let jumpOptions):
@@ -629,7 +639,12 @@ public struct LiveSSHTransport: SSHTransport {
             if seconds.isFinite, seconds > 0 {
                 return try await withThrowingTaskGroup(of: (any SSHConnection).self) { group in
                     group.addTask {
-                        try await operation()
+                        let connection = try await operation()
+                        if Task.isCancelled {
+                            await connection.close()
+                            throw CancellationError()
+                        }
+                        return connection
                     }
                     group.addTask {
                         let nanos = UInt64(min(max(0.001, seconds) * 1_000_000_000, 9_000_000_000_000_000_000))
@@ -643,6 +658,13 @@ public struct LiveSSHTransport: SSHTransport {
                         return connection
                     } catch {
                         group.cancelAll()
+                        while !group.isEmpty {
+                            do {
+                                if let lingering = try await group.next() {
+                                    await lingering.close()
+                                }
+                            } catch {}
+                        }
                         throw error
                     }
                 }
@@ -887,6 +909,8 @@ public struct LiveSSHTransport: SSHTransport {
             channel.close(promise: nil)
         }
 
+        if Task.isCancelled { throw TransportError.cancelled }
+
         connection.startSSHKeepalive(interval: keepaliveInterval, timeout: keepaliveTimeout)
         return connection
     }
@@ -1007,6 +1031,9 @@ public struct LiveSSHTransport: SSHTransport {
             }
             if let captured = validator.capturedError {
                 throw captured
+            }
+            if Task.isCancelled {
+                throw TransportError.cancelled
             }
             throw Self.mapError(error)
         }
@@ -1170,6 +1197,9 @@ public struct LiveSSHTransport: SSHTransport {
             }
             if let captured = lastValidator?.capturedError {
                 throw captured
+            }
+            if Task.isCancelled {
+                throw TransportError.cancelled
             }
             throw Self.mapError(error)
         }

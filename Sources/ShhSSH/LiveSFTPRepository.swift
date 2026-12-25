@@ -71,18 +71,26 @@ final class SFTPDialCancellationState: @unchecked Sendable {
         return Task { try? await ownedGroup.shutdownGracefully() }
     }
 
-    func set(client: SSHClient, ownedGroup: MultiThreadedEventLoopGroup?) {
+    func register(client: SSHClient) -> Bool {
         let dispose = lock.withLock { () -> Bool in
             guard !cleanupStarted else { return true }
             self.client = client
-            self.ownedGroup = ownedGroup
             return false
         }
         if dispose {
-            Task {
-                try? await client.close()
-                if let ownedGroup { try? await ownedGroup.shutdownGracefully() }
-            }
+            Task { try? await client.close() }
+            return false
+        }
+        return true
+    }
+
+    func takeRepositoryResources() -> (SSHClient, MultiThreadedEventLoopGroup)? {
+        lock.withLock {
+            guard !cleanupStarted, let client, let group = ownedGroup else { return nil }
+            cleanupStarted = true
+            self.client = nil
+            self.ownedGroup = nil
+            return (client, group)
         }
     }
 
@@ -92,7 +100,11 @@ final class SFTPDialCancellationState: @unchecked Sendable {
         let resources = lock.withLock { () -> (SSHClient?, MultiThreadedEventLoopGroup?)? in
             guard !cleanupStarted else { return nil }
             cleanupStarted = true
-            return (client, ownedGroup)
+            let clientToClose = client
+            let groupToShutdown = ownedGroup
+            client = nil
+            ownedGroup = nil
+            return (clientToClose, groupToShutdown)
         }
         guard let (client, group) = resources else { return }
         Task {
@@ -125,8 +137,10 @@ private func connectCitadelWithCancellation(
                         group: group,
                         connectTimeout: connectTimeout
                     )
-                    cancellationState.set(client: client, ownedGroup: group)
-                    if !race.resolve(.success(client)) { try? await client.close() }
+                    let registered = cancellationState.register(client: client)
+                    if !race.resolve(.success(client)), registered {
+                        cancellationState.cleanup()
+                    }
                 } catch {
                     race.resolve(.failure(error))
                 }
@@ -218,9 +232,10 @@ public final class LiveSFTPRepository: SFTPRepository, SFTPRestrictedUploader, R
             },
             fallbackEligible: { !authState.hasStarted },
             claimRetrySlice: { authState.claimRetrySlice() },
+            willAttempt: { _ = authState.beginAttempt() },
             discard: { await $0.close() }
         ) { endpoint, remaining, expectedPins in
-            authState.beginAttempt()
+            let attempt = authState.activeAttempt
             let target: ShhCore.Host = {
                 var copy = host
                 copy.hostname = endpoint.hostname
@@ -244,7 +259,7 @@ public final class LiveSFTPRepository: SFTPRepository, SFTPRestrictedUploader, R
                     expectedPins: expectedPins ?? [],
                     cancellationState: cancellationState,
                     onAuthenticationStart: {
-                        guard authState.markStarted() else { throw CancellationError() }
+                        try authState.beginAuthentication(attempt: attempt)
                     }
                 )
             } onCancel: {
@@ -320,8 +335,6 @@ public final class LiveSFTPRepository: SFTPRepository, SFTPRestrictedUploader, R
             throw LiveSSHTransport.mapError(error)
         }
 
-        cancellationState.set(client: client, ownedGroup: eventLoopGroup)
-
         if Task.isCancelled {
             cancellationState.cleanup()
             throw TransportError.cancelled
@@ -334,8 +347,9 @@ public final class LiveSFTPRepository: SFTPRepository, SFTPRestrictedUploader, R
 
         let sftp: SFTPClient
         do {
-            // shortcut: Citadel's 15-second timer bounds SFTP startup; revisit when Citadel
-            // supports cancellation-aware SFTP startup.
+            // shortcut: Citadel's 15-second internal timer bounds early SSH channel setup in
+            // openSFTP(), while Shh's outer deadline/cancellation bounds SFTP version exchange
+            // as well; revisit when Citadel supports cancellation-aware SFTP startup.
             sftp = try await openSFTPWithCancellation(on: client)
         } catch {
             cancellationState.cleanup()
@@ -348,16 +362,15 @@ public final class LiveSFTPRepository: SFTPRepository, SFTPRestrictedUploader, R
             throw LiveSSHTransport.mapError(error)
         }
 
-        if Task.isCancelled {
+        guard let (transferredClient, transferredGroup) = cancellationState.takeRepositoryResources() else {
             try? await sftp.close()
-            cancellationState.cleanup()
             throw TransportError.cancelled
         }
 
         return LiveSFTPRepository(
             sftpClient: sftp,
-            sshClient: client,
-            customGroup: eventLoopGroup,
+            sshClient: transferredClient,
+            customGroup: transferredGroup,
             activeRoute: try? SSHFallbackEndpoint(hostname: host.hostname, port: host.port)
         )
     }

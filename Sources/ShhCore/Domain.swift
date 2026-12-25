@@ -474,9 +474,10 @@ public struct SSHFallbackEndpoint: Codable, Hashable, Sendable, Identifiable {
     public let port: UInt16
     public var id: String { "\(TrustRecord.canonicalHost(hostname)):\(port)" }
     public init(hostname: String, port: UInt16) throws {
-        guard !hostname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw ShhValidationError.empty(field: "fallback hostname") }
+        let trimmed = hostname.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw ShhValidationError.empty(field: "fallback hostname") }
         guard port != 0 else { throw ShhValidationError.invalidPort }
-        self.hostname = hostname; self.port = port
+        self.hostname = trimmed; self.port = port
     }
     public static func validate(_ endpoints: [SSHFallbackEndpoint], primaryHostname: String, primaryPort: UInt16) throws {
         var ids: Set<String> = ["\(TrustRecord.canonicalHost(primaryHostname)):\(primaryPort)"]
