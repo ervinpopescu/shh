@@ -362,7 +362,19 @@ final class RestorationAndReachabilityTests: XCTestCase {
         let firstConnection = MockSSHConnection()
         let secondConnection = MockSSHConnection()
         let store = InMemorySessionRestorationStore()
-        let setup = makeSequencedContainer(restorationStore: store) { attempt in
+        let reconnectCompleted = expectation(description: "foreground reconnect completed")
+        let coordinator = ReconnectCoordinator(
+            clock: { _ in },
+            jitter: ReconnectCoordinator.zeroJitter,
+            onStateChange: { state in
+                if state == .connected {
+                    reconnectCompleted.fulfill()
+                }
+            }
+        )
+        let setup = makeSequencedContainer(
+            restorationStore: store, reconnectCoordinator: coordinator
+        ) { attempt in
             attempt == 1 ? firstConnection : secondConnection
         }
         let container = setup.container
@@ -399,7 +411,7 @@ final class RestorationAndReachabilityTests: XCTestCase {
 
         // 3. Return to foreground: responsiveness probe detects severed connection and restores target
         container.handleScenePhaseChange(.active)
-        try await Task.sleep(nanoseconds: 100_000_000)
+        await fulfillment(of: [reconnectCompleted], timeout: 5.0)
 
         XCTAssertEqual(connectCount.value, 2)
         XCTAssertEqual(container.activeSession?.state, .connected)

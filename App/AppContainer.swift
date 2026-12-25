@@ -26,6 +26,20 @@ struct HerdrPaneTarget: Identifiable, Equatable {
     }
 }
 
+enum HerdrInboxRouteResult: Equatable {
+    case opened
+    case missing
+    case failed
+    case cancelled
+    case superseded
+}
+
+private enum HerdrInboxTargetLookup {
+    case found(sessions: [HerdrSessionDescriptor], workspaces: [HerdrWorkspace])
+    case missing(sessions: [HerdrSessionDescriptor], workspaces: [HerdrWorkspace])
+    case failed
+}
+
 #if canImport(FileProvider)
 import FileProvider
 #endif
@@ -302,12 +316,14 @@ final class AppContainer: ObservableObject {
     @Published public private(set) var unreadHerdrNotifications: [HerdrNotificationEvent] = []
     @Published public private(set) var pendingHerdrNavigationTarget: HerdrNotificationKey?
     @Published public private(set) var focusedHerdrPaneKey: HerdrNotificationKey?
+    private var herdrActionableTimestamps: [HerdrNotificationKey: Date] = [:]
     private(set) var herdrRefreshGeneration: Int = 0
     private var herdrPollingGeneration: Int = 0
     private var herdrPollingTask: Task<Void, Never>?
     private let herdrNotificationDeliverer: any HerdrNotificationDelivering
     private let preferenceDefaults: UserDefaults
     private var herdrNotificationDetector = HerdrNotificationDetector()
+    private var herdrInboxRoutingGeneration = 0
 
     private var selectedHerdrRuntime: HerdrRuntimeState? {
         selectedSessionRuntime?.herdr
@@ -680,12 +696,12 @@ final class AppContainer: ObservableObject {
         sessionRuntimes[sessionID]?.host
     }
 
-    public func sessionDisplayName(for sessionID: UUID) -> String {
+    public func sessionDisplayName(for sessionID: UUID, hostName: String? = nil) -> String {
         guard
             let session = sessionRuntimes[sessionID]?.session
                 ?? openSessions.first(where: { $0.id == sessionID })
         else { return "Terminal" }
-        let baseName = host(for: sessionID)?.name ?? "Terminal"
+        let baseName = hostName ?? host(for: sessionID)?.name ?? "Terminal"
         let sameHostSessions = openSessions.filter { $0.hostID == session.hostID }
         guard sameHostSessions.count > 1,
             let index = sameHostSessions.firstIndex(where: { $0.id == sessionID })
@@ -1540,7 +1556,11 @@ final class AppContainer: ObservableObject {
         reachabilityMonitor: (any ReachabilityMonitoring)? = nil,
         reconnectCoordinator: ReconnectCoordinator? = nil,
         sftpRepository: (any SFTPRepository)? = nil,
-        sftpConnector: (@Sendable (Host, IdentityDescriptor?, any HostTrustEvaluator, any CredentialStore, SSHOptions) async throws -> any SFTPRepository)? = nil,
+        sftpConnector: (
+            @Sendable (
+                Host, IdentityDescriptor?, any HostTrustEvaluator, any CredentialStore, SSHOptions
+            ) async throws -> any SFTPRepository
+        )? = nil,
         portForwardingManager: (any PortForwardingManaging)? = nil,
         hostResolver: LiveSSHTransport.HostResolver? = nil,
         fileProviderHelper: FileProviderManagerHelper = .shared,
@@ -1885,7 +1905,8 @@ final class AppContainer: ObservableObject {
             portForwardingManager: portForwardingManager,
             fileProviderHelper: resolvedFileProviderHelper,
             bonjourDiscovery: bonjourDiscovery,
-            herdrNotificationDeliverer: herdrNotificationDeliverer ?? NoopHerdrNotificationDeliverer()
+            herdrNotificationDeliverer: herdrNotificationDeliverer
+                ?? NoopHerdrNotificationDeliverer()
         )
     }
 
@@ -2642,7 +2663,8 @@ final class AppContainer: ObservableObject {
         beginNetworkRecovery(for: recoverySessionID)
         Task { @MainActor [weak self] in
             guard let self else { return }
-            guard self.sessionLifecycleGeneration(for: recoverySessionID)
+            guard
+                self.sessionLifecycleGeneration(for: recoverySessionID)
                     == recoveryLifecycleGeneration,
                 self.recoverySessionIDs.contains(recoverySessionID),
                 !self.isExplicitDisconnect(for: recoverySessionID),
@@ -2966,7 +2988,8 @@ final class AppContainer: ObservableObject {
         }
 
         let persistedMetadata = try? await restorationStore.load()
-        let runtimePersistedMetadata: SessionRestorationMetadata? = persistedMetadata.flatMap { metadata in
+        let runtimePersistedMetadata: SessionRestorationMetadata? = persistedMetadata.flatMap {
+            metadata in
             guard metadata.hostID == host.id,
                 metadata.sessionID == session.id || initialRestoredSessionID == session.id
             else { return nil }
@@ -3629,7 +3652,9 @@ final class AppContainer: ObservableObject {
                         guard self.sessionRuntimes[ownerID] == nil,
                             let session = self.pendingConnectingSessions[ownerID],
                             !self.isExplicitDisconnect(for: ownerID),
-                            let host = pendingAdmissionHosts.first(where: { $0.id == session.hostID })
+                            let host = pendingAdmissionHosts.first(where: {
+                                $0.id == session.hostID
+                            })
                         else { return nil }
                         return (ownerID, host)
                     }
@@ -3666,8 +3691,10 @@ final class AppContainer: ObservableObject {
                                 let targetSessionID = runtime.session.id
                                 let targetConnection = runtime.connection
                                 let targetHost = runtime.host
-                                let probeConnectionID = ObjectIdentifier(targetConnection as AnyObject)
-                                let probeRecoveryEpoch = self.transportRecoveryEpochs[targetSessionID] ?? 0
+                                let probeConnectionID = ObjectIdentifier(
+                                    targetConnection as AnyObject)
+                                let probeRecoveryEpoch =
+                                    self.transportRecoveryEpochs[targetSessionID] ?? 0
                                 group.addTask { @MainActor [weak self] in
                                     guard let self else { return }
                                     let isResponsive = await targetConnection.testResponsiveness(
@@ -3676,7 +3703,8 @@ final class AppContainer: ObservableObject {
 
                                     // Stale-generation guards: ensure state was not superseded
                                     guard self.lifecycleGeneration == generation,
-                                        self.transportRecoveryEpochs[targetSessionID, default: 0] == probeRecoveryEpoch,
+                                        self.transportRecoveryEpochs[targetSessionID, default: 0]
+                                            == probeRecoveryEpoch,
                                         !self.explicitlyDisconnectedSessionIDs.contains(
                                             targetSessionID),
                                         let currentRuntime = self.sessionRuntimes[targetSessionID],
@@ -4261,7 +4289,8 @@ final class AppContainer: ObservableObject {
         _ states: [ForwardingSessionState], sessionID: UUID
     ) -> [ForwardingSessionState] {
         guard let host = sessionRuntimes[sessionID]?.host else { return [] }
-        let ruleIDs = forwardingRuleIDsBySessionID[sessionID]
+        let ruleIDs =
+            forwardingRuleIDsBySessionID[sessionID]
             ?? Set(host.forwardingRules.map(\.id))
         return states.filter { ruleIDs.contains($0.ruleID) }
     }
@@ -4490,8 +4519,10 @@ final class AppContainer: ObservableObject {
         // this generation after an await, because a new connection may advance
         // it while voice cancellation is suspended.
         if let ownerSessionID {
-            let currentGeneration = ownerLifecycleGeneration ?? sessionLifecycleGeneration(
-                for: ownerSessionID)
+            let currentGeneration =
+                ownerLifecycleGeneration
+                ?? sessionLifecycleGeneration(
+                    for: ownerSessionID)
             sessionLifecycleGenerations[ownerSessionID] = currentGeneration + 1
         }
         isSceneInBackground = false
@@ -5058,7 +5089,8 @@ final class AppContainer: ObservableObject {
             }
         }
         guard isCurrentConnection() else {
-            return TmuxResolution(availability: .unavailable(reason: "Session disconnected"), executable: nil)
+            return TmuxResolution(
+                availability: .unavailable(reason: "Session disconnected"), executable: nil)
         }
 
         // Mosh already has a live command-capable session and historically
@@ -5070,7 +5102,10 @@ final class AppContainer: ObservableObject {
             if let configured, !configured.isEmpty {
                 guard (try? TmuxControl(executable: configured)) != nil else {
                     return TmuxResolution(
-                        availability: .unavailable(reason: "Configured tmux executable path is invalid. Use an absolute path without whitespace or shell characters."),
+                        availability: .unavailable(
+                            reason:
+                                "Configured tmux executable path is invalid. Use an absolute path without whitespace or shell characters."
+                        ),
                         executable: nil
                     )
                 }
@@ -5086,10 +5121,14 @@ final class AppContainer: ObservableObject {
         }
 
         if let configured = host.tmuxPreferences.executablePath,
-           !configured.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            !configured.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
             guard (try? TmuxControl(executable: configured)) != nil else {
                 return TmuxResolution(
-                    availability: .unavailable(reason: "Configured tmux executable path is invalid. Use an absolute path without whitespace or shell characters."),
+                    availability: .unavailable(
+                        reason:
+                            "Configured tmux executable path is invalid. Use an absolute path without whitespace or shell characters."
+                    ),
                     executable: nil
                 )
             }
@@ -5098,13 +5137,17 @@ final class AppContainer: ObservableObject {
                     TmuxCommand.probe(executable: configured), timeout: 5.0
                 )
                 guard isCurrentConnection() else {
-                    return TmuxResolution(availability: .unavailable(reason: "Session disconnected"), executable: nil)
+                    return TmuxResolution(
+                        availability: .unavailable(reason: "Session disconnected"), executable: nil)
                 }
                 guard result.isSuccess else {
                     let detail = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
                     let suffix = detail.isEmpty ? "exit code \(result.exitCode)" : detail
                     return TmuxResolution(
-                        availability: .unavailable(reason: "Configured tmux executable \(configured) could not be run (\(suffix)). Verify the path and permissions."),
+                        availability: .unavailable(
+                            reason:
+                                "Configured tmux executable \(configured) could not be run (\(suffix)). Verify the path and permissions."
+                        ),
                         executable: nil
                     )
                 }
@@ -5125,7 +5168,8 @@ final class AppContainer: ObservableObject {
                 TmuxCommand.probe(), timeout: 5.0
             )
             guard isCurrentConnection() else {
-                return TmuxResolution(availability: .unavailable(reason: "Session disconnected"), executable: nil)
+                return TmuxResolution(
+                    availability: .unavailable(reason: "Session disconnected"), executable: nil)
             }
             if direct.isSuccess {
                 let availability = TmuxAvailability.parse(result: direct)
@@ -5138,12 +5182,14 @@ final class AppContainer: ObservableObject {
                 let availability = TmuxAvailability.parse(result: direct)
                 if case .unavailable(let reason) = availability {
                     return TmuxResolution(
-                        availability: .unavailable(reason: "Tmux probe failed (exit code \(direct.exitCode)): \(reason)"),
+                        availability: .unavailable(
+                            reason: "Tmux probe failed (exit code \(direct.exitCode)): \(reason)"),
                         executable: nil
                     )
                 }
                 return TmuxResolution(
-                    availability: .unavailable(reason: "Tmux probe failed with exit code \(direct.exitCode)."),
+                    availability: .unavailable(
+                        reason: "Tmux probe failed with exit code \(direct.exitCode)."),
                     executable: nil
                 )
             }
@@ -5158,21 +5204,28 @@ final class AppContainer: ObservableObject {
                 TmuxExecutableDiscovery.loginPathCommand, timeout: 5.0
             )
             guard isCurrentConnection() else {
-                return TmuxResolution(availability: .unavailable(reason: "Session disconnected"), executable: nil)
+                return TmuxResolution(
+                    availability: .unavailable(reason: "Session disconnected"), executable: nil)
             }
-            guard let discoveredPath = TmuxExecutableDiscovery.parseExecutablePath(
-                result: discovery
-            ) else {
+            guard
+                let discoveredPath = TmuxExecutableDiscovery.parseExecutablePath(
+                    result: discovery
+                )
+            else {
                 return TmuxResolution(
                     availability: .unavailable(
-                        reason: "Tmux was not found in the SSH command PATH or the remote login PATH. Install tmux or configure its absolute executable path in host settings."
+                        reason:
+                            "Tmux was not found in the SSH command PATH or the remote login PATH. Install tmux or configure its absolute executable path in host settings."
                     ),
                     executable: nil
                 )
             }
             guard (try? TmuxControl(executable: discoveredPath)) != nil else {
                 return TmuxResolution(
-                    availability: .unavailable(reason: "The remote login shell reported an unsafe tmux path. Configure a trusted absolute executable path in host settings."),
+                    availability: .unavailable(
+                        reason:
+                            "The remote login shell reported an unsafe tmux path. Configure a trusted absolute executable path in host settings."
+                    ),
                     executable: nil
                 )
             }
@@ -5180,13 +5233,17 @@ final class AppContainer: ObservableObject {
                 TmuxCommand.probe(executable: discoveredPath), timeout: 5.0
             )
             guard isCurrentConnection() else {
-                return TmuxResolution(availability: .unavailable(reason: "Session disconnected"), executable: nil)
+                return TmuxResolution(
+                    availability: .unavailable(reason: "Session disconnected"), executable: nil)
             }
             guard result.isSuccess else {
                 let detail = result.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
                 let suffix = detail.isEmpty ? "exit code \(result.exitCode)" : detail
                 return TmuxResolution(
-                    availability: .unavailable(reason: "Tmux was found at \(discoveredPath), but its version probe failed (\(suffix)). Check executable permissions."),
+                    availability: .unavailable(
+                        reason:
+                            "Tmux was found at \(discoveredPath), but its version probe failed (\(suffix)). Check executable permissions."
+                    ),
                     executable: nil
                 )
             }
@@ -5201,7 +5258,6 @@ final class AppContainer: ObservableObject {
             )
         }
     }
-
 
     @discardableResult
     private func handleTmuxTarget(
@@ -5221,8 +5277,9 @@ final class AppContainer: ObservableObject {
         let resolution = await resolveTmuxExecutable(
             using: executor, host: host, connection: connectionObject
         )
-        guard isCurrentRuntimeConnection(
-            sessionID: session.id, runtime: runtime, connection: connection)
+        guard
+            isCurrentRuntimeConnection(
+                sessionID: session.id, runtime: runtime, connection: connection)
         else { return false }
         guard resolution.isAvailable, let executable = resolution.executable else {
             if selectedSessionID == session.id {
@@ -5238,8 +5295,9 @@ final class AppContainer: ObservableObject {
             do {
                 let check = try await executor.executeCommand(
                     TmuxCommand.hasSession(id: trimmed, executable: executable), timeout: 5.0)
-                guard isCurrentRuntimeConnection(
-                    sessionID: session.id, runtime: runtime, connection: connection)
+                guard
+                    isCurrentRuntimeConnection(
+                        sessionID: session.id, runtime: runtime, connection: connection)
                 else { return false }
                 guard check.isSuccess else {
                     tmuxTargetsBySessionID[session.id] = nil
@@ -5251,8 +5309,9 @@ final class AppContainer: ObservableObject {
                     return false
                 }
             } catch {
-                guard isCurrentRuntimeConnection(
-                    sessionID: session.id, runtime: runtime, connection: connection)
+                guard
+                    isCurrentRuntimeConnection(
+                        sessionID: session.id, runtime: runtime, connection: connection)
                 else { return false }
                 tmuxTargetsBySessionID[session.id] = nil
                 if selectedSessionID == session.id {
@@ -5267,9 +5326,11 @@ final class AppContainer: ObservableObject {
             // A remembered name may be attached only if it already exists. Never
             // create a session during restoration.
             guard let executor = connection as? SSHCommandExecuting else { return false }
-            let result = try? await executor.executeCommand(TmuxCommand.listSessions(executable: executable), timeout: 5.0)
-            guard isCurrentRuntimeConnection(
-                sessionID: session.id, runtime: runtime, connection: connection),
+            let result = try? await executor.executeCommand(
+                TmuxCommand.listSessions(executable: executable), timeout: 5.0)
+            guard
+                isCurrentRuntimeConnection(
+                    sessionID: session.id, runtime: runtime, connection: connection),
                 let result,
                 result.isSuccess,
                 let match = try? TmuxListSessionsParser.parse(result.stdout).first(where: {
@@ -5289,7 +5350,8 @@ final class AppContainer: ObservableObject {
         let command: String
         do {
             let validatedID = try TmuxSessionID(targetID)
-            command = try TmuxControl(executable: executable).command(for: .tmux(.attachSession(validatedID)))
+            command = try TmuxControl(executable: executable).command(
+                for: .tmux(.attachSession(validatedID)))
         } catch {
             if selectedSessionID == session.id { tmuxError = error.localizedDescription }
             return false
@@ -5331,7 +5393,8 @@ final class AppContainer: ObservableObject {
             return tmuxAvailability
         }
         guard let currentSession = activeSession, currentSession.state == .connected,
-              let executor = connection as? SSHCommandExecuting else {
+            let executor = connection as? SSHCommandExecuting
+        else {
             let avail = TmuxAvailability.unavailable(reason: "Not connected")
             if activeSession == nil || activeSession?.state != .connected {
                 tmuxAvailability = avail
@@ -5349,9 +5412,10 @@ final class AppContainer: ObservableObject {
             using: executor, host: host, connection: connObj
         )
         guard activeSession?.id == sessionID,
-              activeSession?.state == .connected,
-              !isExplicitDisconnect,
-              (connection as AnyObject) === connObj else {
+            activeSession?.state == .connected,
+            !isExplicitDisconnect,
+            (connection as AnyObject) === connObj
+        else {
             return .unavailable(reason: "Session disconnected")
         }
         tmuxAvailability = resolution.availability
@@ -5737,7 +5801,8 @@ final class AppContainer: ObservableObject {
 
         let cmd: String
         do {
-            cmd = try TmuxControl(executable: executable).command(for: .tmux(.attachSession(validatedID)))
+            cmd = try TmuxControl(executable: executable).command(
+                for: .tmux(.attachSession(validatedID)))
         } catch {
             tmuxError = error.localizedDescription
             return false
@@ -6167,7 +6232,8 @@ final class AppContainer: ObservableObject {
         runtime.herdr.error = nil
         runtime.herdr.actionError = nil
         runtime.herdr.splittingPaneIDs = []
-        herdrNotificationDetector.reset(sessionID: runtime.session.id, herdrSessionName: selectedName)
+        herdrNotificationDetector.reset(
+            sessionID: runtime.session.id, herdrSessionName: selectedName)
         projectHerdrState(from: runtime)
         let preservedTarget: LastUsedMultiplexerTarget? = {
             if let existing = restorationTarget(for: runtime) {
@@ -6430,18 +6496,19 @@ final class AppContainer: ObservableObject {
         await refreshHerdrState(for: runtime)
     }
 
+    @discardableResult
     private func refreshHerdrState(
         for runtime: SessionRuntime, expectedContext: HerdrOperationContext? = nil
-    ) async {
+    ) async -> Bool {
         guard runtime.session.state == .connected,
             !isExplicitDisconnect(for: runtime.session.id),
             let executor = runtime.connection as? SSHCommandExecuting,
             !(runtime.connection is any MoshSessionControlling)
-        else { return }
+        else { return false }
         let context = expectedContext ?? captureHerdrOperationContext(for: runtime)
         guard context.sessionID == runtime.session.id,
             isCurrentHerdrOperation(context, requireSelected: false)
-        else { return }
+        else { return false }
         let sessionID = runtime.session.id
         runtime.herdr.refreshGeneration += 1
         let refreshGeneration = runtime.herdr.refreshGeneration
@@ -6459,58 +6526,53 @@ final class AppContainer: ObservableObject {
             let resolution = await resolveHerdrExecutable(
                 using: executor, context: context, requireSelected: false,
                 refreshGeneration: refreshGeneration)
-            guard !Task.isCancelled, !resolution.cancelled else { return }
+            guard !Task.isCancelled, !resolution.cancelled else { return false }
             guard isCurrentHerdrOperation(context, requireSelected: false),
                 runtime.herdr.refreshGeneration == refreshGeneration
-            else { return }
+            else { return false }
             runtime.herdr.availability = resolution.availability
             guard resolution.isAvailable, let executable = resolution.executable else {
-                runtime.herdr.workspaces = []
                 runtime.herdr.error = nil
                 stopHerdrPolling(for: runtime)
                 if selectedSessionID == sessionID { projectHerdrState(from: runtime) }
-                return
+                return false
             }
             let workspacesCmd = try validatedHerdrCommand(
                 .workspaceList(), context: context, executable: executable)
             let workspacesResult = try await executor.executeCommand(
                 workspacesCmd,
                 timeout: 5.0)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else { return false }
             guard isCurrentHerdrOperation(context, requireSelected: false),
                 runtime.herdr.refreshGeneration == refreshGeneration
-            else { return }
+            else { return false }
             guard workspacesResult.isSuccess else {
-                runtime.herdr.workspaces = []
-                runtime.herdr.error = workspacesResult.stderr.trimmingCharacters(
-                    in: .whitespacesAndNewlines)
+                runtime.herdr.error = "Could not refresh this Herdr target."
                 if selectedSessionID == sessionID { projectHerdrState(from: runtime) }
-                return
+                return false
             }
             let workspaces = try HerdrOutputParser.parseWorkspaces(from: workspacesResult.stdout)
             guard isCurrentHerdrOperation(context, requireSelected: false),
                 runtime.herdr.refreshGeneration == refreshGeneration
-            else { return }
+            else { return false }
             let panesCmd = try validatedHerdrCommand(
                 .paneList(), context: context, executable: executable)
             let panesResult = try await executor.executeCommand(
                 panesCmd,
                 timeout: 5.0)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled else { return false }
             guard isCurrentHerdrOperation(context, requireSelected: false),
                 runtime.herdr.refreshGeneration == refreshGeneration
-            else { return }
+            else { return false }
             guard panesResult.isSuccess else {
-                runtime.herdr.workspaces = []
-                runtime.herdr.error = panesResult.stderr.trimmingCharacters(
-                    in: .whitespacesAndNewlines)
+                runtime.herdr.error = "Could not refresh this Herdr target."
                 if selectedSessionID == sessionID { projectHerdrState(from: runtime) }
-                return
+                return false
             }
             let panes = try HerdrOutputParser.parsePanes(from: panesResult.stdout)
             guard isCurrentHerdrOperation(context, requireSelected: false),
                 runtime.herdr.refreshGeneration == refreshGeneration
-            else { return }
+            else { return false }
             let panesByWorkspace = Dictionary(grouping: panes) { $0.workspaceID }
             let mergedWorkspaces = workspaces.map { workspace in
                 var projection = workspace
@@ -6521,32 +6583,34 @@ final class AppContainer: ObservableObject {
             runtime.herdr.error = nil
             if selectedSessionID == sessionID { projectHerdrState(from: runtime) }
             await processHerdrWorkspacesUpdate(mergedWorkspaces, for: runtime, context: context)
+            guard !Task.isCancelled,
+                isCurrentHerdrOperation(context, requireSelected: false),
+                runtime.herdr.refreshGeneration == refreshGeneration
+            else { return false }
+            return true
         } catch let parseError as HerdrParseError {
             guard !isHerdrCancellation(parseError),
                 isCurrentHerdrOperation(context, requireSelected: false),
                 runtime.herdr.refreshGeneration == refreshGeneration
-            else { return }
-            runtime.herdr.workspaces = []
-            runtime.herdr.error = parseError.localizedDescription
-        } catch let identifierError as MultiplexerControlError {
+            else { return false }
+            runtime.herdr.error = "Could not refresh this Herdr target."
+        } catch is MultiplexerControlError {
             guard isCurrentHerdrOperation(context, requireSelected: false),
                 runtime.herdr.refreshGeneration == refreshGeneration
-            else { return }
-            runtime.herdr.workspaces = []
-            runtime.herdr.error = identifierError.localizedDescription
+            else { return false }
+            runtime.herdr.error = "Could not refresh this Herdr target."
             stopHerdrPolling(for: runtime)
         } catch {
             guard !isHerdrCancellation(error),
                 isCurrentHerdrOperation(context, requireSelected: false),
                 runtime.herdr.refreshGeneration == refreshGeneration
-            else { return }
-            runtime.herdr.availability = .unavailable(reason: error.localizedDescription)
-            runtime.herdr.workspaces = []
-            runtime.herdr.error = nil
+            else { return false }
+            runtime.herdr.error = "Could not refresh this Herdr target."
             stopHerdrPolling(for: runtime)
         }
-        guard isCurrentHerdrOperation(context, requireSelected: false) else { return }
+        guard isCurrentHerdrOperation(context, requireSelected: false) else { return false }
         if selectedSessionID == sessionID { projectHerdrState(from: runtime) }
+        return false
     }
 
     private func stopHerdrPolling(for runtime: SessionRuntime) {
@@ -7094,6 +7158,81 @@ final class AppContainer: ObservableObject {
         unreadHerdrNotifications.filter { $0.key.sessionID == sessionID }
     }
 
+    var herdrInboxSummary: (count: Int, hasBlocked: Bool) {
+        var keys = Set<HerdrNotificationKey>()
+        var hasBlocked = false
+        for runtime in sessionRuntimes.values where runtime.session.state == .connected {
+            guard !isExplicitDisconnect(for: runtime.session.id) else { continue }
+            for workspace in runtime.herdr.workspaces {
+                for pane in workspace.panes {
+                    guard let kind = HerdrNotificationKind(agentState: pane.agentState) else {
+                        continue
+                    }
+                    keys.insert(
+                        HerdrNotificationKey(
+                            sessionID: runtime.session.id,
+                            herdrSessionName: runtime.herdr.sessionName,
+                            workspaceID: workspace.id,
+                            paneID: pane.id
+                        ))
+                    hasBlocked = hasBlocked || kind == .blocked
+                }
+            }
+        }
+        return (keys.count, hasBlocked)
+    }
+
+    var herdrInboxItems: [HerdrInboxItem] {
+        var itemsByKey: [HerdrNotificationKey: HerdrInboxItem] = [:]
+        for runtime in sessionRuntimes.values where runtime.session.state == .connected {
+            guard !isExplicitDisconnect(for: runtime.session.id) else { continue }
+            for workspace in runtime.herdr.workspaces {
+                for pane in workspace.panes {
+                    guard let kind = HerdrNotificationKind(agentState: pane.agentState) else {
+                        continue
+                    }
+                    let key = HerdrNotificationKey(
+                        sessionID: runtime.session.id,
+                        herdrSessionName: runtime.herdr.sessionName,
+                        workspaceID: workspace.id,
+                        paneID: pane.id
+                    )
+                    let event = unreadHerdrNotifications.first { $0.key == key }
+                    itemsByKey[key] = HerdrInboxItem(
+                        key: key,
+                        kind: kind,
+                        hostName: event?.hostName
+                            ?? safeHerdrInboxLabel(
+                                runtime.host.name, redactor: runtime.redactor, fallback: "SSH Host"
+                            ),
+                        workspaceLabel: event?.workspaceLabel
+                            ?? safeHerdrInboxLabel(
+                                workspace.label, redactor: runtime.redactor, fallback: "Workspace"
+                            ),
+                        paneLabel: event?.paneLabel
+                            ?? safeHerdrInboxLabel(
+                                pane.label, redactor: runtime.redactor, fallback: "Agent"
+                            ),
+                        timestamp: event?.timestamp ?? herdrActionableTimestamps[key]
+                            ?? pane.lastActivity ?? .distantPast,
+                        isUnread: event != nil
+                    )
+                }
+            }
+        }
+        return itemsByKey.values.sorted {
+            if $0.kind != $1.kind { return $0.kind == .blocked }
+            if $0.timestamp != $1.timestamp { return $0.timestamp > $1.timestamp }
+            return $0.key.stableIdentifier < $1.key.stableIdentifier
+        }
+    }
+
+    private func safeHerdrInboxLabel(
+        _ raw: String, redactor: Redactor, fallback: String
+    ) -> String {
+        HerdrNotificationDetector.sanitize(raw, redactor: redactor, fallback: fallback)
+    }
+
     func consumePendingHerdrNavigationTarget() {
         pendingHerdrNavigationTarget = nil
     }
@@ -7126,46 +7265,183 @@ final class AppContainer: ObservableObject {
 
     @discardableResult
     func handleHerdrNotificationTap(_ key: HerdrNotificationKey) async -> Bool {
+        await routeHerdrInboxTarget(key) == .opened
+    }
+
+    func routeHerdrInboxTarget(_ key: HerdrNotificationKey) async -> HerdrInboxRouteResult {
+        herdrInboxRoutingGeneration &+= 1
+        let routingGeneration = herdrInboxRoutingGeneration
         guard let runtime = sessionRuntimes[key.sessionID],
             runtime.session.state == .connected,
             !isExplicitDisconnect(for: key.sessionID)
+        else { return .missing }
+
+        let connectionIdentity = ObjectIdentifier(runtime.connection as AnyObject)
+        let context = captureHerdrOperationContext(for: runtime)
+        let refreshGeneration = runtime.herdr.refreshGeneration
+        if let demoConnection = runtime.connection as? DemoSSHConnection {
+            await demoConnection.prepareInboxTargetForRoute()
+        }
+        guard !Task.isCancelled else { return .cancelled }
+        let lookup = await lookupHerdrInboxTarget(key, runtime: runtime, context: context)
+        guard
+            isCurrentHerdrInboxRoute(
+                key, runtime: runtime, connectionIdentity: connectionIdentity,
+                generation: routingGeneration, requireSelected: false
+            ), isCurrentHerdrOperation(context, requireSelected: false)
         else {
-            return false
+            if Task.isCancelled { return .cancelled }
+            return .superseded
+        }
+        guard runtime.herdr.refreshGeneration == refreshGeneration else { return .superseded }
+
+        let sessions: [HerdrSessionDescriptor]
+        let workspaces: [HerdrWorkspace]
+        switch lookup {
+        case .found(let foundSessions, let foundWorkspaces):
+            sessions = foundSessions
+            workspaces = foundWorkspaces
+        case .missing(let foundSessions, let foundWorkspaces):
+            guard context.herdrSessionName == key.herdrSessionName,
+                runtime.herdr.sessionName == key.herdrSessionName
+            else { return .missing }
+            runtime.herdr.sessions = foundSessions
+            runtime.herdr.workspaces = foundWorkspaces
+            runtime.herdr.error = nil
+            if selectedSessionID == runtime.session.id { projectHerdrState(from: runtime) }
+            return .missing
+        case .failed:
+            return .failed
         }
 
-        if selectedSessionID != key.sessionID {
-            await selectSessionAndBindAuxiliary(id: key.sessionID)
-        }
-
-        guard let currentRuntime = sessionRuntimes[key.sessionID],
-            currentRuntime === runtime,
-            currentRuntime.session.state == .connected,
-            !isExplicitDisconnect(for: key.sessionID)
+        guard
+            workspaces.first(where: { $0.id == key.workspaceID })?.panes.contains(where: {
+                $0.id == key.paneID
+            }) == true
+        else { return .missing }
+        guard
+            isCurrentHerdrInboxRoute(
+                key, runtime: runtime, connectionIdentity: connectionIdentity,
+                generation: routingGeneration, requireSelected: false
+            ), isCurrentHerdrOperation(context, requireSelected: false)
         else {
-            return false
+            if Task.isCancelled { return .cancelled }
+            return .superseded
         }
 
-        if currentRuntime.herdr.sessionName != key.herdrSessionName {
-            if let targetSessionName = key.herdrSessionName,
-                !currentRuntime.herdr.sessions.contains(where: { $0.name == targetSessionName })
-            {
-                _ = await listHerdrSessions()
-            }
-            guard await selectHerdrSession(name: key.herdrSessionName) else {
-                return false
-            }
-        } else if currentRuntime.herdr.workspaces.isEmpty {
-            await refreshHerdrState(for: currentRuntime)
+        // The last validation and all route-state changes are one MainActor turn.
+        if selectedSessionID != key.sessionID { selectSession(id: key.sessionID) }
+        if runtime.herdr.sessionName != key.herdrSessionName {
+            runtime.herdr.sessionName = key.herdrSessionName
+            advanceHerdrContext(for: runtime)
+            runtime.herdr.splittingPaneIDs = []
+            herdrNotificationDetector.reset(
+                sessionID: runtime.session.id, herdrSessionName: key.herdrSessionName)
         }
-
-        if currentRuntime.herdr.workspaces.contains(where: { $0.id == key.workspaceID }) {
-            _ = await selectHerdrWorkspace(id: key.workspaceID, focusRemotely: false)
-        }
-
+        runtime.herdr.sessions = sessions
+        runtime.herdr.workspaces = workspaces
+        runtime.herdr.activeWorkspaceID = key.workspaceID
+        runtime.herdr.error = nil
+        runtime.herdr.actionError = nil
         acknowledgeHerdrNotifications(for: key)
         focusedHerdrPaneKey = key
         pendingHerdrNavigationTarget = key
-        return true
+        projectHerdrState(from: runtime)
+        restorationTargetsBySessionID[runtime.session.id] = LiveSessionRestorationTarget(
+            hostID: runtime.host.id,
+            target: LastUsedMultiplexerTarget.herdrTarget(key.workspaceID),
+            herdrSessionName: key.herdrSessionName
+        )
+        let metadata = restorationMetadata(
+            hostID: runtime.host.id,
+            sessionID: runtime.session.id,
+            target: LastUsedMultiplexerTarget.herdrTarget(key.workspaceID),
+            herdrSessionName: key.herdrSessionName
+        )
+        await saveRestorationMetadata(metadata)
+        await rebindAuxiliaryResourcesIfNeeded()
+        return .opened
+    }
+
+    private func lookupHerdrInboxTarget(
+        _ key: HerdrNotificationKey,
+        runtime: SessionRuntime,
+        context: HerdrOperationContext
+    ) async -> HerdrInboxTargetLookup {
+        guard let executor = runtime.connection as? SSHCommandExecuting,
+            key.herdrSessionName.map(HerdrTargetContext.isSafeSessionName) ?? true
+        else { return .failed }
+        let generation = runtime.herdr.refreshGeneration
+        let resolution = await resolveHerdrExecutable(
+            using: executor, context: context, requireSelected: false)
+        guard !resolution.cancelled, resolution.isAvailable, let executable = resolution.executable,
+            isCurrentHerdrOperation(context, requireSelected: false),
+            runtime.herdr.refreshGeneration == generation
+        else { return .failed }
+        do {
+            let targetContext = HerdrTargetContext(
+                sshSessionID: key.sessionID, herdrSessionName: key.herdrSessionName)
+            let sessionResult = try await executor.executeCommand(
+                HerdrCommand.sessionList.renderedCommand(executable: executable), timeout: 5.0)
+            guard isCurrentHerdrOperation(context, requireSelected: false),
+                runtime.herdr.refreshGeneration == generation
+            else { return .failed }
+            guard sessionResult.isSuccess else { return .failed }
+            let sessions = try HerdrOutputParser.parseSessions(from: sessionResult.stdout)
+            if let name = key.herdrSessionName,
+                !sessions.contains(where: { $0.name == name })
+            {
+                return .missing(sessions: sessions, workspaces: [])
+            }
+
+            let workspaceCommand = try HerdrCommand.workspaceList().validatedCommand(
+                for: targetContext, executable: executable)
+            let workspaceResult = try await executor.executeCommand(workspaceCommand, timeout: 5.0)
+            guard isCurrentHerdrOperation(context, requireSelected: false),
+                runtime.herdr.refreshGeneration == generation
+            else { return .failed }
+            guard workspaceResult.isSuccess else { return .failed }
+            let workspaces = try HerdrOutputParser.parseWorkspaces(from: workspaceResult.stdout)
+            let paneCommand = try HerdrCommand.paneList().validatedCommand(
+                for: targetContext, executable: executable)
+            let paneResult = try await executor.executeCommand(paneCommand, timeout: 5.0)
+            guard isCurrentHerdrOperation(context, requireSelected: false),
+                runtime.herdr.refreshGeneration == generation
+            else { return .failed }
+            guard paneResult.isSuccess else { return .failed }
+            let panes = try HerdrOutputParser.parsePanes(from: paneResult.stdout)
+            let panesByWorkspace = Dictionary(grouping: panes) { $0.workspaceID }
+            let merged = workspaces.map { workspace in
+                var projection = workspace
+                projection.panes = panesByWorkspace[workspace.id] ?? []
+                return projection
+            }
+            guard
+                merged.contains(where: { $0.id == key.workspaceID })
+                    && panes.contains(where: {
+                        $0.workspaceID == key.workspaceID && $0.id == key.paneID
+                    })
+            else { return .missing(sessions: sessions, workspaces: merged) }
+            return .found(sessions: sessions, workspaces: merged)
+        } catch {
+            return .failed
+        }
+    }
+
+    private func isCurrentHerdrInboxRoute(
+        _ key: HerdrNotificationKey,
+        runtime: SessionRuntime,
+        connectionIdentity: ObjectIdentifier,
+        generation: Int,
+        requireSelected: Bool = true
+    ) -> Bool {
+        !Task.isCancelled
+            && herdrInboxRoutingGeneration == generation
+            && (!requireSelected || selectedSessionID == key.sessionID)
+            && sessionRuntimes[key.sessionID] === runtime
+            && runtime.session.state == .connected
+            && !isExplicitDisconnect(for: key.sessionID)
+            && ObjectIdentifier(runtime.connection as AnyObject) == connectionIdentity
     }
 
     private func processHerdrWorkspacesUpdate(
@@ -7175,9 +7451,45 @@ final class AppContainer: ObservableObject {
     ) async {
         guard isCurrentHerdrOperation(context, requireSelected: false) else { return }
 
+        let currentKeys = Set(
+            workspaces.flatMap { workspace in
+                workspace.panes.map {
+                    HerdrNotificationKey(
+                        sessionID: runtime.session.id,
+                        herdrSessionName: context.herdrSessionName,
+                        workspaceID: workspace.id,
+                        paneID: $0.id
+                    )
+                }
+            })
+        herdrActionableTimestamps = herdrActionableTimestamps.filter { key, _ in
+            key.sessionID != runtime.session.id
+                || key.herdrSessionName != context.herdrSessionName
+                || currentKeys.contains(key)
+        }
+
+        let observedAt = nextHerdrActionableTimestamp()
+        for workspace in workspaces {
+            for pane in workspace.panes
+            where HerdrNotificationKind(agentState: pane.agentState) != nil
+                && pane.lastActivity == nil
+            {
+                let key = HerdrNotificationKey(
+                    sessionID: runtime.session.id,
+                    herdrSessionName: context.herdrSessionName,
+                    workspaceID: workspace.id,
+                    paneID: pane.id
+                )
+                if herdrActionableTimestamps[key] == nil {
+                    herdrActionableTimestamps[key] = observedAt
+                }
+            }
+        }
+
         // Clear unread indicators for panes that have returned to idle or working.
         for workspace in workspaces {
-            for pane in workspace.panes where HerdrNotificationKind(agentState: pane.agentState) == nil {
+            for pane in workspace.panes
+            where HerdrNotificationKind(agentState: pane.agentState) == nil {
                 let key = HerdrNotificationKey(
                     sessionID: runtime.session.id,
                     herdrSessionName: context.herdrSessionName,
@@ -7185,6 +7497,7 @@ final class AppContainer: ObservableObject {
                     paneID: pane.id
                 )
                 unreadHerdrNotifications.removeAll { $0.key == key }
+                herdrActionableTimestamps.removeValue(forKey: key)
             }
         }
 
@@ -7193,9 +7506,15 @@ final class AppContainer: ObservableObject {
             hostName: runtime.host.name,
             herdrSessionName: context.herdrSessionName,
             workspaces: workspaces,
-            redactor: runtime.redactor
+            redactor: runtime.redactor,
+            timestamp: observedAt
         )
         await handleEmittedHerdrNotifications(events)
+    }
+
+    private func nextHerdrActionableTimestamp() -> Date {
+        let latest = herdrActionableTimestamps.values.max() ?? .distantPast
+        return max(Date(), latest.addingTimeInterval(0.001))
     }
 
     private func processHerdrPaneStateUpdate(
@@ -7205,9 +7524,10 @@ final class AppContainer: ObservableObject {
         context: HerdrOperationContext
     ) async {
         guard isCurrentHerdrOperation(context, requireSelected: false) else { return }
-        guard let workspace = runtime.herdr.workspaces.first(where: { ws in
-            ws.panes.contains(where: { $0.id == paneID })
-        }),
+        guard
+            let workspace = runtime.herdr.workspaces.first(where: { ws in
+                ws.panes.contains(where: { $0.id == paneID })
+            }),
             let existingPane = workspace.panes.first(where: { $0.id == paneID })
         else { return }
 
@@ -7229,7 +7549,8 @@ final class AppContainer: ObservableObject {
             workspaceID: workspace.id,
             workspaceLabel: workspace.label,
             pane: updatedPane,
-            redactor: runtime.redactor
+            redactor: runtime.redactor,
+            timestamp: nextHerdrActionableTimestamp()
         ) {
             await handleEmittedHerdrNotifications([event])
         }
@@ -7238,6 +7559,7 @@ final class AppContainer: ObservableObject {
     private func handleEmittedHerdrNotifications(_ events: [HerdrNotificationEvent]) async {
         guard !events.isEmpty else { return }
         for event in events {
+            herdrActionableTimestamps[event.key] = event.timestamp
             unreadHerdrNotifications.removeAll { $0.key == event.key }
             unreadHerdrNotifications.insert(event, at: 0)
         }
@@ -7248,11 +7570,15 @@ final class AppContainer: ObservableObject {
         for event in events {
             await herdrNotificationDeliverer.deliver(event)
         }
-        herdrNotificationAuthorizationStatus = await herdrNotificationDeliverer.authorizationStatus()
+        herdrNotificationAuthorizationStatus =
+            await herdrNotificationDeliverer.authorizationStatus()
     }
 
     private func clearHerdrNotificationState(for sessionID: UUID) {
         herdrNotificationDetector.reset(sessionID: sessionID)
+        herdrActionableTimestamps = herdrActionableTimestamps.filter {
+            $0.key.sessionID != sessionID
+        }
         unreadHerdrNotifications.removeAll { $0.key.sessionID == sessionID }
         if pendingHerdrNavigationTarget?.sessionID == sessionID {
             pendingHerdrNavigationTarget = nil
@@ -7601,7 +7927,8 @@ final class AppContainer: ObservableObject {
         if let ownerID = selectedSessionID,
             let previous,
             let ownerRepository = sftpRepositories[ownerID],
-            ObjectIdentifier(ownerRepository as AnyObject) == ObjectIdentifier(previous as AnyObject)
+            ObjectIdentifier(ownerRepository as AnyObject)
+                == ObjectIdentifier(previous as AnyObject)
         {
             sftpRepositories.removeValue(forKey: ownerID)
         }
@@ -9389,13 +9716,13 @@ final class AppContainer: ObservableObject {
                 continue
             }
             do {
-            let gate = forwardingManagerGate(for: manager)
-            guard
-                let session = try await gate.run(
-                    generation: managerGeneration,
-                    operation: { try await manager.startForwarding(rule: rule) }
-                )
-            else { break }
+                let gate = forwardingManagerGate(for: manager)
+                guard
+                    let session = try await gate.run(
+                        generation: managerGeneration,
+                        operation: { try await manager.startForwarding(rule: rule) }
+                    )
+                else { break }
 
                 guard isCurrentForwardingOperation(ownerContext, manager: manager) else {
                     // A non-cooperative manager may complete after selection
@@ -9920,7 +10247,9 @@ final class AppContainer: ObservableObject {
                 loadAverage: (0.21, 0.15, 0.10),
                 uptimeSeconds: 388800
             )
-            latestTelemetry[(selectedSessionRuntime?.host.id == host.id ? selectedSessionID : nil) ?? host.id] = demo
+            latestTelemetry[
+                (selectedSessionRuntime?.host.id == host.id ? selectedSessionID : nil) ?? host.id] =
+                demo
             return
         }
 
@@ -9948,7 +10277,9 @@ final class AppContainer: ObservableObject {
                 loadAverage: (0.21, 0.15, 0.10),
                 uptimeSeconds: 388800
             )
-            latestTelemetry[(selectedSessionRuntime?.host.id == host.id ? selectedSessionID : nil) ?? host.id] = demo
+            latestTelemetry[
+                (selectedSessionRuntime?.host.id == host.id ? selectedSessionID : nil) ?? host.id] =
+                demo
             return
         }
 
