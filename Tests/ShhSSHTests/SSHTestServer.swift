@@ -167,6 +167,10 @@ final class TestServerChildHandler: ChannelDuplexHandler, @unchecked Sendable {
             let resizeEcho = SSHChannelData(type: .channel, data: .byteBuffer(buffer))
             context.channel.writeAndFlush(resizeEcho, promise: nil)
 
+        case let subsystem as SSHChannelRequestEvent.SubsystemRequest:
+            guard subsystem.subsystem == "sftp" else { return }
+            if subsystem.wantReply { context.channel.triggerUserOutboundEvent(ChannelSuccessEvent(), promise: nil) }
+
         case let exec as SSHChannelRequestEvent.ExecRequest:
             server.handleExec(request: exec, channel: context.channel)
 
@@ -176,6 +180,7 @@ final class TestServerChildHandler: ChannelDuplexHandler, @unchecked Sendable {
     }
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        guard server?.suppressSFTPVersion != true else { return }
         let channelData = self.unwrapInboundIn(data)
         guard case .byteBuffer(var buffer) = channelData.data else { return }
         let bytes = buffer.readBytes(length: buffer.readableBytes) ?? []
@@ -304,11 +309,16 @@ final class SSHTestServer: @unchecked Sendable {
         globalRequestDelegate?.requestCount ?? 0
     }
 
+    var activeChannelCount: Int {
+        lock.withLock { childChannels.filter(\.isActive).count }
+    }
+
     var execMode: TestServerExecMode = .normal
     var execDelay: TimeInterval? = nil
     var execHandler: (@Sendable (String) -> SSHCommandTestResponse)? = nil
     var rejectTCPForwardingRequests = false
     var suppressTCPForwardingResponses = false
+    var suppressSFTPVersion = false
 
     private var herdrWorkspaces: [HerdrWorkspace] = SSHTestServer.defaultHerdrWorkspaces()
     private var herdrPaneOutputs: [String: String] = SSHTestServer.defaultHerdrOutputs()

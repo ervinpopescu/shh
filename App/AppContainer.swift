@@ -660,6 +660,10 @@ final class AppContainer: ObservableObject {
         return sessionRuntimes[id]
     }
 
+    var activeSSHRoute: SSHFallbackEndpoint? {
+        selectedSessionRuntime?.connection.activeRoute
+    }
+
     private var sessionRuntime: SessionRuntime? {
         selectedSessionRuntime
     }
@@ -1921,6 +1925,8 @@ final class AppContainer: ObservableObject {
             return "Connection refused: host key has changed."
         case .hostKeyApprovalRequired:
             return "Host key approval required."
+        case .fallbackHostKeyMismatch:
+            return "Fallback server identity did not match the primary host."
         case .remoteFailure:
             return "Connection failed."
         }
@@ -4910,26 +4916,15 @@ final class AppContainer: ObservableObject {
 
         // The legacy default target is intentionally ignored. Automatic attachment
         // is resolved only from the last successfully used restoration target.
-        let updatedHost = try Host(
-            id: host.id,
-            name: host.name,
-            hostname: host.hostname,
-            port: host.port,
-            username: host.username,
-            groupID: host.groupID,
-            tagIDs: host.tagIDs,
-            identityID: host.identityID,
-            connection: host.connection,
-            health: host.health,
-            lastUsedAt: host.lastUsedAt,
-            tmuxPreferences: HostTmuxPreferences(
-                defaultSession: nil,
-                autoAttach: autoAttachTmux
-            )
+        var updatedHost = host
+        updatedHost.tmuxPreferences = HostTmuxPreferences(
+            defaultSession: nil,
+            autoAttach: autoAttachTmux,
+            executablePath: host.tmuxPreferences.executablePath
         )
 
         activeHost = updatedHost
-        try await catalog.save(updatedHost)
+        try await saveHost(updatedHost)
     }
 
     private func automaticTmuxTarget(
@@ -9624,6 +9619,7 @@ final class AppContainer: ObservableObject {
     }
 
     public func saveHost(_ host: Host) async throws {
+        try host.validateFallbackEndpoints()
         try await catalog.save(host)
         for runtime in sessionRuntimes.values where runtime.host.id == host.id {
             runtime.updateHost(host)

@@ -2969,7 +2969,10 @@ final class TmuxAppTests: XCTestCase {
 
     func testPreferenceValidationAndAtomicHostSync() async throws {
         let container = AppContainer.demo()
-        let host = try Host(name: "Sync Host", hostname: "sync.test", username: "user")
+        let fallback = try SSHFallbackEndpoint(hostname: "sync-backup.test", port: 2222)
+        let host = try Host(
+            name: "Sync Host", hostname: "sync.test", username: "user",
+            fallbackEndpoints: [fallback])
         try await container.catalog.save(host)
         await container.connect(to: host)
 
@@ -2985,6 +2988,7 @@ final class TmuxAppTests: XCTestCase {
         )
         XCTAssertNil(reloadedHost?.defaultTmuxSession)
         XCTAssertEqual(reloadedHost?.autoAttachTmux, true)
+        XCTAssertEqual(reloadedHost?.fallbackEndpoints, [fallback])
 
         try await container.updateActiveHostPreferences(
             autoAttachTmux: false, defaultTmuxSession: "$3")

@@ -5,6 +5,19 @@ import NIOCore
 @testable import ShhSSH
 @testable import ShhCore
 
+private actor ExecCredentialLoadCounter: CredentialStore {
+    private(set) var loadCount = 0
+
+    func save(_ secret: Data, reference: String) async throws {}
+
+    func load(reference: String) async throws -> Data {
+        loadCount += 1
+        return Data("must-not-be-read".utf8)
+    }
+
+    func delete(reference: String) async throws {}
+}
+
 final class SSHExecIntegrationTests: XCTestCase {
 
     private func makeConnectedClient(
@@ -100,6 +113,105 @@ final class SSHExecIntegrationTests: XCTestCase {
         XCTAssertTrue(output.get().isEmpty, "Keepalive packets must never enter PTY output")
         let result = try await connection.executeCommand("tmux -V")
         XCTAssertTrue(result.isSuccess, "An idle session must remain usable after keepalive probes")
+    }
+
+    func testExecFallsBackToLiveAlternateWithPrimaryPermanentPin() async throws {
+        let server = SSHTestServer()
+        let alternatePort = try await server.start()
+        addTeardownBlock { try await server.stop() }
+        let ptySize = AtomicBox<(Int, Int)?>(nil)
+        let receivedPTYInput = AtomicBox<Data>(Data())
+        let executedCommands = AtomicBox<[String]>([])
+        server.sessionHandler.onPTY = { width, height in ptySize.set((width, height)) }
+        server.sessionHandler.onData = { receivedPTYInput.set($0) }
+        server.execHandler = { command in
+            var commands = executedCommands.get()
+            commands.append(command)
+            executedCommands.set(commands)
+            return command == "started-command"
+                ? SSHCommandTestResponse(stdout: "partial output", omitExitStatus: true, closeAfterData: true)
+                : SSHCommandTestResponse(stdout: "tmux 3.4\n")
+        }
+
+        let credentialStore = InMemoryCredentialStore()
+        try await credentialStore.save(Data("testpassword".utf8), reference: "route-password")
+        let identity = try IdentityDescriptor(
+            name: "Route password", kind: .password, keychainReference: "route-password")
+        let trustStore = InMemoryTrustStore(records: [TrustRecord(
+            hostname: "127.0.0.1", port: UInt16.max, keyAlgorithm: "ssh-ed25519",
+            sha256Fingerprint: server.fingerprint)])
+        let host = try Host(
+            name: "Routed SSH", hostname: "127.0.0.1", port: UInt16.max,
+            username: "testuser", identityID: identity.id,
+            connection: .ssh(SSHOptions(connectTimeoutSeconds: 2)),
+            fallbackEndpoints: [try SSHFallbackEndpoint(
+                hostname: "127.0.0.1", port: alternatePort)])
+        let connection = try await LiveSSHTransport(credentialStore: credentialStore).connect(
+            host: host, identity: identity, trustEvaluator: trustStore)
+        addTeardownBlock { await connection.close() }
+
+        XCTAssertEqual(connection.activeRoute?.hostname, "127.0.0.1")
+        XCTAssertEqual(connection.activeRoute?.port, alternatePort)
+        let liveConnection = try XCTUnwrap(connection as? LiveSSHConnection)
+        try await liveConnection.send(Data("route-pty-input".utf8))
+        let result = try await liveConnection.executeCommand("tmux -V")
+        XCTAssertTrue(result.isSuccess)
+        XCTAssertEqual(result.stdout, "tmux 3.4\n")
+        XCTAssertEqual(ptySize.get()?.0, 80)
+        XCTAssertEqual(receivedPTYInput.get(), Data("route-pty-input".utf8))
+        XCTAssertEqual(executedCommands.get(), ["tmux -V"])
+        do {
+            _ = try await liveConnection.executeCommand("started-command")
+            XCTFail("Expected an error after the alternate started the command")
+        } catch { }
+        XCTAssertEqual(executedCommands.get(), ["tmux -V", "started-command"])
+    }
+
+    func testMismatchedFallbackHostKeyStopsBeforeCredentialLookup() async throws {
+        let server = SSHTestServer()
+        let alternatePort = try await server.start()
+        addTeardownBlock { try await server.stop() }
+        let credentials = ExecCredentialLoadCounter()
+        let identity = try IdentityDescriptor(
+            name: "Must not load", kind: .password, keychainReference: "unused")
+        let trustStore = InMemoryTrustStore(records: [TrustRecord(
+            hostname: "127.0.0.1", port: UInt16.max, keyAlgorithm: "ssh-ed25519",
+            sha256Fingerprint: "SHA256:primary-pin")])
+        let host = try Host(
+            name: "Mismatched route", hostname: "127.0.0.1", port: UInt16.max,
+            username: "testuser", identityID: identity.id,
+            connection: .ssh(SSHOptions(connectTimeoutSeconds: 2)),
+            fallbackEndpoints: [try SSHFallbackEndpoint(
+                hostname: "127.0.0.1", port: alternatePort)])
+
+        do {
+            _ = try await LiveSSHTransport(credentialStore: credentials).connect(
+                host: host, identity: identity, trustEvaluator: trustStore)
+            XCTFail("Expected the alternate host-key mismatch to fail closed")
+        } catch {
+            XCTAssertEqual(error as? TransportError, .fallbackHostKeyMismatch)
+        }
+        let loadCount = await credentials.loadCount
+        XCTAssertEqual(loadCount, 0)
+    }
+
+    func testExecDoesNotUseAlternateWithoutPermanentPrimaryPin() async throws {
+        let server = SSHTestServer()
+        let alternatePort = try await server.start()
+        addTeardownBlock { try await server.stop() }
+        let host = try Host(
+            name: "Unpinned routed SSH", hostname: "127.0.0.1", port: UInt16.max,
+            username: "testuser",
+            connection: .ssh(SSHOptions(connectTimeoutSeconds: 2)),
+            fallbackEndpoints: [try SSHFallbackEndpoint(
+                hostname: "127.0.0.1", port: alternatePort)])
+        do {
+            _ = try await LiveSSHTransport(credentialStore: InMemoryCredentialStore()).connect(
+                host: host, identity: nil, trustEvaluator: InMemoryTrustStore())
+            XCTFail("Expected the refused primary endpoint to remain primary-only")
+        } catch {
+            XCTAssertEqual(error as? TransportError, .connectionRefused)
+        }
     }
 
     func testExecSuccess() async throws {

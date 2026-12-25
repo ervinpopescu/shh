@@ -769,6 +769,12 @@ struct BastionHopItem: Identifiable, Equatable {
     }
 }
 
+private struct SSHRouteDraft: Identifiable {
+    let id = UUID()
+    var hostname: String
+    var port: String
+}
+
 // swiftlint:disable:next type_body_length
 struct HostEditorView: View {
     @EnvironmentObject private var container: AppContainer
@@ -785,6 +791,8 @@ struct HostEditorView: View {
     @State private var bastionHops: [BastionHopItem]
     @State private var forwardingRules: [PortForwardingRule]
     @State private var sendImageDestination: String
+    @State private var fallbackRoutes: [SSHRouteDraft]
+    @State private var saveError: String?
     @State private var showingAddRule = false
     @State private var ruleToEdit: PortForwardingRule? = nil
     @State private var allHosts: [Host] = []
@@ -911,6 +919,7 @@ struct HostEditorView: View {
         _bastionHops = State(initialValue: initialBastions.map { BastionHopItem(hostID: $0) })
         _forwardingRules = State(initialValue: existing?.forwardingRules ?? [])
         _sendImageDestination = State(initialValue: existing?.sendImageDestination ?? "")
+        _fallbackRoutes = State(initialValue: existing?.fallbackEndpoints.map { SSHRouteDraft(hostname: $0.hostname, port: String($0.port)) } ?? [])
 
         _autoAttachTmux = State(initialValue: existing?.autoAttachTmux ?? false)
         _tmuxExecutablePath = State(initialValue: existing?.tmuxPreferences.executablePath ?? "")
@@ -920,6 +929,25 @@ struct HostEditorView: View {
         _allowAgentMessage = State(initialValue: allowed.contains(.agentMessage))
         _allowInsertOnly = State(initialValue: allowed.contains(.insertOnly))
         _isProductionHost = State(initialValue: existing?.isProduction ?? false)
+    }
+
+    private func fallbackRouteError(at index: Int) -> String? {
+        let route = fallbackRoutes[index]
+        guard !route.hostname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return "Enter a hostname."
+        }
+        guard let routePort = Int(route.port), (1...65535).contains(routePort) else {
+            return "Enter a port from 1 to 65535."
+        }
+        let routeID = "\(TrustRecord.canonicalHost(route.hostname)):\(routePort)"
+        if let primaryPort = UInt16(port), routeID == "\(TrustRecord.canonicalHost(hostname)):\(primaryPort)" {
+            return "This duplicates the primary endpoint."
+        }
+        if fallbackRoutes[..<index].contains(where: {
+            guard let priorPort = UInt16($0.port) else { return false }
+            return "\(TrustRecord.canonicalHost($0.hostname)):\(priorPort)" == routeID
+        }) { return "This duplicates an earlier fallback route." }
+        return nil
     }
 
     private var availableBastions: [Host] {
@@ -1046,6 +1074,52 @@ struct HostEditorView: View {
                         }
                         .buttonStyle(.borderless)
                         .accessibilityIdentifier("host-editor-new-key-button")
+                    }
+                }
+
+                if connectionType == .direct {
+                    Section("Fallback SSH routes") {
+                        ForEach(fallbackRoutes.indices, id: \.self) { index in
+                            HStack {
+                                TextField("Hostname", text: $fallbackRoutes[index].hostname)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .accessibilityIdentifier(
+                                        "host-editor-fallback-route-hostname-\(index)")
+                                TextField("Port", text: $fallbackRoutes[index].port)
+                                    .keyboardType(.numberPad)
+                                    .frame(width: 72)
+                                    .accessibilityIdentifier(
+                                        "host-editor-fallback-route-port-\(index)")
+                                Button {
+                                    guard index > 0 else { return }
+                                    fallbackRoutes.swapAt(index, index - 1)
+                                } label: {
+                                    Image(systemName: "arrow.up")
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(index == 0)
+                                .accessibilityLabel("Move route up")
+                                Button {
+                                    guard index + 1 < fallbackRoutes.count else { return }
+                                    fallbackRoutes.swapAt(index, index + 1)
+                                } label: {
+                                    Image(systemName: "arrow.down")
+                                }
+                                .buttonStyle(.borderless)
+                                .disabled(index + 1 == fallbackRoutes.count)
+                                .accessibilityLabel("Move route down")
+                                .accessibilityIdentifier("host-editor-fallback-route-down-\(index)")
+                            }
+                            if let error = fallbackRouteError(at: index) {
+                                Text(error).font(.caption).foregroundStyle(.red)
+                            }
+                        }
+                        .onDelete { fallbackRoutes.remove(atOffsets: $0) }
+                        Button { fallbackRoutes.append(SSHRouteDraft(hostname: "", port: "22")) } label: {
+                            Label("Add fallback route", systemImage: "plus.circle")
+                        }
+                        Text("Only used when this host's primary SSH key is permanently trusted.").font(.caption2).foregroundStyle(.secondary)
                     }
                 }
 
@@ -1343,15 +1417,23 @@ struct HostEditorView: View {
                     }
                 }
             }
+            .alert("Unable to save host", isPresented: Binding(
+                get: { saveError != nil },
+                set: { if !$0 { saveError = nil } }
+            )) {
+                Button("OK", role: .cancel) { saveError = nil }
+            } message: {
+                Text(saveError ?? "Check the host and fallback route values.")
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") { save() }
-.disabled(
-                        name.isEmpty || hostname.isEmpty || username.isEmpty
-                            || (connectionType == .proxyJump && bastionHops.isEmpty)
-                            || !isMoshPortRangeValid || tmuxPathValidationMessage != nil
-                    )
+                        .disabled(
+                            name.isEmpty || hostname.isEmpty || username.isEmpty
+                                || (connectionType == .proxyJump && bastionHops.isEmpty)
+                                || !isMoshPortRangeValid || tmuxPathValidationMessage != nil
+                        )
                         .accessibilityIdentifier("host-editor-save-button")
                 }
                 ToolbarItemGroup(placement: .keyboard) {
@@ -1509,7 +1591,11 @@ struct HostEditorView: View {
             forwardingRules: forwardingRules,
             sendImageDestination: sendImageDestination.trimmingCharacters(
                 in: .whitespacesAndNewlines
-            ).isEmpty ? nil : sendImageDestination.trimmingCharacters(in: .whitespacesAndNewlines)
+            ).isEmpty ? nil : sendImageDestination.trimmingCharacters(in: .whitespacesAndNewlines),
+            fallbackEndpoints: connectionType == .direct ? try fallbackRoutes.map { route in
+                guard let routePort = UInt16(route.port) else { throw ShhValidationError.invalidPort }
+                return try SSHFallbackEndpoint(hostname: route.hostname, port: routePort)
+            } : []
         )
     }
 
@@ -1524,11 +1610,16 @@ struct HostEditorView: View {
                 try? await container.credentialStore.save(
                     Data(trimmedSecret.utf8), reference: secretRef)
             }
-            guard let host = buildHost(secretRef: secretRef) else { return }
+            guard let host = buildHost(secretRef: secretRef) else {
+                saveError = "Check the host and fallback route values."
+                return
+            }
             do {
                 try await container.saveHost(host)
                 dismiss()
-            } catch {}
+            } catch {
+                saveError = "The host could not be saved. Check the settings and try again."
+            }
         }
     }
 }
@@ -1689,6 +1780,19 @@ struct SessionView: View {
             // Multi-Session Switcher Bar
             if !container.openSessions.isEmpty {
                 SessionSwitcherBar()
+            }
+            if let route = container.activeSSHRoute,
+                let host = container.activeHost,
+                case .ssh = host.connection,
+                !host.fallbackEndpoints.isEmpty,
+                container.selectedSessionRuntime?.session.state == .connected
+            {
+                Text("Connected via \(route.hostname):\(route.port)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal)
+                    .accessibilityIdentifier("active-ssh-route")
             }
 
             // Search Bar (if presented)

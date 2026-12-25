@@ -38,13 +38,20 @@ final class FileProviderAppTests: XCTestCase {
         XCTAssertEqual(helper.sharedContainerResolution, .simulatorFallback(root))
         XCTAssertFalse(helper.hasPersistedSnapshot)
 
+        let routes = [
+            try SSHFallbackEndpoint(hostname: "simulator-a.invalid", port: 2222),
+            try SSHFallbackEndpoint(hostname: "simulator-b.invalid", port: 2200),
+        ]
         let host = try Host(
-            name: "Simulator Host", hostname: "simulator.invalid", username: "user"
+            name: "Simulator Host", hostname: "simulator.invalid", username: "user",
+            fallbackEndpoints: routes
         )
         XCTAssertTrue(
             try helper.syncSharedState(snapshot: CatalogSnapshot(hosts: [host]))
         )
         XCTAssertTrue(helper.hasPersistedSnapshot)
+        let loaded = helper.loadCatalogSnapshot()
+        XCTAssertEqual(loaded.snapshot?.hosts.first?.fallbackEndpoints, routes)
         XCTAssertTrue(
             FileManager.default.fileExists(
                 atPath: root.appendingPathComponent("catalogs/snapshot.json").path
@@ -285,6 +292,38 @@ final class FileProviderAppTests: XCTestCase {
         XCTAssertEqual(item.documentSize?.int64Value, 2048)
         XCTAssertEqual(item.capabilities.contains(.allowsReading), true)
         XCTAssertEqual(item.capabilities.contains(.allowsWriting), true)
+        #endif
+    }
+
+    func testLiveFileProviderWithoutPrimaryPinDoesNotDialFallback() async throws {
+        #if canImport(FileProvider)
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LiveFileProviderRoute_\(UUID().uuidString)")
+        let catalogs = root.appendingPathComponent("catalogs")
+        try FileManager.default.createDirectory(at: catalogs, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let host = try Host(
+            name: "Unpinned Files host", hostname: "127.0.0.1", port: UInt16.max,
+            username: "user", connection: .ssh(SSHOptions(connectTimeoutSeconds: 2)),
+            fallbackEndpoints: [try SSHFallbackEndpoint(
+                hostname: "unresolvable-route.invalid", port: 22)])
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        try encoder.encode(CatalogSnapshot(hosts: [host])).write(
+            to: catalogs.appendingPathComponent("snapshot.json"))
+
+        let provider = LiveFileProviderRepositoryProvider(
+            containerURL: root, credentialStore: InMemoryCredentialStore())
+        do {
+            _ = try await provider.withRepository(hostID: host.id, timeoutSeconds: 2) { _ in
+                XCTFail("Connection must fail before invoking the Files operation")
+                return false
+            }
+            XCTFail("Expected the unreachable primary to fail")
+        } catch {
+            XCTAssertEqual(error as? TransportError, .connectionRefused)
+        }
         #endif
     }
 

@@ -18,7 +18,10 @@ validated.
 - **Direct SSH:** `LiveSSHTransport` uses SwiftNIO SSH for host-key
   verification, password and Ed25519 authentication, PTY and interactive shell
   channels, isolated command channels, keepalives, typed error mapping, and
-  reconnect support.
+  reconnect support. Standard SSH hosts can save ordered alternate endpoints;
+  connection setup tries them only with a permanent primary host-key pin and
+  only after typed pre-auth reachability failures. Existing channels and
+  started operations are never replayed.
 - **TOFU and identities:** host records keep opaque identity references;
   unknown keys require a trust decision and changed keys are rejected. Exact
   identity resolution and metadata-only catalog reconciliation prevent silent
