@@ -1,3 +1,4 @@
+import Combine
 import ShhCore
 import ShhTerminal
 import SwiftUI
@@ -1733,12 +1734,18 @@ final class HerdrAppTests: XCTestCase {
         await container.refreshHerdrState()
         XCTAssertTrue(container.herdrAvailability.isAvailable)
 
+        let availabilityBecameUnavailable = expectation(
+            description: "Herdr availability became unavailable during polling")
+        let availabilityObservation = container.$herdrAvailability
+            .first(where: { !$0.isAvailable })
+            .sink { _ in availabilityBecameUnavailable.fulfill() }
         container.startHerdrPolling(interval: 0.03, refreshImmediately: false)
         XCTAssertTrue(container.isPollingHerdr)
 
-        try await Task.sleep(nanoseconds: 150_000_000)
+        await fulfillment(of: [availabilityBecameUnavailable], timeout: 5.0)
         XCTAssertFalse(container.herdrAvailability.isAvailable)
         XCTAssertFalse(container.isPollingHerdr)
+        withExtendedLifetime(availabilityObservation) {}
     }
 
     func testHerdrRejectsSessionAndWorkspaceIdentifiersWithBackslashOrApostrophe() async throws {
