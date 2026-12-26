@@ -86,7 +86,7 @@ def link(rtt, upstream_port):
         await asyncio.gather(task, return_exceptions=True)
 
     async def handle(reader, writer):
-        await asyncio.sleep(rtt * 1.5)
+        await asyncio.sleep(rtt)
         up_reader, up_writer = await asyncio.open_connection("127.0.0.1", upstream_port)
         await asyncio.gather(
             pump(reader, up_writer), pump(up_reader, writer), return_exceptions=True
